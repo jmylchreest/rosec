@@ -66,6 +66,8 @@ pub(super) fn run(request: PromptRequest) -> Result<()> {
     use iced::application;
     use iced::window::settings::PlatformSpecific;
 
+    let request = localize_request(request);
+
     let fields = request.effective_fields();
     let height = derive_window_height(&request, &fields);
 
@@ -89,7 +91,7 @@ pub(super) fn run(request: PromptRequest) -> Result<()> {
         update,
         view,
     )
-    .title("rosec prompt")
+    .title(|_: &GuiApp| crate::i18n::tr("window.title"))
     .subscription(|_state| {
         // `event::listen_with` sees all keyboard events, including those a
         // focused text_input would consume. `on_key_press` only receives
@@ -118,6 +120,98 @@ pub(super) fn run(request: PromptRequest) -> Result<()> {
     })
     .run()?;
     Ok(())
+}
+
+fn localize_request(mut request: PromptRequest) -> PromptRequest {
+    localize_request_for(&mut request, &crate::i18n::locale());
+    request
+}
+
+fn localize_request_for(request: &mut PromptRequest, locale: &str) {
+    let is_new_vault = request
+        .message
+        .contains("This vault does not exist yet and will be created with this password.");
+    let is_local_vault =
+        request.title == "Unlock Local Vault" || request.title.ends_with("(Local Vault)");
+    let is_password_confirmation = request
+        .fields
+        .iter()
+        .any(|field| field.label == "Confirm Master Password");
+
+    if is_password_confirmation && request.title.is_empty() {
+        request.title = crate::i18n::tr_for(locale, "vault.create.confirm_title");
+    } else if is_local_vault {
+        request.title = crate::i18n::tr_for(
+            locale,
+            if is_new_vault {
+                "vault.create.title"
+            } else {
+                "vault.unlock.title"
+            },
+        );
+        for field in &mut request.fields {
+            if field.label == "Master Password" {
+                field.label = crate::i18n::tr_for(locale, "field.vault_password");
+            }
+        }
+    }
+    for field in &mut request.fields {
+        field.label = match field.label.as_str() {
+            "Confirm Master Password" => {
+                crate::i18n::tr_for(locale, "field.confirm_vault_password")
+            }
+            "Password" => crate::i18n::tr_for(locale, "field.password"),
+            "Username" => crate::i18n::tr_for(locale, "field.username"),
+            "Email" => crate::i18n::tr_for(locale, "field.email"),
+            _ => field.label.clone(),
+        };
+    }
+    request.message = localize_message(locale, &request.message);
+    if request.hint.starts_with("Provider:") {
+        request.hint = request.hint.replacen(
+            "Provider:",
+            &format!("{}:", crate::i18n::tr_for(locale, "hint.provider")),
+            1,
+        );
+    }
+    if let Some(info) = request.info.strip_prefix("i18n:") {
+        if let Some((key, name)) = info.split_once(':') {
+            request.info = crate::i18n::tr_for(locale, key).replace("{name}", name);
+        }
+    }
+    request.confirm_label = match request.confirm_label.as_str() {
+        "Unlock" if is_new_vault => crate::i18n::tr_for(locale, "action.create"),
+        "Unlock" => crate::i18n::tr_for(locale, "action.unlock"),
+        "Submit" if is_password_confirmation => crate::i18n::tr_for(locale, "action.confirm"),
+        "Submit" => crate::i18n::tr_for(locale, "action.continue"),
+        "OK" => crate::i18n::tr_for(locale, "action.ok"),
+        other => other.to_string(),
+    };
+    if request.cancel_label == "Cancel" {
+        request.cancel_label = crate::i18n::tr_for(locale, "action.cancel");
+    }
+}
+
+fn localize_message(locale: &str, message: &str) -> String {
+    [
+        (
+            "This vault does not exist yet and will be created with this password.",
+            "vault.create.notice",
+        ),
+        (
+            "Please confirm your password:",
+            "vault.create.confirm_notice",
+        ),
+        (
+            "Does not match — please try again.",
+            "vault.create.mismatch",
+        ),
+        ("Available methods:", "auth.available_methods"),
+    ]
+    .into_iter()
+    .fold(message.to_string(), |text, (source, key)| {
+        text.replace(source, &crate::i18n::tr_for(locale, key))
+    })
 }
 
 fn derive_window_height(request: &PromptRequest, fields: &[FieldSpec]) -> f32 {
@@ -196,7 +290,7 @@ impl GuiApp {
         let input_text = parse_color(&req.theme.input_text, fg);
         let font = font_from_string(&req.theme.font_family);
         let hint = if req.hint.trim().is_empty() && !req.backend.is_empty() {
-            format!("Provider: {}", req.backend)
+            format!("{}: {}", crate::i18n::tr("hint.provider"), req.backend)
         } else {
             req.hint
         };
@@ -214,12 +308,12 @@ impl GuiApp {
             hint,
             info: req.info,
             confirm_label: if req.confirm_label.is_empty() {
-                "OK".to_string()
+                crate::i18n::tr("action.ok")
             } else {
                 req.confirm_label
             },
             cancel_label: if req.cancel_label.is_empty() {
-                "Cancel".to_string()
+                crate::i18n::tr("action.cancel")
             } else {
                 req.cancel_label
             },
@@ -401,7 +495,7 @@ fn view(state: &GuiApp) -> iced::Element<'_, Message> {
                     state.font,
                 )))
                 .padding(6)
-                .style(|_| container::Style {
+                .style(move |_| container::Style {
                     background: Some(Background::Color(state.bg)),
                     border: iced::Border {
                         color: state.border,
@@ -652,6 +746,62 @@ mod tests {
         let confirmation = app(r#"{"confirm_mode":true}"#);
         assert!(confirmation.fields.is_empty());
         assert!(can_confirm(&confirmation));
+    }
+
+    #[test]
+    fn local_vault_unlock_localizes_title_and_actions() {
+        let request: PromptRequest = serde_json::from_str(
+            r#"{"title":"Unlock default_keyring  (Local Vault)","confirm_label":"Unlock","cancel_label":"Cancel","fields":[{"id":"password","label":"Master Password","kind":"password"}]}"#,
+        )
+        .unwrap();
+        let mut request = request;
+        localize_request_for(&mut request, "it");
+
+        assert_eq!(request.title, "Sblocca vault locale");
+        assert_eq!(request.confirm_label, "Sblocca");
+        assert_eq!(request.cancel_label, "Annulla");
+        assert_eq!(request.fields[0].label, "Password del vault");
+    }
+
+    #[test]
+    fn new_vault_confirmation_uses_confirmation_action() {
+        let request: PromptRequest = serde_json::from_str(
+            r#"{"message":"This vault does not exist yet and will be created with this password.\nPlease confirm your password:","confirm_label":"Submit","cancel_label":"Cancel","fields":[{"id":"__confirm","label":"Confirm Master Password","kind":"password"}]}"#,
+        )
+        .unwrap();
+        let mut request = request;
+        localize_request_for(&mut request, "it");
+
+        assert_eq!(request.confirm_label, "Conferma");
+        assert_eq!(request.cancel_label, "Annulla");
+        assert_eq!(request.fields[0].label, "Conferma la password del vault");
+        assert!(request.message.contains("verrà creato"));
+        assert!(request.message.contains("Conferma la password"));
+        assert_eq!(request.title, "Conferma la nuova password del vault");
+    }
+
+    #[test]
+    fn new_local_vault_prompt_uses_creation_action() {
+        let request: PromptRequest = serde_json::from_str(
+            r#"{"title":"Unlock default_keyring  (Local Vault)","message":"This vault does not exist yet and will be created with this password.","confirm_label":"Unlock","cancel_label":"Cancel","fields":[{"id":"password","label":"Master Password","kind":"password"}]}"#,
+        )
+        .unwrap();
+        let mut request = request;
+        localize_request_for(&mut request, "it");
+
+        assert_eq!(request.title, "Crea vault locale");
+        assert_eq!(request.confirm_label, "Crea");
+        assert_eq!(request.cancel_label, "Annulla");
+    }
+
+    #[test]
+    fn info_format_uses_translation_key_and_preserves_caller() {
+        let request: PromptRequest =
+            serde_json::from_str(r#"{"info":"i18n:prompt.requested_by:secret-tool"}"#).unwrap();
+        let mut request = request;
+        localize_request_for(&mut request, "it");
+
+        assert_eq!(request.info, "Accesso richiesto da **secret-tool**");
     }
 
     #[test]
