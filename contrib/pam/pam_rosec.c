@@ -29,7 +29,7 @@
  *      - Pipe write-end closed immediately after write, signalling EOF.
  *
  *   3. Fork/exec safety:
- *      - Child closes all fds > STDERR before exec.
+ *      - Child closes all inherited fds > STDERR before opening its verifier channel.
  *      - Child uses _exit() on error (not exit()) to avoid running atexit
  *        handlers from the parent.
  *      - SIGPIPE ignored during the fork/write/wait window.
@@ -96,6 +96,34 @@
 /* Timeout for the helper process (seconds).  The helper self-exits
  * after this long to avoid lingering if rosecd is unresponsive. */
 #define HELPER_TIMEOUT_SECS 30
+
+#include "peer_verifier.h"
+
+/* Both session unlock and password changes use the same privilege drop and
+ * verifier channel. This function runs after closing inherited descriptors. */
+static void
+exec_user_helper(const char *username, int change_password)
+{
+    const char *verify_arg = NULL;
+    if (geteuid() == 0 && username) {
+        struct passwd *pw = getpwnam(username);
+        if (!pw)
+            _exit(1);
+        uid_t uid = pw->pw_uid;
+        gid_t gid = pw->pw_gid;
+        if (start_pam_verifier(uid) < 0 ||
+            initgroups(username, gid) < 0 || setgid(gid) < 0 || setuid(uid) < 0)
+            _exit(1);
+        verify_arg = "--pam-verifier";
+    }
+    if (username && setenv("PAM_USER", username, 1) < 0)
+        _exit(1);
+    if (change_password)
+        execl(ROSEC_PAM_UNLOCK_PATH, "rosec-pam-unlock", "--chauthtok", verify_arg, (char *)NULL);
+    else
+        execl(ROSEC_PAM_UNLOCK_PATH, "rosec-pam-unlock", verify_arg, (char *)NULL);
+    _exit(127);
+}
 
 /* ── Password zeroization ─────────────────────────────────────────── */
 
@@ -316,36 +344,7 @@ run_unlock_helper(const char *password, const char *username)
                 close(devnull);
         }
 
-        /* Drop privileges before exec — display managers run PAM as root
-         * and dbus-broker rejects root connections to user session buses. */
-        if (getuid() == 0 && username) {
-            struct passwd *pw = getpwnam(username);
-            if (pw == NULL)
-                _exit(1);
-            if (initgroups(username, pw->pw_gid) < 0 ||
-                setgid(pw->pw_gid) < 0 ||
-                setuid(pw->pw_uid) < 0)
-                _exit(1);
-        }
-
-        /*
-         * Set PAM_USER in the child's environment so the helper can
-         * derive the user's UID and locate the D-Bus session bus.
-         * GDM's session worker runs as root and may not have
-         * DBUS_SESSION_BUS_ADDRESS or XDG_RUNTIME_DIR set.
-         */
-        if (username)
-            setenv("PAM_USER", username, 1);
-
-        /*
-         * Exec the helper.  argv[0] is the binary name, no other args.
-         * Environment is inherited from the PAM caller, augmented with
-         * PAM_USER above.
-         */
-        execl(ROSEC_PAM_UNLOCK_PATH, "rosec-pam-unlock", (char *)NULL);
-
-        /* exec failed — _exit (not exit) to avoid atexit handlers */
-        _exit(127);
+        exec_user_helper(username, 0);
     }
 
     /* ── Parent process (fire-and-forget) ───────────────────────── */
@@ -621,23 +620,7 @@ run_chauthtok_helper(const char *old_password, const char *new_password,
                 close(devnull);
         }
 
-        /* Drop privileges (same reasoning as run_unlock_helper). */
-        if (getuid() == 0 && username) {
-            struct passwd *pw = getpwnam(username);
-            if (pw == NULL)
-                _exit(1);
-            if (initgroups(username, pw->pw_gid) < 0 ||
-                setgid(pw->pw_gid) < 0 ||
-                setuid(pw->pw_uid) < 0)
-                _exit(1);
-        }
-
-        if (username)
-            setenv("PAM_USER", username, 1);
-
-        execl(ROSEC_PAM_UNLOCK_PATH, "rosec-pam-unlock",
-              "--chauthtok", (char *)NULL);
-        _exit(127);
+        exec_user_helper(username, 1);
     }
 
     /* ── Parent process ────────────────────────────────────────── */

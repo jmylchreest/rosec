@@ -100,6 +100,18 @@ pub(super) fn run() -> Result<()> {
         unsafe { libc::geteuid() } == 0,
         "system activation requires root"
     );
+    // D-Bus can activate us directly on systems without a service manager.
+    // Narrow the privileges before creating any runtime threads.
+    use rustix::thread::{CapabilitySet, CapabilitySets, set_capabilities, set_no_new_privs};
+    set_no_new_privs(true)?;
+    set_capabilities(
+        None,
+        CapabilitySets {
+            effective: CapabilitySet::SYS_PTRACE,
+            permitted: CapabilitySet::SYS_PTRACE,
+            inheritable: CapabilitySet::empty(),
+        },
+    )?;
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?

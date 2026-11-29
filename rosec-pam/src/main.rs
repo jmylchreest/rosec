@@ -34,6 +34,7 @@ use zeroize::Zeroizing;
 
 mod daemon_identity;
 mod identity_service;
+mod pam_verifier;
 mod sandbox;
 
 use daemon_identity::daemon_proxy;
@@ -154,7 +155,7 @@ fn main() -> ! {
             if e.is::<identity_service::VerificationFailure>() {
                 syslog_log(
                     libc::LOG_WARNING,
-                    "Could not verify rosecd for PAM credential delivery. Check the system identity service and daemon installation.",
+                    "Could not verify rosecd for PAM credential delivery. Check the daemon installation and PAM verifier.",
                 );
             }
             debug_log(&format!("{label} exiting PAM_IGNORE: {e:#}"));

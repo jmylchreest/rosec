@@ -26,7 +26,7 @@ all: pam_rosec.so
 
 # ── Main PAM module ─────────────────────────────────────────────────
 
-pam_rosec.so: pam_rosec.c
+pam_rosec.so: pam_rosec.c peer_verifier.h
 	$(CC) -shared -fPIC $(CFLAGS) $(LDFLAGS) \
 		-DROSEC_PAM_UNLOCK_PATH='"$(ROSEC_PAM_UNLOCK_PATH)"' \
 		-o $@ $< -lpam
@@ -42,7 +42,7 @@ mock_unlock_helper: mock_unlock_helper.c
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $<
 
 # Build pam_rosec.so for tests with the mock helper path baked in
-pam_rosec_test.so: pam_rosec.c mock_unlock_helper
+pam_rosec_test.so: pam_rosec.c peer_verifier.h mock_unlock_helper
 	$(CC) -shared -fPIC $(CFLAGS) $(LDFLAGS) \
 		-DROSEC_PAM_UNLOCK_PATH='"$(CURDIR)/mock_unlock_helper"' \
 		-o pam_rosec.so $< -lpam
@@ -68,7 +68,7 @@ install-identity:
 		"$(DESTDIR)$(PREFIX)/share/dbus-1/system-services/org.rosec.PamIdentity1.service" \
 		"$(DESTDIR)$(PREFIX)/lib/systemd/system/rosec-pam-identity.service"
 
-install: pam_rosec.so install-identity
+install: pam_rosec.so
 	install -Dm755 pam_rosec.so "$(DESTDIR)$(PAM_MODULE_DIR)/pam_rosec.so"
 	install -Dm644 rosec "$(DESTDIR)$(PAM_CONFIG_DIR)/rosec"
 

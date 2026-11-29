@@ -32,11 +32,12 @@ helper=/opt/rosec/lib/rosec/rosec-pam-unlock
 install -m755 /build/rosec-pam-unlock "$helper"
 cp -r /src/pam /tmp/pam
 make -B -C /tmp/pam ROSEC_PAM_UNLOCK_PATH="$helper" pam_rosec.so pam_mock_auth.so
-make -C /tmp/pam PREFIX=/opt/rosec ROSEC_PAM_UNLOCK_PATH="$helper" install-identity
 cat > /etc/pam.d/rosec-test <<'PAM'
 auth required /tmp/pam/pam_mock_auth.so
 auth required /tmp/pam/pam_rosec.so
 session required /tmp/pam/pam_rosec.so
+password required /tmp/pam/pam_mock_auth.so
+password required /tmp/pam/pam_rosec.so
 PAM
 
 # The private root bus activates the packaged D-Bus service and applies its
@@ -56,7 +57,6 @@ cat > /tmp/system.conf <<'DBUS'
   <include>/opt/rosec/share/dbus-1/system.d/org.rosec.PamIdentity1.conf</include>
 </busconfig>
 DBUS
-dbus-daemon --config-file=/tmp/system.conf --fork
 export XDG_RUNTIME_DIR=/run/user/1000
 export XDG_CONFIG_HOME=/home/pamtest/config XDG_DATA_HOME=/home/pamtest/data
 export XDG_STATE_HOME=/home/pamtest/state XDG_CACHE_HOME=/home/pamtest/cache
@@ -72,7 +72,7 @@ setpriv --reuid=1000 --regid=1000 --clear-groups /opt/rosec/bin/rosecd --config 
 daemon=$!
 trap 'if (( $? )); then cat /tmp/rosecd.log >&2; fi' EXIT
 locked() {
-    as_user busctl --address="$DBUS_SESSION_BUS_ADDRESS" --json=short call \
+    as_user busctl --auto-start=no --address="$DBUS_SESSION_BUS_ADDRESS" --json=short call \
         org.freedesktop.secrets /org/rosec/Daemon org.rosec.Daemon ProviderList |
         jq -er '.data[0][] | select(.[0] == "pam-test") | .[3] | tostring'
 }
@@ -91,22 +91,59 @@ if as_user stat -L "/proc/$daemon/exe" >/dev/null 2>&1; then
     exit 1
 fi
 
-# First initialize the disposable vault using the helper as an ordinary user.
-# Relock it so the PAM transaction must supply the exact existing password.
-printf 'fixture-password\n' | as_user "$helper"
+# Join the detached helper as a Linux child subreaper. PAM intentionally
+# returns success even on a verifier failure, so assert helper exit codes
+# as well as the vault state. The private worker exits on channel close.
+pam_transaction() {
+    timeout 45 python3 - "$@" <<'PYTHON'
+import ctypes
+import os
+import subprocess
+import sys
+
+expected, operation, *tokens = sys.argv[1:]
+if ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER
+    raise OSError(ctypes.get_errno(), "set child subreaper")
+steps = ["authenticate", "open_session"] if operation == "login" else ["chauthtok"]
+subprocess.run(["pamtester", "rosec-test", "pamtest", *steps], input="\n".join(tokens) + "\n", text=True, check=True)
+codes = []
+while True:
+    try:
+        _, status = os.wait()
+    except ChildProcessError:
+        break
+    codes.append(os.waitstatus_to_exitcode(status))
+assert sorted(codes) == sorted([0, int(expected)] * len(steps)), (operation, codes, expected)
+PYTHON
+}
+
+# The PAM module must work before the system bus or verifier is installed.
+[[ ! -S /run/dbus/system_bus_socket ]]
+pam_transaction 0 login fixture-password
 wait_locked false
 as_user /opt/rosec/bin/rosec lock
 wait_locked true
-if printf 'different-password\n' | as_user "$helper"; then
-    echo 'Unexpected unlock with a different password' >&2
+pam_transaction 25 login different-password
+wait_locked true
+pam_transaction 0 login fixture-password
+wait_locked false
+pam_transaction 0 rotate fixture-password rotated-password
+echo 'PASS: PAM session and password change as the vault owner without a system bus'
+
+# Standalone user helpers have no privileged PAM parent. Install and
+# activate the optional service and verify the password changed by PAM.
+as_user /opt/rosec/bin/rosec lock
+wait_locked true
+make -C /tmp/pam PREFIX=/opt/rosec ROSEC_PAM_UNLOCK_PATH="$helper" install-identity
+dbus-daemon --config-file=/tmp/system.conf --fork
+if printf 'fixture-password\n' | as_user "$helper"; then
+    echo 'Unexpected unlock with the old password' >&2
     exit 1
 fi
 wait_locked true
-# PAM runs as root. The production C module captures PAM_AUTHTOK and drops
-# to pamtest before executing the real Rust helper asynchronously.
-printf 'fixture-password\n' | pamtester rosec-test pamtest authenticate open_session
+printf 'rotated-password\n' | as_user "$helper"
 wait_locked false
-echo 'PASS: PAM session unlocked the existing vault as its non-root owner'
+echo 'PASS: standalone user helper unlocked via the system verifier'
 
 # Model a daemon still running an old inode after a package upgrade.
 # Keeping the correct password here makes accidental acceptance observable.
@@ -114,8 +151,10 @@ as_user /opt/rosec/bin/rosec lock
 wait_locked true
 mv /opt/rosec/bin/rosecd /opt/rosec/bin/rosecd.old
 install -m755 /build/rosecd /opt/rosec/bin/rosecd
+pam_transaction 25 login rotated-password
+wait_locked true
 result=0
-printf 'fixture-password\n' | as_user "$helper" || result=$?
+printf 'rotated-password\n' | as_user "$helper" || result=$?
 [[ $result == 25 ]]
 wait_locked true
 echo 'PASS: changed installed executable leaves the vault locked'

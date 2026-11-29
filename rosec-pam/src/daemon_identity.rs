@@ -103,7 +103,11 @@ pub(super) async fn daemon_proxy(conn: zbus::Connection) -> Result<zbus::Proxy<'
             let process = credentials
                 .into_process_fd()
                 .context("bus did not provide a process FD for the protected daemon")?;
-            super::identity_service::identify(process).await?
+            if std::env::args_os().any(|arg| arg == "--pam-verifier") {
+                super::pam_verifier::identify(&process)?
+            } else {
+                super::identity_service::identify(process).await?
+            }
         }
         Err(err) => return Err(err).context("stat D-Bus peer executable"),
     };

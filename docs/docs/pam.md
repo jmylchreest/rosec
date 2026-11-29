@@ -107,14 +107,22 @@ helper, including helpers installed under `lib/rosec` or `libexec/rosec`.
 It also checks `/usr/bin/rosecd`.
 A user profile can point into a system-managed package store.
 
-On Linux, a normal user cannot inspect the executable of a non-dumpable
-daemon. In that case the helper takes the process FD from the session bus
-and sends it to the on-demand system service `org.rosec.PamIdentity1`.
-The verifier checks the process belongs to the caller and matches an installed
-daemon. It returns the executable's device and inode. The helper compares these
-with its configured installation and sends credentials only to the original
-unique session-bus owner. This path requires a broker that supplies `ProcessFD`
-and the system-bus activation and policy files supplied with the PAM helper.
+Linux restricts access to the executable of a non-dumpable process. When
+PAM starts as root, the module creates a private socket and a short-lived
+verification worker before dropping to the login user. The unprivileged
+helper pins the unique D-Bus owner and sends its broker-supplied process FD
+to the worker. The worker checks the target UID and returns the executable's
+device and inode. The helper compares these with the trusted installation
+before sending a credential pipe to that same owner. This path works on the
+session bus or rosec's embedded bus without a system bus or service manager.
+
+A helper invoked directly as an ordinary user, including by an unprivileged
+PAM application, uses the optional system-bus verifier `org.rosec.PamIdentity1`
+for protected daemons. D-Bus activates the existing helper in verifier mode
+on demand. The AUR packages ship its activation files. Source installations
+can add them with `make -C contrib/pam install-identity` as root. Both paths
+require the session or embedded broker to supply `ProcessFD` when the
+daemon's executable cannot be inspected directly.
 
 For split packages or custom layouts, set `ROSEC_PAM_DAEMON_PATH` at build
 time to a comma-separated list of absolute or helper-relative daemon paths. This replaces the
