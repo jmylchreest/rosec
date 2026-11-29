@@ -40,7 +40,7 @@ optdepends=(
     'rosec-uhid-bin: FIDO2/WebAuthn virtual authenticator (serve passkeys to browsers)'
 )
 provides=(
-    'rosec'
+    "rosec=${pkgver}"
     'org.freedesktop.secrets'
     'rosec-provider-bitwarden-pm'
     'rosec-provider-bitwarden-sm'

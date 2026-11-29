@@ -32,7 +32,7 @@ optdepends+=(
     'rosec-provider-protonpass-bin: Proton Pass read-only provider (experimental)'
     'rosec-uhid-bin: FIDO2/WebAuthn virtual authenticator (serve passkeys to browsers)'
 )
-provides=('rosec' 'org.freedesktop.secrets')
+provides=("rosec=${pkgver}" 'org.freedesktop.secrets')
 conflicts=('rosec')
 install=rosec.install
 
