@@ -20,7 +20,7 @@ ROSEC_PAM_UNLOCK_PATH ?= /usr/lib/rosec/rosec-pam-unlock
 PAM_MODULE_DIR = $(PREFIX)/lib/security
 PAM_CONFIG_DIR = /etc/pam.d
 
-.PHONY: all clean install test
+.PHONY: all clean install install-identity test
 
 all: pam_rosec.so
 
@@ -60,7 +60,15 @@ test: pam_rosec_test.so pam_mock_auth.so mock_unlock_helper test_pam_rosec
 
 # ── Install ─────────────────────────────────────────────────────────
 
-install: pam_rosec.so
+install-identity:
+	install -Dm644 org.rosec.PamIdentity1.conf "$(DESTDIR)$(PREFIX)/share/dbus-1/system.d/org.rosec.PamIdentity1.conf"
+	install -Dm644 org.rosec.PamIdentity1.service "$(DESTDIR)$(PREFIX)/share/dbus-1/system-services/org.rosec.PamIdentity1.service"
+	install -Dm644 rosec-pam-identity.service "$(DESTDIR)$(PREFIX)/lib/systemd/system/rosec-pam-identity.service"
+	sed -i 's|/usr/lib/rosec/rosec-pam-unlock|$(ROSEC_PAM_UNLOCK_PATH)|g' \
+		"$(DESTDIR)$(PREFIX)/share/dbus-1/system-services/org.rosec.PamIdentity1.service" \
+		"$(DESTDIR)$(PREFIX)/lib/systemd/system/rosec-pam-identity.service"
+
+install: pam_rosec.so install-identity
 	install -Dm755 pam_rosec.so "$(DESTDIR)$(PAM_MODULE_DIR)/pam_rosec.so"
 	install -Dm644 rosec "$(DESTDIR)$(PAM_CONFIG_DIR)/rosec"
 

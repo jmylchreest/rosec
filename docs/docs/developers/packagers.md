@@ -22,6 +22,12 @@ ROSEC_PAM_DAEMON_PATH=/opt/rosec/bin/rosecd,/usr/bin/rosecd \
   cargo build --release --locked -p rosec-pam
 ```
 
+Install the system-bus verifier alongside the helper with
+`make -C contrib/pam install-identity` (included in `make install`).
+It accepts `DESTDIR`, `PREFIX`, and `ROSEC_PAM_UNLOCK_PATH` for staging and
+split layouts. D-Bus starts it on demand. The systemd unit limits the
+verifier to `CAP_SYS_PTRACE` so it can stat the protected executable.
+
 These paths refer to the installed system, outside the staging directory. An entry beginning with `@ORIGIN@/` is resolved from the directory containing the installed PAM helper. Only a root-owned daemon in a trusted installation qualifies. If the helper cannot verify it, OS login continues. The user can unlock the vault manually and may need to update its unlock password separately.
 
 ## How provider packages establish trust

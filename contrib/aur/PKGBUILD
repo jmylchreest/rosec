@@ -164,6 +164,8 @@ package() {
     install -Dm755 contrib/pam/pam_rosec.so \
         "${pkgdir}/usr/lib/security/pam_rosec.so"
 
+    make -C contrib/pam DESTDIR="${pkgdir}" install-identity
+
     # PAM config snippet (include from /etc/pam.d/system-local-login or screen locker)
     install -Dm644 contrib/pam/rosec \
         "${pkgdir}/etc/pam.d/rosec"

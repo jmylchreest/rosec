@@ -1,0 +1,20 @@
+[Unit]
+Description=Verify protected rosecd executables for PAM
+
+[Service]
+Type=dbus
+BusName=org.rosec.PamIdentity1
+ExecStart=/usr/lib/rosec/rosec-pam-unlock --identity-service
+CapabilityBoundingSet=CAP_SYS_PTRACE
+NoNewPrivileges=yes
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+MemoryDenyWriteExecute=yes
+SystemCallFilter=~@debug @mount

@@ -66,6 +66,13 @@ package() {
             "${pkgdir}/usr/lib/security/pam_rosec.so"
     fi
 
+    install -Dm644 "${srcdir_inner}/contrib/pam/org.rosec.PamIdentity1.conf" \
+        "${pkgdir}/usr/share/dbus-1/system.d/org.rosec.PamIdentity1.conf"
+    install -Dm644 "${srcdir_inner}/contrib/pam/org.rosec.PamIdentity1.service" \
+        "${pkgdir}/usr/share/dbus-1/system-services/org.rosec.PamIdentity1.service"
+    install -Dm644 "${srcdir_inner}/contrib/pam/rosec-pam-identity.service" \
+        "${pkgdir}/usr/lib/systemd/system/rosec-pam-identity.service"
+
     # PAM config snippet (include from /etc/pam.d/system-local-login or screen locker)
     install -Dm644 "${srcdir_inner}/contrib/pam/rosec" \
         "${pkgdir}/etc/pam.d/rosec"

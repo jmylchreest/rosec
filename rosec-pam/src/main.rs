@@ -33,6 +33,7 @@ use anyhow::{Context as _, Result, anyhow, bail};
 use zeroize::Zeroizing;
 
 mod daemon_identity;
+mod identity_service;
 mod sandbox;
 
 use daemon_identity::daemon_proxy;
@@ -107,6 +108,14 @@ fn main() -> ! {
     // under inherited PAM-context RLIMIT_MEMLOCK. See harden_no_memlock docs.
     rosec_core::sandbox::harden_no_memlock();
 
+    if std::env::args().nth(1).as_deref() == Some("--identity-service") {
+        if let Err(error) = identity_service::run() {
+            eprintln!("rosec PAM identity service: {error:#}");
+            std::process::exit(1);
+        }
+        std::process::exit(0);
+    }
+
     if std::env::args().any(|a| a == "--version" || a == "-V") {
         eprintln!(
             "rosec-pam-unlock {} ({})",
@@ -142,6 +151,12 @@ fn main() -> ! {
             // debugging a 3 AM incident has the actual root cause and not
             // a stripped Result<_, ()>. PAM_IGNORE keeps the optional
             // module non-blocking — login is never gated on this helper.
+            if e.is::<identity_service::VerificationFailure>() {
+                syslog_log(
+                    libc::LOG_WARNING,
+                    "Could not verify rosecd for PAM credential delivery. Check the system identity service and daemon installation.",
+                );
+            }
             debug_log(&format!("{label} exiting PAM_IGNORE: {e:#}"));
             PAM_IGNORE
         }
@@ -405,7 +420,9 @@ async fn connect_and_wait_for_daemon() -> Result<zbus::Proxy<'static>> {
 }
 
 async fn probe_once() -> Result<zbus::Proxy<'static>> {
-    let proxy = daemon_proxy(pam_connect().await?).await?;
+    let proxy = daemon_proxy(pam_connect().await?)
+        .await
+        .context(identity_service::VerificationFailure)?;
     let _: Vec<ProviderEntry> = proxy
         .call("ProviderList", &())
         .await
@@ -557,7 +574,9 @@ fn change_vault_passwords(old_password: &[u8], new_password: &[u8]) -> Result<()
 }
 
 async fn change_vault_passwords_async(old_password: &[u8], new_password: &[u8]) -> Result<()> {
-    let proxy = daemon_proxy(pam_connect().await?).await?;
+    let proxy = daemon_proxy(pam_connect().await?)
+        .await
+        .context(identity_service::VerificationFailure)?;
 
     debug_log("calling ProviderList");
     let providers: Vec<ProviderEntry> = proxy

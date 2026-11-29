@@ -1,0 +1,5 @@
+[D-BUS Service]
+Name=org.rosec.PamIdentity1
+User=root
+Exec=/usr/lib/rosec/rosec-pam-unlock --identity-service
+SystemdService=rosec-pam-identity.service

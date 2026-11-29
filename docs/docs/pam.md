@@ -107,6 +107,15 @@ helper, including helpers installed under `lib/rosec` or `libexec/rosec`.
 It also checks `/usr/bin/rosecd`.
 A user profile can point into a system-managed package store.
 
+On Linux, a normal user cannot inspect the executable of a non-dumpable
+daemon. In that case the helper takes the process FD from the session bus
+and sends it to the on-demand system service `org.rosec.PamIdentity1`.
+The verifier checks the process belongs to the caller and matches an installed
+daemon. It returns the executable's device and inode. The helper compares these
+with its configured installation and sends credentials only to the original
+unique session-bus owner. This path requires a broker that supplies `ProcessFD`
+and the system-bus activation and policy files supplied with the PAM helper.
+
 For split packages or custom layouts, set `ROSEC_PAM_DAEMON_PATH` at build
 time to a comma-separated list of absolute or helper-relative daemon paths. This replaces the
 default list. If the helper cannot

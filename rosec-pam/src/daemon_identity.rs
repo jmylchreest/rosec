@@ -1,6 +1,7 @@
 //! Verify the daemon before sending PAM credentials over D-Bus.
 
 use anyhow::{Context as _, Result};
+use std::os::unix::fs::MetadataExt as _;
 
 const DEFAULT_DAEMON_PATHS: &str = "/usr/bin/rosecd,@ORIGIN@/rosecd,@ORIGIN@/../../bin/rosecd";
 
@@ -42,9 +43,7 @@ fn daemon_executables(
     Ok(paths)
 }
 
-fn check_daemon_executable(executable: &std::path::Path, peer: &std::path::Path) -> Result<()> {
-    use std::os::unix::fs::MetadataExt as _;
-
+fn check_daemon_executable(executable: &std::path::Path, running: (u64, u64)) -> Result<()> {
     let installed = std::fs::metadata(executable).context("stat configured rosecd executable")?;
     anyhow::ensure!(
         executable.is_absolute()
@@ -68,12 +67,19 @@ fn check_daemon_executable(executable: &std::path::Path, peer: &std::path::Path)
             "configured rosecd must be under a trusted system installation"
         );
     }
-    let running = std::fs::metadata(peer).context("stat D-Bus peer executable")?;
     anyhow::ensure!(
-        (installed.dev(), installed.ino()) == (running.dev(), running.ino()),
+        (installed.dev(), installed.ino()) == running,
         "D-Bus peer executable differs from the installed rosecd"
     );
     Ok(())
+}
+
+pub(super) fn matches_installed_daemon(running: (u64, u64)) -> Result<bool> {
+    let helper = std::env::current_exe().context("locate installed PAM helper")?;
+    let paths = daemon_executables(option_env!("ROSEC_PAM_DAEMON_PATH"), &helper)?;
+    Ok(paths
+        .iter()
+        .any(|path| check_daemon_executable(path, running).is_ok()))
 }
 
 pub(super) async fn daemon_proxy(conn: zbus::Connection) -> Result<zbus::Proxy<'static>> {
@@ -83,21 +89,26 @@ pub(super) async fn daemon_proxy(conn: zbus::Connection) -> Result<zbus::Proxy<'
         .await
         .context("resolve the Secret Service owner")?;
     let destination = zbus::names::BusName::Unique(owner.into_inner());
-    let uid = bus.get_connection_unix_user(destination.clone()).await?;
+    let credentials = bus.get_connection_credentials(destination.clone()).await?;
     anyhow::ensure!(
-        uid == unsafe { libc::getuid() },
+        credentials.unix_user_id() == Some(unsafe { libc::getuid() }),
         "rosecd is running under a different uid"
     );
-    let pid = bus
-        .get_connection_unix_process_id(destination.clone())
-        .await?;
-    let helper = std::env::current_exe().context("locate installed PAM helper")?;
-    let candidates = daemon_executables(option_env!("ROSEC_PAM_DAEMON_PATH"), &helper)?;
-    let peer = std::path::PathBuf::from(format!("/proc/{pid}/exe"));
+    let pid = credentials
+        .process_id()
+        .context("D-Bus peer has no process ID")?;
+    let identity = match std::fs::metadata(format!("/proc/{pid}/exe")) {
+        Ok(running) => (running.dev(), running.ino()),
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+            let process = credentials
+                .into_process_fd()
+                .context("bus did not provide a process FD for the protected daemon")?;
+            super::identity_service::identify(process).await?
+        }
+        Err(err) => return Err(err).context("stat D-Bus peer executable"),
+    };
     anyhow::ensure!(
-        candidates
-            .iter()
-            .any(|path| check_daemon_executable(path, &peer).is_ok()),
+        matches_installed_daemon(identity)?,
         "D-Bus peer does not match a trusted rosecd executable"
     );
     drop(bus);
@@ -155,7 +166,9 @@ mod tests {
     #[test]
     fn only_matches_the_configured_executable_inode() {
         let installed = std::path::Path::new("/usr/bin/false");
-        assert!(check_daemon_executable(installed, installed).is_ok());
-        assert!(check_daemon_executable(installed, std::path::Path::new("/usr/bin/true")).is_err());
+        let expected = installed.metadata().unwrap();
+        let other = std::fs::metadata("/usr/bin/true").unwrap();
+        assert!(check_daemon_executable(installed, (expected.dev(), expected.ino())).is_ok());
+        assert!(check_daemon_executable(installed, (other.dev(), other.ino())).is_err());
     }
 }
