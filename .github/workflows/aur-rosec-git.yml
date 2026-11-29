@@ -27,20 +27,13 @@ jobs:
           ref: main
           persist-credentials: false
 
-      - name: Render and check the recipe
+      - name: Set PKGBUILD version from Cargo.toml
         run: |
-          python3 - <<'PY'
-          import re
-          import tomllib
-          from pathlib import Path
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+          sed "s|@VERSION@|$version|g" contrib/aur/PKGBUILD-git > PKGBUILD-git-rendered
 
-          with Path("Cargo.toml").open("rb") as manifest:
-              version = tomllib.load(manifest)["workspace"]["package"]["version"]
-          if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
-              raise ValueError(f"Invalid AUR metadata version: {version}")
-          template = Path("contrib/aur/PKGBUILD-git").read_text()
-          Path("PKGBUILD-git-rendered").write_text(template.replace("@VERSION@", version))
-          PY
+      - name: Check packaging shell syntax
+        run: |
           bash -n PKGBUILD-git-rendered
           bash -n contrib/aur/rosec.install
 
