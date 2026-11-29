@@ -1,14 +1,18 @@
 use aes::cipher::{BlockModeDecrypt, BlockModeEncrypt, KeyIvInit, block_padding::Pkcs7};
+use aes_gcm::{
+    Aes256Gcm, KeyInit as GcmKeyInit, Nonce,
+    aead::{Aead, Payload},
+};
 use base64::prelude::{BASE64_STANDARD, Engine};
 use hkdf::Hkdf;
-use hmac::{Hmac, KeyInit, Mac};
+use hmac::{Hmac, Mac};
 use pbkdf2::pbkdf2_hmac;
 use rand::Rng;
 use sha2::Sha256;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use crate::types::{KdfParams, WrappingEntry};
+use crate::types::{KdfAlgorithm, KdfParams, WrappingEntry};
 
 type Aes256CbcEnc = cbc::Encryptor<aes::Aes256>;
 type Aes256CbcDec = cbc::Decryptor<aes::Aes256>;
@@ -17,6 +21,12 @@ type HmacSha256 = Hmac<Sha256>;
 const KEY_LEN: usize = 32;
 const IV_LEN: usize = 16;
 const MAC_KEY_LEN: usize = 32;
+const GCM_NONCE_LEN: usize = 12;
+const WRAP_AAD: &[u8] = b"rosec-vault-key-v2";
+const DATA_AAD: &[u8] = b"rosec-vault-data-v4";
+pub(crate) const MAX_ARGON2_MEMORY_KIB: u32 = 65_536;
+pub(crate) const MAX_ARGON2_TIME_COST: u32 = 10;
+pub(crate) const MAX_ARGON2_PARALLELISM: u32 = 8;
 
 /// Errors from cryptographic operations within the vault.
 #[derive(Debug, thiserror::Error)]
@@ -29,18 +39,59 @@ pub enum CryptoError {
     HmacKey,
     #[error("decryption failed")]
     Decryption,
+    #[error("invalid password KDF parameters")]
+    InvalidKdfParameters,
+    #[error("authenticated encryption failed")]
+    Aead,
 }
 
-/// Derive a 32-byte key from a password using PBKDF2-SHA256.
+/// Derive a 32-byte key using the KDF identified by the versioned parameters.
 ///
 /// Returns `CryptoError::InvalidSalt` if the KDF salt is not valid base64.
 pub fn derive_key(
     password: &[u8],
     kdf: &KdfParams,
 ) -> Result<Zeroizing<[u8; KEY_LEN]>, CryptoError> {
-    let salt = BASE64_STANDARD.decode(&kdf.salt)?;
+    // Avoid allocating based on an attacker-controlled, arbitrarily long salt
+    // string before checking the decoded length.
+    if !(24..=88).contains(&kdf.salt.len()) {
+        return Err(CryptoError::InvalidKdfParameters);
+    }
+    let salt = Zeroizing::new(BASE64_STANDARD.decode(&kdf.salt)?);
+    if !(16..=64).contains(&salt.len()) {
+        return Err(CryptoError::InvalidKdfParameters);
+    }
     let mut key = Zeroizing::new([0u8; KEY_LEN]);
-    pbkdf2_hmac::<Sha256>(password, &salt, kdf.iterations, &mut *key);
+    match kdf.algorithm {
+        KdfAlgorithm::Pbkdf2Sha256 => {
+            if !(1..=2_000_000).contains(&kdf.iterations)
+                || kdf.memory_kib != 0
+                || kdf.parallelism != 0
+            {
+                return Err(CryptoError::InvalidKdfParameters);
+            }
+            pbkdf2_hmac::<Sha256>(password, &salt[..], kdf.iterations, &mut *key);
+        }
+        KdfAlgorithm::Argon2id => {
+            if !(1..=MAX_ARGON2_TIME_COST).contains(&kdf.iterations)
+                || !(8..=MAX_ARGON2_MEMORY_KIB).contains(&kdf.memory_kib)
+                || !(1..=MAX_ARGON2_PARALLELISM).contains(&kdf.parallelism)
+                || kdf.memory_kib < 8 * kdf.parallelism
+            {
+                return Err(CryptoError::InvalidKdfParameters);
+            }
+            let params = argon2::Params::new(
+                kdf.memory_kib,
+                kdf.iterations,
+                kdf.parallelism,
+                Some(KEY_LEN),
+            )
+            .map_err(|_| CryptoError::InvalidKdfParameters)?;
+            argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params)
+                .hash_password_into(password, &salt[..], &mut *key)
+                .map_err(|_| CryptoError::InvalidKdfParameters)?;
+        }
+    }
     Ok(key)
 }
 
@@ -65,9 +116,7 @@ pub fn generate_vault_key() -> Zeroizing<[u8; KEY_LEN]> {
 
 /// Create a wrapping entry that protects the vault key with a password.
 ///
-/// 1. Derives a wrapping key from the password via PBKDF2.
-/// 2. Encrypts the vault key with AES-256-CBC using the wrapping key.
-/// 3. Computes an HMAC over the wrapped bytes for fast password verification.
+/// Derives an Argon2id key and wraps the vault key with AES-256-GCM.
 pub fn wrap_vault_key(
     vault_key: &[u8; KEY_LEN],
     password: &[u8],
@@ -75,40 +124,41 @@ pub fn wrap_vault_key(
 ) -> Result<WrappingEntry, CryptoError> {
     let kdf = KdfParams::new_random();
     let wrapping_key = derive_key(password, &kdf)?;
-    let wrapping_mac_key = derive_mac_key(&*wrapping_key)?;
-
-    let wrapped = encrypt(vault_key, &wrapping_key);
-    let hmac = compute_hmac(&*wrapping_mac_key, &wrapped)?;
+    let wrapped = encrypt_gcm(vault_key, &*wrapping_key, WRAP_AAD)?;
 
     Ok(WrappingEntry {
         id: Uuid::new_v4().to_string(),
         label,
         kdf,
+        wrap_version: 2,
         wrapped_vault_key: BASE64_STANDARD.encode(&wrapped),
-        wrapped_key_hmac: BASE64_STANDARD.encode(hmac),
+        wrapped_key_hmac: String::new(),
     })
 }
 
 /// Try to unwrap the vault key from a wrapping entry using a password.
 ///
-/// Returns `Ok(Some(vault_key))` if the password is correct (HMAC verifies),
+/// Returns `Ok(Some(vault_key))` if the password is correct,
 /// `Ok(None)` if the password is wrong, or `Err` on a crypto setup failure.
 pub fn unwrap_vault_key(
     entry: &WrappingEntry,
     password: &[u8],
 ) -> Result<Option<Zeroizing<[u8; KEY_LEN]>>, CryptoError> {
     let wrapping_key = derive_key(password, &entry.kdf)?;
-    let wrapping_mac_key = derive_mac_key(&*wrapping_key)?;
-
     let wrapped_bytes = entry.wrapped_vault_key_bytes();
-    let expected_hmac = entry.wrapped_key_hmac_bytes();
-
-    // Fast rejection: check HMAC before attempting decryption.
-    if !verify_hmac(&*wrapping_mac_key, &wrapped_bytes, &expected_hmac)? {
-        return Ok(None);
-    }
-
-    let decrypted = match decrypt(&wrapped_bytes, &*wrapping_key) {
+    let decrypted = match entry.wrap_version {
+        1 => {
+            let wrapping_mac_key = derive_mac_key(&*wrapping_key)?;
+            let expected_hmac = entry.wrapped_key_hmac_bytes();
+            if !verify_hmac(&*wrapping_mac_key, &wrapped_bytes, &expected_hmac)? {
+                return Ok(None);
+            }
+            decrypt(&wrapped_bytes, &*wrapping_key).map_err(|_| CryptoError::Decryption)
+        }
+        2 => decrypt_gcm(&wrapped_bytes, &*wrapping_key, WRAP_AAD),
+        _ => return Err(CryptoError::InvalidKdfParameters),
+    };
+    let decrypted = match decrypted {
         Ok(d) => d,
         Err(_) => return Ok(None),
     };
@@ -120,6 +170,60 @@ pub fn unwrap_vault_key(
     let mut vault_key = Zeroizing::new([0u8; KEY_LEN]);
     vault_key.copy_from_slice(&decrypted);
     Ok(Some(vault_key))
+}
+
+/// Encrypt new-format vault data with AES-256-GCM. The returned bytes are
+/// nonce || ciphertext || authentication tag.
+pub fn encrypt_v4(plaintext: &[u8], key: &[u8; KEY_LEN]) -> Result<Vec<u8>, CryptoError> {
+    encrypt_gcm(plaintext, key, DATA_AAD)
+}
+
+/// Decrypt new-format vault data. Authentication failure never returns
+/// plaintext.
+pub fn decrypt_v4(encrypted: &[u8], key: &[u8]) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
+    decrypt_gcm(encrypted, key, DATA_AAD).map_err(|_| CryptoError::Aead)
+}
+
+fn encrypt_gcm(plaintext: &[u8], key: &[u8], aad: &[u8]) -> Result<Vec<u8>, CryptoError> {
+    let cipher = Aes256Gcm::new_from_slice(key).map_err(|_| CryptoError::Aead)?;
+    let nonce_bytes = rand::random::<[u8; GCM_NONCE_LEN]>();
+    let nonce = Nonce::try_from(nonce_bytes.as_slice()).map_err(|_| CryptoError::Aead)?;
+    let ciphertext = cipher
+        .encrypt(
+            &nonce,
+            Payload {
+                msg: plaintext,
+                aad,
+            },
+        )
+        .map_err(|_| CryptoError::Aead)?;
+    let mut out = Vec::with_capacity(GCM_NONCE_LEN + ciphertext.len());
+    out.extend_from_slice(&nonce_bytes);
+    out.extend_from_slice(&ciphertext);
+    Ok(out)
+}
+
+fn decrypt_gcm(
+    encrypted: &[u8],
+    key: &[u8],
+    aad: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
+    if encrypted.len() < GCM_NONCE_LEN + 16 {
+        return Err(CryptoError::Decryption);
+    }
+    let cipher = Aes256Gcm::new_from_slice(key).map_err(|_| CryptoError::Aead)?;
+    let (nonce, ciphertext) = encrypted.split_at(GCM_NONCE_LEN);
+    let nonce = Nonce::try_from(nonce).map_err(|_| CryptoError::Aead)?;
+    cipher
+        .decrypt(
+            &nonce,
+            Payload {
+                msg: ciphertext,
+                aad,
+            },
+        )
+        .map(Zeroizing::new)
+        .map_err(|_| CryptoError::Aead)
 }
 
 /// Encrypt plaintext with AES-256-CBC. Returns IV || ciphertext.
@@ -222,8 +326,11 @@ mod tests {
     #[test]
     fn derive_key_produces_deterministic_result() {
         let kdf = KdfParams {
+            algorithm: KdfAlgorithm::Pbkdf2Sha256,
             salt: BASE64_STANDARD.encode([0u8; 32]),
             iterations: 1000,
+            memory_kib: 0,
+            parallelism: 0,
         };
         let password = b"password";
         let key1 = derive_key(password, &kdf).unwrap();
@@ -234,10 +341,83 @@ mod tests {
     #[test]
     fn derive_key_rejects_invalid_salt() {
         let kdf = KdfParams {
+            algorithm: KdfAlgorithm::Pbkdf2Sha256,
             salt: "not-valid-base64!!!".to_string(),
             iterations: 1000,
+            memory_kib: 0,
+            parallelism: 0,
         };
         assert!(derive_key(b"password", &kdf).is_err());
+    }
+
+    #[test]
+    fn argon2id_derivation_is_deterministic_and_bounded() {
+        let kdf = KdfParams {
+            algorithm: KdfAlgorithm::Argon2id,
+            salt: BASE64_STANDARD.encode([7u8; 32]),
+            iterations: 2,
+            memory_kib: 19_456,
+            parallelism: 1,
+        };
+        let first = derive_key(b"password", &kdf).unwrap();
+        let second = derive_key(b"password", &kdf).unwrap();
+        assert_eq!(*first, *second);
+        let mut invalid = kdf;
+        invalid.memory_kib = MAX_ARGON2_MEMORY_KIB + 1;
+        assert!(matches!(
+            derive_key(b"password", &invalid),
+            Err(CryptoError::InvalidKdfParameters)
+        ));
+    }
+
+    #[test]
+    fn legacy_kdf_parameters_deserialize_with_legacy_defaults() {
+        let params: KdfParams = serde_json::from_str(
+            r#"{"salt":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","iterations":200000}"#,
+        )
+        .unwrap();
+        assert_eq!(params.algorithm, KdfAlgorithm::Pbkdf2Sha256);
+        assert_eq!(params.memory_kib, 0);
+        assert_eq!(params.parallelism, 0);
+    }
+
+    #[test]
+    fn gcm_authenticates_vault_data_and_key_wrapping() {
+        let key = [42u8; 32];
+        let ciphertext = encrypt_v4(b"vault data", &key).unwrap();
+        assert_eq!(
+            decrypt_v4(&ciphertext, &key).unwrap().as_slice(),
+            b"vault data"
+        );
+        let mut tampered = ciphertext.clone();
+        *tampered.last_mut().unwrap() ^= 1;
+        assert!(decrypt_v4(&tampered, &key).is_err());
+        assert!(decrypt_v4(&ciphertext, &[9u8; 32]).is_err());
+
+        let wrapped = encrypt_gcm(&key, &[8u8; 32], WRAP_AAD).unwrap();
+        assert_eq!(
+            decrypt_gcm(&wrapped, &[8u8; 32], WRAP_AAD)
+                .unwrap()
+                .as_slice(),
+            &key
+        );
+        assert!(decrypt_gcm(&wrapped, &[8u8; 32], DATA_AAD).is_err());
+    }
+
+    #[test]
+    fn aes_256_gcm_matches_nist_zero_length_vector() {
+        // NIST SP 800-38D, AES-256-GCM with a zero key/nonce, empty plaintext
+        // and empty AAD. The stored wire format prepends the 12-byte nonce.
+        let mut vector = vec![0u8; GCM_NONCE_LEN];
+        vector.extend_from_slice(&[
+            0x53, 0x0f, 0x8a, 0xfb, 0xc7, 0x45, 0x36, 0xb9, 0xa9, 0x63, 0xb4, 0xf1, 0xc4, 0xcb,
+            0x73, 0x8b,
+        ]);
+        assert!(
+            decrypt_gcm(&vector, &[0u8; KEY_LEN], &[])
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

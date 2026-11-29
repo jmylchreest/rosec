@@ -8,6 +8,7 @@ use zeroize::Zeroizing;
 pub enum VaultVersion {
     V2,
     V3,
+    V4,
 }
 impl TryFrom<u32> for VaultVersion {
     type Error = anyhow::Error;
@@ -15,6 +16,7 @@ impl TryFrom<u32> for VaultVersion {
         match value {
             2 => Ok(Self::V2),
             3 => Ok(Self::V3),
+            4 => Ok(Self::V4),
             _ => anyhow::bail!("unsupported vault version: {value}"),
         }
     }
@@ -24,6 +26,7 @@ impl VaultVersion {
         match self {
             Self::V2 => 2,
             Self::V3 => 3,
+            Self::V4 => 4,
         }
     }
 }
@@ -133,6 +136,16 @@ pub fn encode(data: &VaultData, version: VaultVersion) -> anyhow::Result<Zeroizi
                 })
                 .collect(),
         })?,
+        VaultVersion::V4 => serde_json::to_vec(&V3Ref {
+            items: data
+                .items
+                .iter()
+                .map(|i| V3ItemRef {
+                    item: v2_ref(i),
+                    content_types: &i.content_types,
+                })
+                .collect(),
+        })?,
     };
     Ok(Zeroizing::new(bytes))
 }
@@ -156,7 +169,7 @@ pub fn decode(bytes: &[u8], version: VaultVersion) -> anyhow::Result<VaultData> 
                     .collect(),
             }
         }
-        VaultVersion::V3 => {
+        VaultVersion::V3 | VaultVersion::V4 => {
             let wire: V3 = serde_json::from_slice(bytes)?;
             VaultData {
                 items: wire
@@ -178,8 +191,8 @@ pub fn decode(bytes: &[u8], version: VaultVersion) -> anyhow::Result<VaultData> 
     validate(&data)?;
     Ok(data)
 }
-/// Bind v3 integrity to its format so changing the header to v2 cannot trick an
-/// older reader into dropping metadata. V2 MAC bytes remain exactly compatible.
+/// Bind legacy CBC/HMAC formats to their format so changing a header cannot
+/// trick a reader into dropping metadata. V2 MAC bytes remain compatible.
 pub(crate) fn mac_input(version: VaultVersion, ciphertext: &[u8]) -> std::borrow::Cow<'_, [u8]> {
     match version {
         VaultVersion::V2 => std::borrow::Cow::Borrowed(ciphertext),
@@ -188,6 +201,10 @@ pub(crate) fn mac_input(version: VaultVersion, ciphertext: &[u8]) -> std::borrow
             input.extend_from_slice(ciphertext);
             std::borrow::Cow::Owned(input)
         }
+        // v4 vaults authenticate data with AES-GCM and carry no HMAC, so this
+        // path is unreachable for them; keep the match exhaustive without
+        // inventing a binding that no writer uses.
+        VaultVersion::V4 => std::borrow::Cow::Borrowed(ciphertext),
     }
 }
 
@@ -213,6 +230,11 @@ mod tests {
             decode(&v3, VaultVersion::V3).unwrap().items[0].content_types["secret"],
             "application/octet-stream"
         );
-        assert!(VaultVersion::try_from(4).is_err());
+        let v4 = encode(&data, VaultVersion::V4).unwrap();
+        assert_eq!(
+            decode(&v4, VaultVersion::V4).unwrap().items[0].content_types["secret"],
+            "application/octet-stream"
+        );
+        assert_eq!(VaultVersion::try_from(4).unwrap(), VaultVersion::V4);
     }
 }

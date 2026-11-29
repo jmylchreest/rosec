@@ -49,6 +49,10 @@ sha1 = "0.11.0"
 sha2 = "0.11.2"
 data-encoding = "2.11.1"
 aes = { version = "0.9.4", features = ["zeroize"] }
+aes-gcm = { version = "0.11", features = ["zeroize"] }
+ctr = { version = "0.10", features = ["zeroize"] }
+ghash = { version = "0.6", features = ["zeroize"] }
+polyval = { version = "0.7", features = ["zeroize"] }
 cbc = { version = "0.2.1", features = ["alloc", "zeroize"] }
 hmac = "0.13.0"
 hkdf = "0.13.0"
@@ -67,6 +71,7 @@ semver = { version = "1", features = ["serde"] }
 minisign = "0.10"
 minisign-verify = "0.3"
 pbkdf2 = "0.13.0"
+argon2 = { version = "0.6.0", features = ["zeroize"] }
 tempfile = "3"
 clap = { version = "4", features = ["derive", "wrap_help"] }
 url = "2"

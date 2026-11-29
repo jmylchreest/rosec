@@ -1068,12 +1068,12 @@ async fn recovery_validates_snapshot_and_excludes_active_writers() {
         serde_json::from_slice::<VaultFile>(&std::fs::read(&path).unwrap())
             .unwrap()
             .version,
-        2
+        4
     );
 }
 
 #[tokio::test]
-async fn mime_changes_format_only_when_needed_and_can_return_to_v2() {
+async fn mime_updates_stay_in_authenticated_v4_format() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("vault");
     let vault = LocalVault::new("test", &path);
@@ -1096,7 +1096,7 @@ async fn mime_changes_format_only_when_needed_and_can_return_to_v2() {
         )
         .await
         .unwrap();
-    assert_eq!(file().version, 2);
+    assert_eq!(file().version, 4);
     let original = std::fs::read(&path).unwrap();
     vault.lock().await.unwrap();
     vault.unlock(password()).await.unwrap();
@@ -1116,8 +1116,8 @@ async fn mime_changes_format_only_when_needed_and_can_return_to_v2() {
         )
         .await
         .unwrap();
-    assert_eq!(file().version, 3);
-    let v3_bytes = std::fs::read(&path).unwrap();
+    assert_eq!(file().version, 4);
+    let v4_bytes = std::fs::read(&path).unwrap();
     let backups = || {
         std::fs::read_dir(dir.path())
             .unwrap()
@@ -1125,8 +1125,7 @@ async fn mime_changes_format_only_when_needed_and_can_return_to_v2() {
             .filter(|p| p.to_string_lossy().contains(".recovery-"))
             .collect::<Vec<_>>()
     };
-    assert_eq!(backups().len(), 1);
-    assert_eq!(std::fs::read(&backups()[0]).unwrap(), original);
+    assert_eq!(backups().len(), 0);
     vault
         .update_item(
             &id,
@@ -1143,7 +1142,7 @@ async fn mime_changes_format_only_when_needed_and_can_return_to_v2() {
         .unwrap();
     assert_eq!(
         backups().len(),
-        1,
+        0,
         "same-format writes need no recovery snapshot"
     );
     vault.lock().await.unwrap();
@@ -1160,14 +1159,14 @@ async fn mime_changes_format_only_when_needed_and_can_return_to_v2() {
         "text/plain"
     );
     vault.lock().await.unwrap();
-    let mut tampered: VaultFile = serde_json::from_slice(&v3_bytes).unwrap();
+    let mut tampered: VaultFile = serde_json::from_slice(&v4_bytes).unwrap();
     tampered.version = 2;
     std::fs::write(&path, serde_json::to_vec(&tampered).unwrap()).unwrap();
     assert!(matches!(
         vault.unlock(password()).await,
         Err(ProviderError::AuthFailed)
     ));
-    std::fs::write(&path, &v3_bytes).unwrap();
+    std::fs::write(&path, &v4_bytes).unwrap();
     vault.unlock(password()).await.unwrap();
     vault
         .update_item(
@@ -1179,8 +1178,8 @@ async fn mime_changes_format_only_when_needed_and_can_return_to_v2() {
         )
         .await
         .unwrap();
-    assert_eq!(file().version, 2);
-    assert_eq!(backups().len(), 2);
+    assert_eq!(file().version, 4);
+    assert_eq!(backups().len(), 0);
     vault.lock().await.unwrap();
     vault.unlock(password()).await.unwrap();
     assert_eq!(
@@ -1199,29 +1198,6 @@ async fn mime_changes_format_only_when_needed_and_can_return_to_v2() {
             .unwrap()
             .content_type,
         "text/plain"
-    );
-    vault.lock().await.unwrap();
-    let v3_snapshot = backups()
-        .into_iter()
-        .find(|p| {
-            serde_json::from_slice::<VaultFile>(&std::fs::read(p).unwrap())
-                .unwrap()
-                .version
-                == 3
-        })
-        .unwrap();
-    vault
-        .restore_snapshot(&v3_snapshot, b"fixture-password")
-        .await
-        .unwrap();
-    vault.unlock(password()).await.unwrap();
-    assert_eq!(
-        vault
-            .get_secret_value(&id, "secret")
-            .await
-            .unwrap()
-            .content_type,
-        mime
     );
 }
 
@@ -1275,7 +1251,7 @@ async fn replacement_and_invalid_mime_metadata_are_consistent() {
         serde_json::from_slice::<VaultFile>(&std::fs::read(path).unwrap())
             .unwrap()
             .version,
-        2
+        4
     );
 }
 
@@ -1312,12 +1288,116 @@ fn wrapping_limits_reject_invalid_counts_and_work() {
     let mut entry = crypto::wrap_vault_key(&[0; 32], b"fixture", None).unwrap();
     assert!(validate_wrapping_work(std::slice::from_ref(&entry)).is_ok());
     assert!(validate_wrapping_work(&vec![entry.clone(); MAX_WRAPPING_ENTRIES + 1]).is_err());
+    entry.kdf.algorithm = crate::types::KdfAlgorithm::Pbkdf2Sha256;
+    entry.kdf.memory_kib = 0;
+    entry.kdf.parallelism = 0;
     entry.kdf.iterations = MAX_ENTRY_KDF_ITERATIONS;
     assert!(validate_wrapping_work(&vec![entry.clone(); 5]).is_err());
     entry.kdf.iterations += 1;
     assert!(validate_wrapping_work(std::slice::from_ref(&entry)).is_err());
     entry.kdf.iterations = 0;
     assert!(validate_wrapping_work(&[entry]).is_err());
+
+    let mut argon = crypto::wrap_vault_key(&[0; 32], b"fixture", None).unwrap();
+    argon.kdf.memory_kib = 65_536;
+    argon.kdf.iterations = 5;
+    argon.kdf.parallelism = 8;
+    assert!(validate_wrapping_work(&[argon]).is_err());
+
+    // Memory counts towards the limit: many high-memory slots are refused
+    // even when their pass count alone looks small.
+    let mut high_memory = crypto::wrap_vault_key(&[0; 32], b"fixture", None).unwrap();
+    high_memory.kdf.memory_kib = 65_536;
+    high_memory.kdf.iterations = 2;
+    high_memory.kdf.parallelism = 1;
+    assert!(validate_wrapping_work(&vec![high_memory; MAX_WRAPPING_ENTRIES]).is_err());
+}
+
+#[tokio::test]
+async fn legacy_v2_and_v3_vaults_keep_their_format_on_write() {
+    for version in [format::VaultVersion::V2, format::VaultVersion::V3] {
+        let temp = NamedTempFile::new().unwrap();
+        std::fs::remove_file(temp.path()).unwrap();
+        let path = temp.path().to_path_buf();
+        let password = b"legacy fixture password";
+        let vault_key = [23u8; 32];
+        let kdf = crate::types::KdfParams {
+            algorithm: crate::types::KdfAlgorithm::Pbkdf2Sha256,
+            salt: BASE64_STANDARD.encode([3u8; 32]),
+            iterations: 1_000,
+            memory_kib: 0,
+            parallelism: 0,
+        };
+        let wrapping_key = crypto::derive_key(password, &kdf).unwrap();
+        let wrapped = crypto::encrypt(&vault_key, &wrapping_key);
+        let wrapping_mac_key = crypto::derive_mac_key(&*wrapping_key).unwrap();
+        let wrapping_hmac = crypto::compute_hmac(&*wrapping_mac_key, &wrapped).unwrap();
+        let entry = WrappingEntry {
+            id: "legacy-entry".into(),
+            label: Some("legacy".into()),
+            kdf,
+            wrap_version: 1,
+            wrapped_vault_key: BASE64_STANDARD.encode(wrapped),
+            wrapped_key_hmac: BASE64_STANDARD.encode(wrapping_hmac),
+        };
+        let data = VaultData::default();
+        let plaintext = format::encode(&data, version).unwrap();
+        let encrypted = crypto::encrypt(&plaintext, &vault_key);
+        let data_mac_key = crypto::derive_mac_key(&vault_key).unwrap();
+        let hmac =
+            crypto::compute_hmac(&*data_mac_key, &format::mac_input(version, &encrypted)).unwrap();
+        let mut file = VaultFile::new(vec![entry], &encrypted, &hmac);
+        file.version = version.number();
+        let mut legacy_wire = serde_json::to_value(&file).unwrap();
+        let entry = &mut legacy_wire["wrapping_entries"][0];
+        entry.as_object_mut().unwrap().remove("wrap_version");
+        let kdf = entry["kdf"].as_object_mut().unwrap();
+        kdf.remove("algorithm");
+        kdf.remove("memory_kib");
+        kdf.remove("parallelism");
+        std::fs::write(&path, serde_json::to_vec(&legacy_wire).unwrap()).unwrap();
+
+        let provider = LocalVault::new("legacy", &path);
+        provider
+            .unlock(UnlockInput::Password(Zeroizing::new(
+                String::from_utf8(password.to_vec()).unwrap(),
+            )))
+            .await
+            .unwrap();
+        provider
+            .create_item(
+                NewItem {
+                    content_types: Default::default(),
+                    label: "migration check".into(),
+                    item_type: None,
+                    attributes: HashMap::new(),
+                    secrets: HashMap::from([(
+                        "secret".into(),
+                        SecretBytes::new(b"preserved".to_vec()),
+                    )]),
+                },
+                false,
+            )
+            .await
+            .unwrap();
+
+        // Writing must keep the existing format so older rosec builds can
+        // still open the vault; only new vaults start at v4.
+        let written: VaultFile = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(written.version, version.number());
+        assert!(!written.hmac.is_empty());
+        assert_eq!(written.wrapping_entries[0].wrap_version, 1);
+
+        provider.lock().await.unwrap();
+        provider
+            .unlock(UnlockInput::Password(Zeroizing::new(
+                String::from_utf8(password.to_vec()).unwrap(),
+            )))
+            .await
+            .unwrap();
+        assert_eq!(provider.list_items().await.unwrap().len(), 1);
+        provider.lock().await.unwrap();
+    }
 }
 
 #[tokio::test]

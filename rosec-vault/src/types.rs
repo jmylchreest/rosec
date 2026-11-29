@@ -5,15 +5,38 @@ use rand::Rng;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-pub const VAULT_FORMAT_VERSION: u32 = 2;
+pub const VAULT_FORMAT_VERSION: u32 = 4;
 pub const DEFAULT_PBKDF2_ITERATIONS: u32 = 200_000;
+pub const DEFAULT_ARGON2_MEMORY_KIB: u32 = 19_456;
+pub const DEFAULT_ARGON2_ITERATIONS: u32 = 2;
+pub const DEFAULT_ARGON2_PARALLELISM: u32 = 1;
 pub const META_SIDECAR_VERSION: u32 = 1;
 
-/// Parameters for PBKDF2 key derivation.
+/// Password KDF used for a wrapping entry.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum KdfAlgorithm {
+    /// Legacy algorithm used by vault formats 2 and 3.
+    #[default]
+    Pbkdf2Sha256,
+    Argon2id,
+}
+
+/// Versioned parameters for password key derivation. Missing fields deserialize
+/// as PBKDF2 so existing v2/v3 vaults remain readable.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KdfParams {
+    #[serde(default)]
+    pub algorithm: KdfAlgorithm,
     pub salt: String,
+    /// PBKDF2 rounds or Argon2id time cost, depending on `algorithm`.
     pub iterations: u32,
+    /// Argon2id memory cost in KiB; zero for legacy PBKDF2 entries.
+    #[serde(default)]
+    pub memory_kib: u32,
+    /// Argon2id parallelism; zero for legacy PBKDF2 entries.
+    #[serde(default)]
+    pub parallelism: u32,
 }
 
 impl KdfParams {
@@ -21,8 +44,11 @@ impl KdfParams {
         let mut salt = [0u8; 32];
         rand::rng().fill_bytes(&mut salt);
         Self {
+            algorithm: KdfAlgorithm::Argon2id,
             salt: BASE64_STANDARD.encode(salt),
-            iterations: DEFAULT_PBKDF2_ITERATIONS,
+            iterations: DEFAULT_ARGON2_ITERATIONS,
+            memory_kib: DEFAULT_ARGON2_MEMORY_KIB,
+            parallelism: DEFAULT_ARGON2_PARALLELISM,
         }
     }
 }
@@ -36,9 +62,8 @@ impl Default for KdfParams {
 /// A single key-wrapping entry.
 ///
 /// Each entry wraps the same vault key with a different password-derived key.
-/// To unlock, the daemon tries each entry: password -> PBKDF2(salt, iterations) ->
-/// wrapping key -> AES-unwrap(wrapped_vault_key). If the unwrapped key produces
-/// a valid HMAC over the encrypted data, it's the correct vault key.
+/// New entries use Argon2id and AES-GCM; old PBKDF2/CBC/HMAC entries remain
+/// supported so existing vaults can migrate without invalidating passwords.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WrappingEntry {
     /// Unique identifier for this wrapping entry (for add/remove operations).
@@ -46,15 +71,22 @@ pub struct WrappingEntry {
     /// Optional human-readable label (e.g. "master password", "login password").
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
-    /// KDF parameters (salt + iterations) for this entry's password derivation.
+    /// Versioned KDF parameters for this entry's password derivation.
     pub kdf: KdfParams,
+    /// 1 is legacy AES-CBC + HMAC; 2 is AES-256-GCM.
+    #[serde(default = "legacy_wrap_version")]
+    pub wrap_version: u32,
     /// The vault key encrypted (wrapped) with the password-derived key.
-    /// Format: base64(IV || AES-256-CBC(vault_key)).
+    /// Format: base64(IV || AES-256-CBC(vault_key)) for v1 or
+    /// base64(nonce || AES-256-GCM(vault_key)) for v2.
     pub wrapped_vault_key: String,
-    /// HMAC-SHA256 of the wrapped_vault_key bytes, keyed with a MAC key derived
-    /// from the wrapping key. Used to verify correct password before attempting
-    /// full vault decryption.
+    /// Legacy HMAC-SHA256 over wrapped_vault_key, present for wrap version 1.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub wrapped_key_hmac: String,
+}
+
+fn legacy_wrap_version() -> u32 {
+    1
 }
 
 impl WrappingEntry {
@@ -116,7 +148,7 @@ impl std::fmt::Debug for VaultData {
     }
 }
 
-/// On-disk vault file format (v2 with key wrapping).
+/// On-disk vault file format (v4 uses AES-GCM; v2/v3 remain readable).
 ///
 /// The vault key is a random 32-byte key that encrypts the vault data.
 /// Each `WrappingEntry` in `wrapping_entries` wraps this vault key with
@@ -129,10 +161,11 @@ pub struct VaultFile {
     /// with a different password.
     pub wrapping_entries: Vec<WrappingEntry>,
     /// The vault data encrypted with the vault key.
-    /// Format: base64(IV || AES-256-CBC(json(VaultData))).
+    /// Format is versioned: legacy versions use CBC; v4 uses AES-256-GCM.
     pub encrypted_data: String,
-    /// HMAC-SHA256 of the encrypted_data bytes, keyed with a MAC key
-    /// derived from the vault key. Used for integrity verification.
+    /// Legacy HMAC-SHA256 of encrypted_data. Empty/omitted for v4, where the
+    /// AES-GCM authentication tag is embedded in encrypted_data.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub hmac: String,
 }
 

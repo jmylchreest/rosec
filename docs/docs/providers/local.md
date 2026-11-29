@@ -1,6 +1,6 @@
 # Local Vault Provider
 
-The `local` provider stores secrets in an AES-256-CBC encrypted file on disk. It is the only provider with full write support — items can be created, updated, and deleted via the D-Bus Secret Service API or via `libsecret`-compatible applications.
+The `local` provider stores secrets in an authenticated encrypted vault file on disk. New vaults use AES-256-GCM; existing v2/v3 vaults remain readable in their original format and move to v4 only through an explicit migration. It is the only provider with full write support — items can be created, updated, and deleted via the D-Bus Secret Service API or via `libsecret`-compatible applications.
 
 ## When to use
 
@@ -161,31 +161,30 @@ destination. Item edits and alias changes have their own lifecycles.
 
 | Parameter | Value |
 |---|---|
-| Data encryption | AES-256-CBC |
-| Key derivation (unlock) | PBKDF2-HMAC-SHA256, 600 000 iterations |
-| Key wrapping | PBKDF2-HMAC-SHA256 → AES-256-CBC wrap of vault key |
-| MAC | HMAC-SHA256, HKDF-derived key (`salt = b"rosec-vault-mac-v1"`) |
+| Data encryption (v4) | AES-256-GCM; stored as nonce \|\| ciphertext \|\| tag, with version-bound associated data |
+| Key derivation for new password slots | Argon2id, 19 456 KiB, 2 passes, 1 lane; parameters and per-slot salt are stored. Input limits cap one slot at 65 536 KiB |
+| Key wrapping for new password slots | Argon2id → AES-256-GCM |
+| Legacy compatibility | v2/v3 data and PBKDF2-SHA256 + AES-256-CBC/HMAC password slots remain readable |
 | Vault key | 32 bytes, `rand::rng().fill_bytes()` |
-| IV | 16 bytes random per encryption |
+| GCM nonce | 12 random bytes per encryption |
 
-The vault file is JSON and stores only ciphertext, HMAC, and the wrapping entries (which contain only the wrapped vault key, KDF parameters, and a label). No plaintext secrets, no master password hash, and no plaintext vault key are ever written to disk.
+The vault file is JSON and stores ciphertext, authentication data, and wrapping entries (which contain only the wrapped vault key, KDF parameters, and an optional label). New v4 files use the GCM tag instead of a separate HMAC. Format-changing writes on legacy vaults retain an encrypted recovery snapshot of the prior file. No plaintext secrets, master password, or plaintext vault key are written to disk.
 
 ## Vault file format
 
 ```json
 {
-  "version": 1,
+  "version": 4,
   "wrapping_entries": [
     {
       "id": "a1b2c3d4...",
       "label": "master",
-      "kdf": { "algorithm": "pbkdf2-sha256", "iterations": 600000, "salt": "..." },
-      "wrapped_key": "..."
+      "kdf": { "algorithm": "argon2id", "iterations": 2, "memory_kib": 19456, "parallelism": 1, "salt": "..." },
+      "wrap_version": 2,
+      "wrapped_vault_key": "base64(nonce || ciphertext || tag)"
     }
   ],
-  "iv": "...",
-  "ciphertext": "...",
-  "hmac": "..."
+  "encrypted_data": "base64(nonce || ciphertext || tag)"
 }
 ```
 

@@ -120,7 +120,7 @@ Full set on the [docs FAQ](https://jmylchreest.github.io/rosec/faq).
 
 **Does the daemon sync between machines?** No. rosec is a local daemon; sync happens within individual providers (Bitwarden and Proton Pass APIs, KeePassXC kdbx via Syncthing, etc.).
 
-**How is the master password stored?** It isn't; only a wrapped key is stored. PBKDF2-SHA256 with a per-vault salt, AES-256 key wrap. Unlocking re-derives the key in memory; locking zeroes it.
+**How is the master password stored?** It isn't. New vaults use Argon2id to derive a key from the password and AES-256-GCM to wrap the random vault key and encrypt vault data. Existing v2/v3 vaults stay in their original format and remain readable; moving them to v4 is an explicit migration, not an automatic write-time upgrade. Unlocking derives keys in memory; locking zeroes them.
 
 **Can I write a custom provider?** Yes. Providers other than `local` are Extism WASM guests. See the [WASM Provider Guide](https://jmylchreest.github.io/rosec/developers/wasm-provider-guide).
 
