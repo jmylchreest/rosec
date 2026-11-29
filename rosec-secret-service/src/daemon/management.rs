@@ -90,18 +90,24 @@ impl RosecManagement {
     ) -> Result<Vec<ProviderListEntry>, FdoError> {
         log_dbus_caller("management", "ProviderList", &header);
         let providers = self.state.providers_ordered();
+        let (providers, statuses) = self
+            .state
+            .run_on_tokio(async move {
+                // Collect in provider order and let every status call finish.
+                let statuses =
+                    futures_util::future::join_all(providers.iter().map(|p| p.status())).await;
+                (providers, statuses)
+            })
+            .await?;
         let mut entries = Vec::with_capacity(providers.len());
-        for p in providers {
+        for (p, status) in providers.into_iter().zip(statuses) {
             let id = p.id().to_string();
             let name = p.name().to_string();
             let kind = p.kind().to_string();
             let capabilities: Vec<String> =
                 p.capabilities().iter().map(|c| format!("{c:?}")).collect();
-            let status = self
-                .state
-                .run_on_tokio(async move { p.status().await })
-                .await?
-                .map_err(|e| FdoError::Failed(format!("status error for {id}: {e}")))?;
+            let status =
+                status.map_err(|e| FdoError::Failed(format!("status error for {id}: {e}")))?;
             let last_cache_write = status
                 .last_cache_write
                 .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())

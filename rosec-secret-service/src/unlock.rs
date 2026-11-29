@@ -227,13 +227,13 @@ pub async fn unlock_all(
     let providers = state.providers_ordered();
     let mut locked: Vec<_> = Vec::new();
 
-    for provider in &providers {
-        let status = provider
-            .status()
-            .await
-            .map_err(|e| anyhow!("status error for {}: {e}", provider.id()))?;
+    // Distinct providers can answer independently. Retain configured order
+    // for prompts and finish all probes even if one reports an error.
+    let statuses = join_all(providers.iter().map(|provider| provider.status())).await;
+    for (provider, status) in providers.into_iter().zip(statuses) {
+        let status = status.map_err(|e| anyhow!("status error for {}: {e}", provider.id()))?;
         if status.locked {
-            locked.push(Arc::clone(provider));
+            locked.push(provider);
         }
     }
 
