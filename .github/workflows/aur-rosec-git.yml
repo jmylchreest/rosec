@@ -1,0 +1,49 @@
+name: Publish rosec-git to AUR
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/aur-rosec-git.yml'
+      - 'contrib/aur/PKGBUILD-git'
+      - 'contrib/aur/rosec.install'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: aur-rosec-git
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: main
+          persist-credentials: false
+
+      - name: Set PKGBUILD version from Cargo.toml
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+          sed "s|@VERSION@|$version|g" contrib/aur/PKGBUILD-git > PKGBUILD-git-rendered
+
+      - name: Check packaging shell syntax
+        run: |
+          bash -n PKGBUILD-git-rendered
+          bash -n contrib/aur/rosec.install
+
+      - name: Generate SRCINFO and publish changed files
+        uses: KSXGitHub/github-actions-deploy-aur@084b0d9b15415bf9cdb65d44dad1efe37a354050 # v4.2.0
+        with:
+          pkgname: rosec-git
+          pkgbuild: ${{ github.workspace }}/PKGBUILD-git-rendered
+          assets: contrib/aur/rosec.install
+          commit_username: ${{ secrets.AUR_USERNAME }}
+          commit_email: ${{ secrets.AUR_EMAIL }}
+          ssh_private_key: ${{ secrets.AUR_SSH_KEY }}
+          commit_message: "Sync rosec-git packaging from main"
