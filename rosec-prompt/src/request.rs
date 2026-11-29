@@ -239,7 +239,7 @@ fn default_font_size() -> f32 {
     theme_defaults().font_size as f32
 }
 fn default_corner_radius() -> f32 {
-    6.0
+    theme_defaults().corner_radius as f32
 }
 
 #[cfg(test)]
@@ -281,5 +281,9 @@ mod select_tests {
         let themed: PromptRequest =
             serde_json::from_str(r#"{"theme":{"corner_radius":0}}"#).unwrap();
         assert_eq!(themed.theme.corner_radius(), 0.0);
+
+        let oversized: PromptRequest =
+            serde_json::from_str(r#"{"theme":{"corner_radius":80}}"#).unwrap();
+        assert_eq!(oversized.theme.corner_radius(), 64.0);
     }
 }

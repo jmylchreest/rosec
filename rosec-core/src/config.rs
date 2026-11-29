@@ -290,6 +290,9 @@ pub struct PromptTheme {
     pub input_text: String,
     #[serde(default = "default_font_size", alias = "size")]
     pub font_size: u16,
+    /// Corner radius in logical pixels for the prompt window and controls.
+    #[serde(default = "default_corner_radius", alias = "cr")]
+    pub corner_radius: u16,
 }
 
 impl Default for PromptTheme {
@@ -309,6 +312,7 @@ impl Default for PromptTheme {
             input_background: default_input_bg(),
             input_text: default_input_text(),
             font_size: default_font_size(),
+            corner_radius: default_corner_radius(),
         }
     }
 }
@@ -747,6 +751,10 @@ fn default_font_size() -> u16 {
     14
 }
 
+fn default_corner_radius() -> u16 {
+    6
+}
+
 fn default_label_color() -> String {
     "#a6adc8ff".to_string()
 }
@@ -882,6 +890,7 @@ mod tests {
         assert_eq!(theme.border_width, 2);
         assert_eq!(theme.font_family, "monospace");
         assert_eq!(theme.font_size, 14);
+        assert_eq!(theme.corner_radius, 6);
         assert_eq!(theme.input_background, "#181825ff");
         assert_eq!(theme.input_text, "#cdd6f4ff");
         // Confirm/cancel default to empty (meaning "use accent/fg")
@@ -898,12 +907,14 @@ mod tests {
             background = "#000000ff"
             font_size = 20
             border_width = 4
+            corner_radius = 0
         "##;
         let cfg: Config = toml::from_str(toml_str).unwrap();
         let theme = &cfg.prompt.theme;
         assert_eq!(theme.background, "#000000ff");
         assert_eq!(theme.font_size, 20);
         assert_eq!(theme.border_width, 4);
+        assert_eq!(theme.corner_radius, 0);
         // Other fields keep defaults
         assert_eq!(theme.foreground, "#cdd6f4ff");
     }
@@ -916,6 +927,7 @@ mod tests {
             fg = "#eeeeeeff"
             bw = 5
             size = 18
+            cr = 12
         "##;
         let cfg: Config = toml::from_str(toml_str).unwrap();
         let theme = &cfg.prompt.theme;
@@ -923,6 +935,7 @@ mod tests {
         assert_eq!(theme.foreground, "#eeeeeeff");
         assert_eq!(theme.border_width, 5);
         assert_eq!(theme.font_size, 18);
+        assert_eq!(theme.corner_radius, 12);
     }
 
     #[test]
@@ -938,6 +951,10 @@ mod tests {
         assert_eq!(
             deserialized.prompt.theme.font_size,
             cfg.prompt.theme.font_size
+        );
+        assert_eq!(
+            deserialized.prompt.theme.corner_radius,
+            cfg.prompt.theme.corner_radius
         );
     }
 
