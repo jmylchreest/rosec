@@ -290,9 +290,20 @@ pub struct PromptTheme {
     pub input_text: String,
     #[serde(default = "default_font_size", alias = "size")]
     pub font_size: u16,
-    /// Corner radius in logical pixels for the prompt window and controls.
-    #[serde(default = "default_corner_radius", alias = "cr")]
-    pub corner_radius: u16,
+    /// Window corner radius in logical pixels, clamped to 0–64.
+    #[serde(
+        default = "default_window_radius",
+        deserialize_with = "deserialize_prompt_radius",
+        alias = "wr"
+    )]
+    pub window_radius: u16,
+    /// Control corner radius in logical pixels, clamped to 0–64.
+    #[serde(
+        default = "default_control_radius",
+        deserialize_with = "deserialize_prompt_radius",
+        alias = "cr"
+    )]
+    pub control_radius: u16,
 }
 
 impl Default for PromptTheme {
@@ -312,7 +323,8 @@ impl Default for PromptTheme {
             input_background: default_input_bg(),
             input_text: default_input_text(),
             font_size: default_font_size(),
-            corner_radius: default_corner_radius(),
+            window_radius: default_window_radius(),
+            control_radius: default_control_radius(),
         }
     }
 }
@@ -751,8 +763,20 @@ fn default_font_size() -> u16 {
     14
 }
 
-fn default_corner_radius() -> u16 {
+fn default_window_radius() -> u16 {
+    8
+}
+
+fn default_control_radius() -> u16 {
     6
+}
+
+fn deserialize_prompt_radius<'de, D>(deserializer: D) -> Result<u16, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let radius = i64::deserialize(deserializer)?;
+    Ok(radius.clamp(0, 64) as u16)
 }
 
 fn default_label_color() -> String {
@@ -890,7 +914,8 @@ mod tests {
         assert_eq!(theme.border_width, 2);
         assert_eq!(theme.font_family, "monospace");
         assert_eq!(theme.font_size, 14);
-        assert_eq!(theme.corner_radius, 6);
+        assert_eq!(theme.window_radius, 8);
+        assert_eq!(theme.control_radius, 6);
         assert_eq!(theme.input_background, "#181825ff");
         assert_eq!(theme.input_text, "#cdd6f4ff");
         // Confirm/cancel default to empty (meaning "use accent/fg")
@@ -907,14 +932,16 @@ mod tests {
             background = "#000000ff"
             font_size = 20
             border_width = 4
-            corner_radius = 0
+            window_radius = -1
+            control_radius = 80
         "##;
         let cfg: Config = toml::from_str(toml_str).unwrap();
         let theme = &cfg.prompt.theme;
         assert_eq!(theme.background, "#000000ff");
         assert_eq!(theme.font_size, 20);
         assert_eq!(theme.border_width, 4);
-        assert_eq!(theme.corner_radius, 0);
+        assert_eq!(theme.window_radius, 0);
+        assert_eq!(theme.control_radius, 64);
         // Other fields keep defaults
         assert_eq!(theme.foreground, "#cdd6f4ff");
     }
@@ -927,7 +954,8 @@ mod tests {
             fg = "#eeeeeeff"
             bw = 5
             size = 18
-            cr = 12
+            wr = 12
+            cr = 10
         "##;
         let cfg: Config = toml::from_str(toml_str).unwrap();
         let theme = &cfg.prompt.theme;
@@ -935,7 +963,8 @@ mod tests {
         assert_eq!(theme.foreground, "#eeeeeeff");
         assert_eq!(theme.border_width, 5);
         assert_eq!(theme.font_size, 18);
-        assert_eq!(theme.corner_radius, 12);
+        assert_eq!(theme.window_radius, 12);
+        assert_eq!(theme.control_radius, 10);
     }
 
     #[test]
@@ -953,8 +982,12 @@ mod tests {
             cfg.prompt.theme.font_size
         );
         assert_eq!(
-            deserialized.prompt.theme.corner_radius,
-            cfg.prompt.theme.corner_radius
+            deserialized.prompt.theme.window_radius,
+            cfg.prompt.theme.window_radius
+        );
+        assert_eq!(
+            deserialized.prompt.theme.control_radius,
+            cfg.prompt.theme.control_radius
         );
     }
 

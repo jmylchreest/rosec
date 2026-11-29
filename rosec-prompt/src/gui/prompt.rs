@@ -406,7 +406,7 @@ fn view(state: &GuiApp) -> iced::Element<'_, Message> {
                     border: iced::Border {
                         color: state.border,
                         width: 1.0,
-                        radius: state.theme.corner_radius().into(),
+                        radius: state.theme.control_radius().into(),
                     },
                     text_color: None,
                     shadow: iced::Shadow::default(),
@@ -458,7 +458,7 @@ fn view(state: &GuiApp) -> iced::Element<'_, Message> {
                                         state.border
                                     },
                                     width: 1.0,
-                                    radius: state.theme.corner_radius().into(),
+                                    radius: state.theme.control_radius().into(),
                                 },
                                 icon: state.label_color,
                                 placeholder: state.label_color,
@@ -507,7 +507,7 @@ fn view(state: &GuiApp) -> iced::Element<'_, Message> {
                                 border
                             },
                             width: 1.0,
-                            radius: state.theme.corner_radius().into(),
+                            radius: state.theme.control_radius().into(),
                         },
                         icon: lc,
                         placeholder: lc,
@@ -538,7 +538,7 @@ fn view(state: &GuiApp) -> iced::Element<'_, Message> {
         button_style(
             state.confirm_bg,
             state.confirm_text,
-            state.theme.corner_radius(),
+            state.theme.control_radius(),
             s,
         )
     })
@@ -558,7 +558,7 @@ fn view(state: &GuiApp) -> iced::Element<'_, Message> {
         button_style(
             state.cancel_bg,
             state.cancel_text,
-            state.theme.corner_radius(),
+            state.theme.control_radius(),
             s,
         )
     })
@@ -613,7 +613,7 @@ fn view(state: &GuiApp) -> iced::Element<'_, Message> {
             border: iced::Border {
                 color: state.border,
                 width: state.theme.border_width,
-                radius: state.theme.corner_radius().into(),
+                radius: state.theme.window_radius().into(),
             },
             text_color: None,
             shadow: iced::Shadow::default(),

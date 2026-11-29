@@ -314,7 +314,7 @@ fn view(state: &TotpApp) -> iced::Element<'_, TotpMessage> {
         digit_color,
         state.input_bg,
         state.border,
-        state.theme.corner_radius(),
+        state.theme.control_radius(),
     ))
     .width(Length::Fill)
     .align_x(iced::alignment::Horizontal::Center)
@@ -355,7 +355,7 @@ fn view(state: &TotpApp) -> iced::Element<'_, TotpMessage> {
         button_style(
             state.confirm_bg,
             state.confirm_text_color,
-            state.theme.corner_radius(),
+            state.theme.control_radius(),
             s,
         )
     })
@@ -380,7 +380,7 @@ fn view(state: &TotpApp) -> iced::Element<'_, TotpMessage> {
         button_style(
             state.cancel_bg,
             state.cancel_text_color,
-            state.theme.corner_radius(),
+            state.theme.control_radius(),
             s,
         )
     })
@@ -407,7 +407,7 @@ fn view(state: &TotpApp) -> iced::Element<'_, TotpMessage> {
             border: iced::Border {
                 color: state.border,
                 width: state.theme.border_width,
-                radius: state.theme.corner_radius().into(),
+                radius: state.theme.window_radius().into(),
             },
             text_color: None,
             shadow: iced::Shadow::default(),

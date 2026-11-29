@@ -163,17 +163,28 @@ pub(crate) struct ThemeConfig {
     pub(crate) input_text: String,
     #[serde(default = "default_font_size", alias = "size")]
     pub(crate) font_size: f32,
-    /// Corner radius in logical pixels, shared by prompt controls and window.
-    #[serde(default = "default_corner_radius", alias = "cr")]
-    pub(crate) corner_radius: f32,
+    /// Window corner radius in logical pixels.
+    #[serde(default = "default_window_radius", alias = "wr")]
+    pub(crate) window_radius: f32,
+    /// Control corner radius in logical pixels.
+    #[serde(default = "default_control_radius", alias = "cr")]
+    pub(crate) control_radius: f32,
 }
 
 impl ThemeConfig {
-    pub(crate) fn corner_radius(&self) -> f32 {
-        if self.corner_radius.is_finite() {
-            self.corner_radius.clamp(0.0, 64.0)
+    pub(crate) fn window_radius(&self) -> f32 {
+        if self.window_radius.is_finite() {
+            self.window_radius.clamp(0.0, 64.0)
         } else {
-            default_corner_radius()
+            default_window_radius()
+        }
+    }
+
+    pub(crate) fn control_radius(&self) -> f32 {
+        if self.control_radius.is_finite() {
+            self.control_radius.clamp(0.0, 64.0)
+        } else {
+            default_control_radius()
         }
     }
 }
@@ -196,7 +207,8 @@ impl Default for ThemeConfig {
             input_background: t.input_background.clone(),
             input_text: t.input_text.clone(),
             font_size: t.font_size as f32,
-            corner_radius: default_corner_radius(),
+            window_radius: default_window_radius(),
+            control_radius: default_control_radius(),
         }
     }
 }
@@ -238,8 +250,11 @@ fn default_input_text() -> String {
 fn default_font_size() -> f32 {
     theme_defaults().font_size as f32
 }
-fn default_corner_radius() -> f32 {
-    theme_defaults().corner_radius as f32
+fn default_window_radius() -> f32 {
+    theme_defaults().window_radius as f32
+}
+fn default_control_radius() -> f32 {
+    theme_defaults().control_radius as f32
 }
 
 #[cfg(test)]
@@ -274,16 +289,19 @@ mod select_tests {
     }
 
     #[test]
-    fn corner_radius_is_themeable_and_defaults_for_existing_requests() {
+    fn window_and_control_radii_are_themeable_and_default_for_existing_requests() {
         let default: PromptRequest = serde_json::from_str(r#"{"title":"x"}"#).unwrap();
-        assert_eq!(default.theme.corner_radius(), 6.0);
+        assert_eq!(default.theme.window_radius(), 8.0);
+        assert_eq!(default.theme.control_radius(), 6.0);
 
         let themed: PromptRequest =
-            serde_json::from_str(r#"{"theme":{"corner_radius":0}}"#).unwrap();
-        assert_eq!(themed.theme.corner_radius(), 0.0);
+            serde_json::from_str(r#"{"theme":{"window_radius":-1,"control_radius":80}}"#).unwrap();
+        assert_eq!(themed.theme.window_radius(), 0.0);
+        assert_eq!(themed.theme.control_radius(), 64.0);
 
-        let oversized: PromptRequest =
-            serde_json::from_str(r#"{"theme":{"corner_radius":80}}"#).unwrap();
-        assert_eq!(oversized.theme.corner_radius(), 64.0);
+        let aliases: PromptRequest =
+            serde_json::from_str(r#"{"theme":{"wr":12,"cr":10}}"#).unwrap();
+        assert_eq!(aliases.theme.window_radius(), 12.0);
+        assert_eq!(aliases.theme.control_radius(), 10.0);
     }
 }

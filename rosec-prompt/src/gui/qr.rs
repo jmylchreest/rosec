@@ -352,7 +352,7 @@ fn view(state: &QrApp) -> iced::Element<'_, QrMessage> {
         button_style(
             state.confirm_bg,
             state.confirm_text,
-            state.theme.corner_radius(),
+            state.theme.control_radius(),
             s,
         )
     })
@@ -376,7 +376,7 @@ fn view(state: &QrApp) -> iced::Element<'_, QrMessage> {
         button_style(
             state.cancel_bg,
             state.cancel_text,
-            state.theme.corner_radius(),
+            state.theme.control_radius(),
             s,
         )
     })
@@ -401,7 +401,7 @@ fn view(state: &QrApp) -> iced::Element<'_, QrMessage> {
             border: iced::Border {
                 color: state.border,
                 width: state.theme.border_width,
-                radius: state.theme.corner_radius().into(),
+                radius: state.theme.window_radius().into(),
             },
             text_color: None,
             shadow: iced::Shadow::default(),

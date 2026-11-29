@@ -186,7 +186,7 @@ fn darken(c: iced::Color, f: f32) -> iced::Color {
 pub(crate) fn button_style(
     bg: iced::Color,
     fg: iced::Color,
-    corner_radius: f32,
+    control_radius: f32,
     status: iced::widget::button::Status,
 ) -> iced::widget::button::Style {
     let base = iced::widget::button::Style {
@@ -195,7 +195,7 @@ pub(crate) fn button_style(
         border: iced::Border {
             color: bg,
             width: 0.0,
-            radius: corner_radius.clamp(0.0, 64.0).into(),
+            radius: control_radius.clamp(0.0, 64.0).into(),
         },
         shadow: iced::Shadow::default(),
         snap: false,
@@ -220,7 +220,7 @@ pub(crate) fn pin_box_row<'a, M: 'a>(
     digit_color: iced::Color,
     box_bg: iced::Color,
     box_border: iced::Color,
-    corner_radius: f32,
+    control_radius: f32,
 ) -> iced::Element<'a, M> {
     use iced::widget::{center, container, text};
     use iced::{Alignment, Background, Length};
@@ -251,7 +251,7 @@ pub(crate) fn pin_box_row<'a, M: 'a>(
                     border: iced::Border {
                         color: box_border,
                         width: 1.0,
-                        radius: corner_radius.clamp(0.0, 64.0).into(),
+                        radius: control_radius.clamp(0.0, 64.0).into(),
                     },
                     text_color: None,
                     shadow: iced::Shadow::default(),
