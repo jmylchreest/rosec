@@ -406,7 +406,7 @@ fn view(state: &GuiApp) -> iced::Element<'_, Message> {
                     border: iced::Border {
                         color: state.border,
                         width: 1.0,
-                        radius: 6.0.into(),
+                        radius: state.theme.control_radius().into(),
                     },
                     text_color: None,
                     shadow: iced::Shadow::default(),
@@ -458,7 +458,7 @@ fn view(state: &GuiApp) -> iced::Element<'_, Message> {
                                         state.border
                                     },
                                     width: 1.0,
-                                    radius: 6.0.into(),
+                                    radius: state.theme.control_radius().into(),
                                 },
                                 icon: state.label_color,
                                 placeholder: state.label_color,
@@ -507,7 +507,7 @@ fn view(state: &GuiApp) -> iced::Element<'_, Message> {
                                 border
                             },
                             width: 1.0,
-                            radius: 6.0.into(),
+                            radius: state.theme.control_radius().into(),
                         },
                         icon: lc,
                         placeholder: lc,
@@ -534,7 +534,14 @@ fn view(state: &GuiApp) -> iced::Element<'_, Message> {
     )
     .width(Length::Fill)
     .padding(8)
-    .style(move |_, s| button_style(state.confirm_bg, state.confirm_text, s))
+    .style(move |_, s| {
+        button_style(
+            state.confirm_bg,
+            state.confirm_text,
+            state.theme.control_radius(),
+            s,
+        )
+    })
     .on_press_maybe(can_confirm(state).then_some(Message::Confirm));
 
     let cancel = button(
@@ -547,7 +554,14 @@ fn view(state: &GuiApp) -> iced::Element<'_, Message> {
     )
     .width(Length::Fill)
     .padding(8)
-    .style(move |_, s| button_style(state.cancel_bg, state.cancel_text, s))
+    .style(move |_, s| {
+        button_style(
+            state.cancel_bg,
+            state.cancel_text,
+            state.theme.control_radius(),
+            s,
+        )
+    })
     .on_press(Message::Cancel);
 
     let actions: Element<'_, Message> = row![confirm, cancel]
@@ -599,7 +613,7 @@ fn view(state: &GuiApp) -> iced::Element<'_, Message> {
             border: iced::Border {
                 color: state.border,
                 width: state.theme.border_width,
-                radius: 8.0.into(),
+                radius: state.theme.window_radius().into(),
             },
             text_color: None,
             shadow: iced::Shadow::default(),

@@ -280,13 +280,13 @@ fn view(state: &SelectApp) -> iced::Element<'_, SelectMessage> {
                 .padding(10)
                 .on_press(SelectMessage::Choose(i))
                 .style(move |_, s| {
-                    let mut st = button_style(row_bg, primary_fg, s);
+                    let mut st = button_style(row_bg, primary_fg, state.theme.control_radius(), s);
                     st.background = Some(Background::Color(row_bg));
                     st.text_color = primary_fg;
                     st.border = iced::Border {
                         color: row_border,
                         width: 1.0,
-                        radius: 6.0.into(),
+                        radius: state.theme.control_radius().into(),
                     };
                     st
                 }),
@@ -309,7 +309,14 @@ fn view(state: &SelectApp) -> iced::Element<'_, SelectMessage> {
     )
     .width(Length::Fill)
     .padding(8)
-    .style(move |_, s| button_style(state.cancel_bg, state.cancel_text_color, s))
+    .style(move |_, s| {
+        button_style(
+            state.cancel_bg,
+            state.cancel_text_color,
+            state.theme.control_radius(),
+            s,
+        )
+    })
     .on_press(SelectMessage::Cancel);
 
     let mut content = column![title_widget].spacing(10).padding(14);
@@ -336,7 +343,7 @@ fn view(state: &SelectApp) -> iced::Element<'_, SelectMessage> {
             border: iced::Border {
                 color: state.border,
                 width: state.theme.border_width,
-                radius: 8.0.into(),
+                radius: state.theme.window_radius().into(),
             },
             text_color: None,
             shadow: iced::Shadow::default(),

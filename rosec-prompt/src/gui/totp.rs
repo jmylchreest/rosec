@@ -314,6 +314,7 @@ fn view(state: &TotpApp) -> iced::Element<'_, TotpMessage> {
         digit_color,
         state.input_bg,
         state.border,
+        state.theme.control_radius(),
     ))
     .width(Length::Fill)
     .align_x(iced::alignment::Horizontal::Center)
@@ -350,7 +351,14 @@ fn view(state: &TotpApp) -> iced::Element<'_, TotpMessage> {
     )
     .width(Length::Fill)
     .padding(8)
-    .style(move |_, s| button_style(state.confirm_bg, state.confirm_text_color, s))
+    .style(move |_, s| {
+        button_style(
+            state.confirm_bg,
+            state.confirm_text_color,
+            state.theme.control_radius(),
+            s,
+        )
+    })
     .on_press(if is_confirm {
         TotpMessage::AutoDismiss
     } else {
@@ -368,7 +376,14 @@ fn view(state: &TotpApp) -> iced::Element<'_, TotpMessage> {
     )
     .width(Length::Fill)
     .padding(8)
-    .style(move |_, s| button_style(state.cancel_bg, state.cancel_text_color, s))
+    .style(move |_, s| {
+        button_style(
+            state.cancel_bg,
+            state.cancel_text_color,
+            state.theme.control_radius(),
+            s,
+        )
+    })
     .on_press(TotpMessage::KeyPressed(iced::keyboard::Key::Named(
         iced::keyboard::key::Named::Escape,
     )));
@@ -392,7 +407,7 @@ fn view(state: &TotpApp) -> iced::Element<'_, TotpMessage> {
             border: iced::Border {
                 color: state.border,
                 width: state.theme.border_width,
-                radius: 8.0.into(),
+                radius: state.theme.window_radius().into(),
             },
             text_color: None,
             shadow: iced::Shadow::default(),

@@ -348,7 +348,14 @@ fn view(state: &QrApp) -> iced::Element<'_, QrMessage> {
     )
     .width(Length::Fill)
     .padding(8)
-    .style(move |_, s| button_style(state.confirm_bg, state.confirm_text, s))
+    .style(move |_, s| {
+        button_style(
+            state.confirm_bg,
+            state.confirm_text,
+            state.theme.control_radius(),
+            s,
+        )
+    })
     .on_press_maybe(if state.scanning {
         None
     } else {
@@ -365,7 +372,14 @@ fn view(state: &QrApp) -> iced::Element<'_, QrMessage> {
     )
     .width(Length::Fill)
     .padding(8)
-    .style(move |_, s| button_style(state.cancel_bg, state.cancel_text, s))
+    .style(move |_, s| {
+        button_style(
+            state.cancel_bg,
+            state.cancel_text,
+            state.theme.control_radius(),
+            s,
+        )
+    })
     .on_press(QrMessage::Cancel);
 
     let actions: Element<'_, QrMessage> = row![scan_btn, cancel_btn]
@@ -387,7 +401,7 @@ fn view(state: &QrApp) -> iced::Element<'_, QrMessage> {
             border: iced::Border {
                 color: state.border,
                 width: state.theme.border_width,
-                radius: 8.0.into(),
+                radius: state.theme.window_radius().into(),
             },
             text_color: None,
             shadow: iced::Shadow::default(),

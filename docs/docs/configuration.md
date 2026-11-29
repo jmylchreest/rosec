@@ -212,6 +212,8 @@ or `#RRGGBB` hex format (alpha defaults to `ff` if omitted).
 | `border_width` | `bw` | `2` | Border width in pixels |
 | `font_family` | `font` | `"monospace"` | Font family name |
 | `font_size` | `size` | `14` | Font size in pixels |
+| `window_radius` | `wr` | `8` | Window corner radius in logical pixels, clamped to `0`–`64` |
+| `control_radius` | `cr` | `6` | Input, button, and control corner radius in logical pixels, clamped to `0`–`64` |
 | `confirm_background` | `ybg` | _(accent)_ | Unlock button background (empty = use accent) |
 | `confirm_text` | `yt` | _(foreground)_ | Unlock button text (empty = use foreground) |
 | `cancel_background` | `nbg` | _(accent)_ | Cancel button background (empty = use accent) |
@@ -231,6 +233,8 @@ bd   = "#89b4faff"
 bw   = 2
 font = "monospace"
 size = 14
+window_radius = 8
+control_radius = 6
 ```
 
 ---
@@ -368,6 +372,8 @@ bd   = "#89b4faff"
 bw   = 2
 font = "monospace"
 size = 14
+window_radius = 8
+control_radius = 6
 
 # Local encrypted vault — fully writable, offline-only.
 [[provider]]
