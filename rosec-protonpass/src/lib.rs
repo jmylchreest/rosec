@@ -16,8 +16,8 @@ use zeroize::Zeroizing;
 
 pub const ROSEC_ISSUE_REPORT_URL: &str = "https://github.com/jmylchreest/rosec/issues/new";
 
-/// pass-cli 2.4.2 pass/src/constants.rs. Pin to the format exercised live.
-pub const ITEM_CONTENT_FORMAT_VERSION: u64 = 7;
+/// Proton WebClients ContentFormatVersion.Item (autofill domain matching).
+pub const ITEM_CONTENT_FORMAT_VERSION: u64 = 8;
 
 /// Adapted from pass-cli 2.4.2, pass/src/auth/personal_access_token.rs.
 /// Errors deliberately never include the supplied credential.

@@ -70,7 +70,13 @@ pub fn map_item_with_version(
             e.public.insert("email".into(), email);
             e.public.insert(
                 "uri".into(),
-                login.urls.first().cloned().unwrap_or_default(),
+                login
+                    .autofill_urls
+                    .first_mut()
+                    .map(|entry| &mut entry.url)
+                    .or_else(|| login.urls.first_mut())
+                    .map(std::mem::take)
+                    .unwrap_or_default(),
             );
             e.secrets.insert(
                 "password".into(),
