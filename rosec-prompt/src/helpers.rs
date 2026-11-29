@@ -186,6 +186,7 @@ fn darken(c: iced::Color, f: f32) -> iced::Color {
 pub(crate) fn button_style(
     bg: iced::Color,
     fg: iced::Color,
+    corner_radius: f32,
     status: iced::widget::button::Status,
 ) -> iced::widget::button::Style {
     let base = iced::widget::button::Style {
@@ -194,7 +195,7 @@ pub(crate) fn button_style(
         border: iced::Border {
             color: bg,
             width: 0.0,
-            radius: 6.0.into(),
+            radius: corner_radius.clamp(0.0, 64.0).into(),
         },
         shadow: iced::Shadow::default(),
         snap: false,

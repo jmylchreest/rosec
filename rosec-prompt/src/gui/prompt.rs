@@ -534,7 +534,14 @@ fn view(state: &GuiApp) -> iced::Element<'_, Message> {
     )
     .width(Length::Fill)
     .padding(8)
-    .style(move |_, s| button_style(state.confirm_bg, state.confirm_text, s))
+    .style(move |_, s| {
+        button_style(
+            state.confirm_bg,
+            state.confirm_text,
+            state.theme.corner_radius(),
+            s,
+        )
+    })
     .on_press_maybe(can_confirm(state).then_some(Message::Confirm));
 
     let cancel = button(
@@ -547,7 +554,14 @@ fn view(state: &GuiApp) -> iced::Element<'_, Message> {
     )
     .width(Length::Fill)
     .padding(8)
-    .style(move |_, s| button_style(state.cancel_bg, state.cancel_text, s))
+    .style(move |_, s| {
+        button_style(
+            state.cancel_bg,
+            state.cancel_text,
+            state.theme.corner_radius(),
+            s,
+        )
+    })
     .on_press(Message::Cancel);
 
     let actions: Element<'_, Message> = row![confirm, cancel]

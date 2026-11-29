@@ -163,6 +163,19 @@ pub(crate) struct ThemeConfig {
     pub(crate) input_text: String,
     #[serde(default = "default_font_size", alias = "size")]
     pub(crate) font_size: f32,
+    /// Corner radius in logical pixels, shared by prompt controls and window.
+    #[serde(default = "default_corner_radius", alias = "cr")]
+    pub(crate) corner_radius: f32,
+}
+
+impl ThemeConfig {
+    pub(crate) fn corner_radius(&self) -> f32 {
+        if self.corner_radius.is_finite() {
+            self.corner_radius.clamp(0.0, 64.0)
+        } else {
+            default_corner_radius()
+        }
+    }
 }
 
 impl Default for ThemeConfig {
@@ -183,6 +196,7 @@ impl Default for ThemeConfig {
             input_background: t.input_background.clone(),
             input_text: t.input_text.clone(),
             font_size: t.font_size as f32,
+            corner_radius: default_corner_radius(),
         }
     }
 }
@@ -224,6 +238,9 @@ fn default_input_text() -> String {
 fn default_font_size() -> f32 {
     theme_defaults().font_size as f32
 }
+fn default_corner_radius() -> f32 {
+    6.0
+}
 
 #[cfg(test)]
 mod select_tests {
@@ -254,5 +271,15 @@ mod select_tests {
     fn absent_select_is_none() {
         let req: PromptRequest = serde_json::from_str(r#"{"title": "x"}"#).unwrap();
         assert!(req.select.is_none());
+    }
+
+    #[test]
+    fn corner_radius_is_themeable_and_defaults_for_existing_requests() {
+        let default: PromptRequest = serde_json::from_str(r#"{"title":"x"}"#).unwrap();
+        assert_eq!(default.theme.corner_radius(), 6.0);
+
+        let themed: PromptRequest =
+            serde_json::from_str(r#"{"theme":{"corner_radius":0}}"#).unwrap();
+        assert_eq!(themed.theme.corner_radius(), 0.0);
     }
 }
