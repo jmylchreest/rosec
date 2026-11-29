@@ -22,6 +22,10 @@ ROSEC_PAM_DAEMON_PATH=/opt/rosec/bin/rosecd,/usr/bin/rosecd \
   cargo build --release --locked -p rosec-pam
 ```
 
+Root-started PAM unlock and password changes use a private verification worker forked by the module. Install the module with `make -C contrib/pam install` and ship the ordinary unprivileged helper. This works with rosec's embedded bus and requires no system-wide service.
+
+To support helpers invoked directly as a normal user, also run `make -C contrib/pam install-identity`. It installs D-Bus activation and policy files plus a systemd unit for systems that use it. Both install targets accept `DESTDIR`, `PREFIX`, and `ROSEC_PAM_UNLOCK_PATH`. The AUR packages include standalone support.
+
 These paths refer to the installed system, outside the staging directory. An entry beginning with `@ORIGIN@/` is resolved from the directory containing the installed PAM helper. Only a root-owned daemon in a trusted installation qualifies. If the helper cannot verify it, OS login continues. The user can unlock the vault manually and may need to update its unlock password separately.
 
 ## How provider packages establish trust

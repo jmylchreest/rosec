@@ -14,8 +14,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-PAM_EXTERN int
-pam_sm_authenticate(pam_handle_t *ph, int flags, int argc, const char **argv)
+static int
+prompt_token(pam_handle_t *ph, int item, const char *prompt)
 {
     const struct pam_conv *conv;
     struct pam_message msg;
@@ -23,17 +23,13 @@ pam_sm_authenticate(pam_handle_t *ph, int flags, int argc, const char **argv)
     const struct pam_message *msgs[1];
     int ret;
 
-    (void)flags;
-    (void)argc;
-    (void)argv;
-
     ret = pam_get_item(ph, PAM_CONV, (const void **)&conv);
     if (ret != PAM_SUCCESS || !conv)
         return PAM_AUTH_ERR;
 
     memset(&msg, 0, sizeof(msg));
     msg.msg_style = PAM_PROMPT_ECHO_OFF;
-    msg.msg = "Password: ";
+    msg.msg = prompt;
     msgs[0] = &msg;
 
     ret = conv->conv(1, msgs, &resp, conv->appdata_ptr);
@@ -42,7 +38,7 @@ pam_sm_authenticate(pam_handle_t *ph, int flags, int argc, const char **argv)
         return PAM_AUTH_ERR;
     }
 
-    ret = pam_set_item(ph, PAM_AUTHTOK, resp[0].resp);
+    ret = pam_set_item(ph, item, resp[0].resp);
 
     /* Zeroize and free the response */
     if (resp[0].resp) {
@@ -52,6 +48,23 @@ pam_sm_authenticate(pam_handle_t *ph, int flags, int argc, const char **argv)
     free(resp);
 
     return ret;
+}
+
+PAM_EXTERN int
+pam_sm_authenticate(pam_handle_t *ph, int flags, int argc, const char **argv)
+{
+    (void)flags; (void)argc; (void)argv;
+    return prompt_token(ph, PAM_AUTHTOK, "Password: ");
+}
+
+PAM_EXTERN int
+pam_sm_chauthtok(pam_handle_t *ph, int flags, int argc, const char **argv)
+{
+    (void)argc; (void)argv;
+    if (flags & PAM_PRELIM_CHECK)
+        return PAM_SUCCESS;
+    int ret = prompt_token(ph, PAM_OLDAUTHTOK, "Old password: ");
+    return ret == PAM_SUCCESS ? prompt_token(ph, PAM_AUTHTOK, "New password: ") : ret;
 }
 
 PAM_EXTERN int

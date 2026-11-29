@@ -4647,7 +4647,9 @@ version = "0.0.41"
 dependencies = [
  "anyhow",
  "libc",
+ "nix 0.32.0",
  "rosec-core",
+ "rustix 1.1.6",
  "tokio",
  "zbus",
  "zeroize",

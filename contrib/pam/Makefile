@@ -20,13 +20,13 @@ ROSEC_PAM_UNLOCK_PATH ?= /usr/lib/rosec/rosec-pam-unlock
 PAM_MODULE_DIR = $(PREFIX)/lib/security
 PAM_CONFIG_DIR = /etc/pam.d
 
-.PHONY: all clean install test
+.PHONY: all clean install install-identity test
 
 all: pam_rosec.so
 
 # ── Main PAM module ─────────────────────────────────────────────────
 
-pam_rosec.so: pam_rosec.c
+pam_rosec.so: pam_rosec.c peer_verifier.h
 	$(CC) -shared -fPIC $(CFLAGS) $(LDFLAGS) \
 		-DROSEC_PAM_UNLOCK_PATH='"$(ROSEC_PAM_UNLOCK_PATH)"' \
 		-o $@ $< -lpam
@@ -42,7 +42,7 @@ mock_unlock_helper: mock_unlock_helper.c
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $<
 
 # Build pam_rosec.so for tests with the mock helper path baked in
-pam_rosec_test.so: pam_rosec.c mock_unlock_helper
+pam_rosec_test.so: pam_rosec.c peer_verifier.h mock_unlock_helper
 	$(CC) -shared -fPIC $(CFLAGS) $(LDFLAGS) \
 		-DROSEC_PAM_UNLOCK_PATH='"$(CURDIR)/mock_unlock_helper"' \
 		-o pam_rosec.so $< -lpam
@@ -59,6 +59,14 @@ test: pam_rosec_test.so pam_mock_auth.so mock_unlock_helper test_pam_rosec
 	./test_pam_rosec
 
 # ── Install ─────────────────────────────────────────────────────────
+
+install-identity:
+	install -Dm644 org.rosec.PamIdentity1.conf "$(DESTDIR)$(PREFIX)/share/dbus-1/system.d/org.rosec.PamIdentity1.conf"
+	install -Dm644 org.rosec.PamIdentity1.service "$(DESTDIR)$(PREFIX)/share/dbus-1/system-services/org.rosec.PamIdentity1.service"
+	install -Dm644 rosec-pam-identity.service "$(DESTDIR)$(PREFIX)/lib/systemd/system/rosec-pam-identity.service"
+	sed -i 's|/usr/lib/rosec/rosec-pam-unlock|$(ROSEC_PAM_UNLOCK_PATH)|g' \
+		"$(DESTDIR)$(PREFIX)/share/dbus-1/system-services/org.rosec.PamIdentity1.service" \
+		"$(DESTDIR)$(PREFIX)/lib/systemd/system/rosec-pam-identity.service"
 
 install: pam_rosec.so
 	install -Dm755 pam_rosec.so "$(DESTDIR)$(PAM_MODULE_DIR)/pam_rosec.so"
