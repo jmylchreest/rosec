@@ -2,6 +2,17 @@ name: Security Audit
 run-name: ${{ inputs.fallback_of && format('fallback:{0}', inputs.fallback_of) || github.workflow }}
 
 on:
+  workflow_call:
+    inputs:
+      backend:
+        description: Runner backend
+        type: string
+        required: false
+        default: arc
+      source_sha:
+        description: Exact source commit to audit
+        type: string
+        required: false
   workflow_dispatch:
     inputs:
       backend:
@@ -82,5 +93,5 @@ jobs:
       - name: Check for stale audit exemptions
         run: ./contrib/check-stale-audit-ignores.sh
 concurrency:
-  group: checks-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: audit-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true

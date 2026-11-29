@@ -225,5 +225,5 @@ jobs:
               assert needs[job]['result'] == expected, f"{job}: expected {expected}"
           PYTHON
 concurrency:
-  group: checks-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
