@@ -145,6 +145,24 @@ printf 'rotated-password\n' | as_user "$helper"
 wait_locked false
 echo 'PASS: standalone user helper unlocked via the system verifier'
 
+# Eight overlapping standalone invocations exercise activation and retries.
+as_user /opt/rosec/bin/rosec lock
+wait_locked true
+jobs=()
+for i in {1..8}; do
+    (printf 'rotated-password\n' | as_user "$helper") &
+    jobs+=("$!")
+done
+for child in "${jobs[@]}"; do wait "$child"; done
+wait_locked false
+for i in {1..20}; do
+    owner=$(busctl --address=unix:path=/run/dbus/system_bus_socket call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus NameHasOwner s org.rosec.PamIdentity1)
+    [[ "$owner" == 'b true' ]] || break
+    sleep .05
+done
+[[ "$owner" == 'b false' ]]
+echo 'PASS: eight overlapping helper requests completed and the verifier shut down promptly'
+
 # Model a daemon still running an old inode after a package upgrade.
 # Keeping the correct password here makes accidental acceptance observable.
 as_user /opt/rosec/bin/rosec lock

@@ -22,20 +22,52 @@ pub(super) async fn identify(process: zbus::OwnedFd) -> Result<(u64, u64)> {
         .method_timeout(Duration::from_secs(2))
         .build()
         .await?;
-    let verifier = zbus::Proxy::new(&connection, NAME, PATH, NAME).await?;
-    // System bus policy reserves NAME for root, including during activation.
-    let reply = verifier.call_method("Identify", &(process,)).await?;
-    let header = reply.header();
-    let sender = header.sender().context("missing verifier reply sender")?;
-    let uid = zbus::fdo::DBusProxy::new(&connection)
-        .await?
-        .get_connection_unix_user(sender.clone().into())
-        .await?;
-    ensure!(uid == 0, "PAM verifier must be owned by root");
-    Ok(reply.body().deserialize()?)
+    let bus = zbus::fdo::DBusProxy::new(&connection).await?;
+    let name = zbus::names::WellKnownName::try_from(NAME)?;
+    // Authenticate the unique owner before the call. It can exit as soon as
+    // its reply is dispatched.
+    for _ in 0..8 {
+        bus.start_service_by_name(name.clone(), 0).await?;
+        let result = async {
+            let owner = bus.get_name_owner(name.clone().into()).await?;
+            let uid = bus.get_connection_unix_user(owner.clone().into()).await?;
+            if uid != 0 {
+                return Err(zbus::fdo::Error::AccessDenied(
+                    "PAM verifier must be owned by root".into(),
+                ));
+            }
+            let verifier = zbus::Proxy::new(&connection, owner.clone(), PATH, NAME).await?;
+            let result = verifier
+                .call("Identify", &(&process,))
+                .await
+                .map_err(zbus::fdo::Error::from);
+            // The bus can deny a send after the pinned connection loses the
+            // well-known name that grants it access under the bus policy.
+            if matches!(result, Err(zbus::fdo::Error::AccessDenied(_)))
+                && bus.get_name_owner(name.clone().into()).await.as_ref().ok() != Some(&owner)
+            {
+                return Err(zbus::fdo::Error::NameHasNoOwner(
+                    "PAM verifier exited".into(),
+                ));
+            }
+            result
+        }
+        .await;
+        match result {
+            Err(
+                zbus::fdo::Error::NameHasNoOwner(_)
+                | zbus::fdo::Error::ServiceUnknown(_)
+                | zbus::fdo::Error::NoReply(_),
+            ) => {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            result => return Ok(result?),
+        }
+    }
+    anyhow::bail!("PAM verifier disconnected before responding")
 }
 
-struct IdentityService;
+struct IdentityService(std::sync::Arc<tokio::sync::Notify>);
 
 #[zbus::interface(name = "org.rosec.PamIdentity1")]
 impl IdentityService {
@@ -44,7 +76,7 @@ impl IdentityService {
         process: zbus::OwnedFd,
         #[zbus(header)] header: zbus::message::Header<'_>,
         #[zbus(connection)] conn: &zbus::Connection,
-    ) -> zbus::fdo::Result<(u64, u64)> {
+    ) -> zbus::fdo::Result<zbus::object_server::ResponseDispatchNotifier<(u64, u64)>> {
         let sender = header
             .sender()
             .context("missing system bus sender")
@@ -60,7 +92,12 @@ impl IdentityService {
                 "untrusted daemon executable".into(),
             ));
         }
-        Ok(identity)
+        let done = self.0.clone();
+        Ok(zbus::object_server::ResponseDispatchNotifier::followed_by(
+            identity,
+            conn,
+            async move { done.notify_one() },
+        ))
     }
 }
 
@@ -116,15 +153,16 @@ pub(super) fn run() -> Result<()> {
         .enable_all()
         .build()?
         .block_on(async {
+            let done = std::sync::Arc::new(tokio::sync::Notify::new());
             let connection = zbus::connection::Builder::address(SYSTEM_BUS)
                 .name(NAME)
-                .serve_at(PATH, IdentityService)
+                .serve_at(PATH, IdentityService(done.clone()))
                 .build()
                 .await?;
-            while tokio::time::timeout(Duration::from_secs(30), connection.monitor_activity())
-                .await
-                .is_ok()
-            {}
+            // Bound an activation that never receives a valid verification.
+            let _ = tokio::time::timeout(Duration::from_secs(2), done.notified()).await;
+            connection.release_name(NAME).await?;
+            connection.graceful_shutdown().await;
             Ok(())
         })
 }

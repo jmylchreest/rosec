@@ -118,7 +118,7 @@ The AUR packages ship the D-Bus activation file, system-bus policy, and `rosec-p
 sudo make -C contrib/pam install-identity
 ```
 
-Installing the activation file registers the name `org.rosec.PamIdentity1`. On the first request, D-Bus launches `rosec-pam-unlock --identity-service` directly or asks systemd to start `rosec-pam-identity.service`. There is no `systemctl enable` or manual start step. On Arch, package hooks reload the system bus and systemd after installation. For a manual install into a running system, reload the system-bus configuration and, if using systemd activation, run `sudo systemctl daemon-reload`. The verifier exits after 30 seconds idle. Configuring the locker’s PAM stack is a separate [setup step](#setup).
+Installing the activation file registers the name `org.rosec.PamIdentity1`. On the first request, D-Bus launches `rosec-pam-unlock --identity-service` directly or asks systemd to start `rosec-pam-identity.service`. There is no `systemctl enable` or manual start step. On Arch, package hooks reload the system bus and systemd after installation. For a manual install into a running system, reload the system-bus configuration and, if using systemd activation, run `sudo systemctl daemon-reload`. The verifier begins shutting down as soon as it sends a successful reply. An activation with no successful request starts shutting down after two seconds. Configuring the locker’s PAM stack is a separate [setup step](#setup).
 
 ### Trusted daemon paths
 
