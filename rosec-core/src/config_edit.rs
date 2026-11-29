@@ -8,6 +8,133 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use toml_edit::{DocumentMut, Item, Table, value};
 
+/// Move or clear an alias in the effective collection configuration.
+pub fn assign_collection_alias(
+    collections: &mut [crate::config::CollectionConfig],
+    all_aliases: &mut Vec<String>,
+    name: &str,
+    target: Option<&str>,
+) -> Result<bool> {
+    use crate::config::{ALL_COLLECTION_ID, valid_collection_component};
+    anyhow::ensure!(
+        name != ALL_COLLECTION_ID && valid_collection_component(name),
+        "invalid or reserved collection alias '{name}'"
+    );
+    if let Some(id) = target {
+        anyhow::ensure!(
+            id == ALL_COLLECTION_ID || collections.iter().any(|entry| entry.id == id),
+            "unknown collection '{id}'"
+        );
+    }
+    let mut removed = all_aliases.iter().any(|alias| alias == name);
+    all_aliases.retain(|alias| alias != name);
+    if target == Some(ALL_COLLECTION_ID) {
+        all_aliases.push(name.into());
+    }
+    for entry in collections {
+        removed |= entry.aliases.iter().any(|alias| alias == name);
+        entry.aliases.retain(|alias| alias != name);
+        if target == Some(entry.id.as_str()) {
+            entry.aliases.push(name.into());
+        }
+    }
+    Ok(removed)
+}
+
+/// Hold across a collection read, edit and write to serialize CLI and D-Bus writers.
+pub fn lock_collection_config(config_path: &Path) -> Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let path = collection_edit_path(config_path)?;
+    let parent = path.parent().context("config path has no parent")?;
+    std::fs::create_dir_all(parent)?;
+    let lock = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(path.with_extension("collection.lock"))?;
+    lock.lock()?;
+    Ok(lock)
+}
+
+fn collection_edit_path(config_path: &Path) -> Result<std::path::PathBuf> {
+    let path = std::path::absolute(config_path)?;
+    if path.exists() {
+        Ok(path.canonicalize()?)
+    } else {
+        Ok(path)
+    }
+}
+
+/// Write the effective collection list as a root-level override of included lists.
+pub fn set_collections(
+    config_path: &Path,
+    collections: &[crate::config::CollectionConfig],
+    all_aliases: &[String],
+) -> Result<()> {
+    write_collections(config_path, collections, all_aliases, None)
+}
+
+pub fn write_collections(
+    config_path: &Path,
+    collections: &[crate::config::CollectionConfig],
+    all_aliases: &[String],
+    all_label: Option<&str>,
+) -> Result<()> {
+    use std::io::Write;
+
+    fn strings(values: &[String]) -> toml_edit::Array {
+        values.iter().map(String::as_str).collect()
+    }
+
+    let raw = read_or_empty(config_path)?;
+    let mut doc: DocumentMut = raw
+        .parse()
+        .map_err(|_| anyhow::anyhow!("invalid config TOML (values omitted)"))?;
+    let mut tables = toml_edit::ArrayOfTables::new();
+    for collection in collections {
+        let mut table = Table::new();
+        table["id"] = value(&collection.id);
+        if let Some(label) = &collection.label {
+            table["label"] = value(label);
+        }
+        table["providers"] = value(strings(&collection.providers));
+        if let Some(writer) = &collection.write_provider {
+            table["write_provider"] = value(writer);
+        }
+        if !collection.aliases.is_empty() {
+            table["aliases"] = value(strings(&collection.aliases));
+        }
+        tables.push(table);
+    }
+    doc["collection"] = if collections.is_empty() {
+        value(toml_edit::Array::new())
+    } else {
+        Item::ArrayOfTables(tables)
+    };
+
+    doc["all_collection_aliases"] = value(strings(all_aliases));
+    if let Some(label) = all_label {
+        doc["all_collection_label"] = value(label);
+    }
+
+    let path = collection_edit_path(config_path)?;
+    let parent = path.parent().context("config path has no parent")?;
+    std::fs::create_dir_all(parent)?;
+    let updated = doc.to_string();
+    anyhow::ensure!(
+        updated.len() as u64 <= crate::config_load::MAX_FILE_BYTES,
+        "updated configuration exceeds 1 MiB"
+    );
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    temp.write_all(updated.as_bytes())?;
+    temp.as_file().sync_all()?;
+    temp.persist(&path)
+        .with_context(|| format!("failed to update {}", path.display()))?;
+    Ok(())
+}
+
 /// Add a new `[[provider]]` entry to the config file.
 ///
 /// `id` must be unique within the file; returns an error if it is already

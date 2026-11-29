@@ -4,6 +4,7 @@
 //! `--help` shows full help including examples (long_about + after_long_help).
 
 use clap::{Parser, Subcommand, ValueEnum};
+use std::ffi::OsString;
 // Top-level
 #[derive(Parser)]
 #[command(
@@ -38,8 +39,8 @@ EXAMPLES:
     rosec provider add local                                create a new local vault
     rosec provider add bitwarden email=you@example.com      add Bitwarden (ID auto-generated)
     rosec provider attach --path /mnt/shared/team.vault     attach an existing vault file
-    rosec provider auth personal                            unlock a provider
-    rosec provider add-password personal --label laptop     add a second unlock password
+    rosec provider personal unlock                            unlock a provider
+    rosec provider personal password add --label laptop     add a second unlock password
 
   Searching & reading:
     rosec search type=login username=alice                  combine filters (AND)
@@ -65,6 +66,9 @@ EXAMPLES:
     rosec enable --mask                                     activate + suppress gnome-keyring",
 )]
 pub struct Cli {
+    /// Reject deprecated command syntax before performing any operation
+    #[arg(long, global = true)]
+    pub deny_deprecated: bool,
     /// Read and edit this user config file instead of the XDG default
     #[arg(long, short = 'c', global = true)]
     pub config: Option<std::path::PathBuf>,
@@ -74,9 +78,20 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 pub enum Commands {
+    /// Operate on native vault files without attaching a provider
+    Vault {
+        #[command(subcommand)]
+        action: VaultCommands,
+    },
     /// Manage providers
-    #[command(alias = "providers")]
+    #[command(
+        alias = "providers",
+        after_help = "Instance operations:\n  <id> status\n  <id> unlock [--force]\n  <id> sync\n  <id> password <add|remove|list|change>\n\nUse --id <id> before an operation for IDs that match management command names."
+    )]
     Provider {
+        /// Explicit provider ID, including names which collide with commands
+        #[arg(long)]
+        id: Option<String>,
         #[command(subcommand)]
         action: Option<ProviderCommands>,
     },
@@ -85,6 +100,12 @@ pub enum Commands {
     Config {
         #[command(subcommand)]
         action: Option<ConfigCommands>,
+    },
+
+    /// Manage provider-backed Secret Service collections
+    Collection {
+        #[command(subcommand)]
+        action: CollectionCommands,
     },
 
     /// Show daemon status
@@ -387,6 +408,18 @@ pub struct DisableArgs {
 // provider subcommands
 #[derive(Subcommand)]
 pub enum ProviderCommands {
+    #[command(external_subcommand)]
+    Instance(Vec<OsString>),
+    /// Restore an encrypted native-vault snapshot (stop the daemon first)
+    RestoreSnapshot {
+        #[arg(long)]
+        path: std::path::PathBuf,
+        #[arg(long)]
+        snapshot: std::path::PathBuf,
+        /// Acknowledge that changes since the snapshot will leave the active vault
+        #[arg(long, required = true)]
+        yes: bool,
+    },
     /// List all configured providers and their state
     #[command(alias = "ls")]
     List,
@@ -450,8 +483,8 @@ EXAMPLES:
     /// Add a new unlock password to a local vault provider
     #[command(after_long_help = "\
 EXAMPLES:
-    rosec provider add-password personal
-    rosec provider add-password personal --label laptop")]
+    rosec provider personal password add
+    rosec provider personal password add --label laptop")]
     AddPassword(ProviderAddPasswordArgs),
 
     /// Remove a password from a local vault provider
@@ -553,6 +586,29 @@ pub struct ProviderRemovePasswordArgs {
     /// Password entry ID to remove
     pub entry_id: String,
 }
+#[derive(clap::Subcommand, Debug)]
+pub enum CollectionCommands {
+    /// Show configured collections, members, write targets and aliases
+    List,
+    /// Create a collection or replace its provider membership
+    Set {
+        id: String,
+        /// Member provider ID (repeat for each member)
+        #[arg(long = "provider", required = true)]
+        providers: Vec<String>,
+        /// Destination for new items when several members support writes
+        #[arg(long)]
+        write_provider: Option<String>,
+    },
+    /// Remove a collection and its aliases
+    Remove { id: String },
+    /// Point an alias at a collection, or omit COLLECTION to remove the alias
+    Alias {
+        name: String,
+        collection: Option<String>,
+    },
+}
+
 // config subcommands
 #[derive(Subcommand)]
 pub enum ConfigCommands {
@@ -737,8 +793,79 @@ pub struct ItemImportArgs {
     pub provider: Option<String>,
 
     /// Overwrite an existing item with matching attributes (passes
-    /// `replace=true` to CreateItemExtended).  Without this flag, import
+    /// `replace=true` to CreateItemInProvider).  Without this flag, import
     /// fails with `already exists` if a match is found.
     #[arg(long)]
     pub force: bool,
+}
+
+/// Typed instance operations shared by modern and legacy command spellings.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ProviderRequest {
+    pub id: String,
+    pub operation: ProviderOperation,
+}
+#[derive(Subcommand, Debug, PartialEq, Eq)]
+pub enum ProviderOperation {
+    /// Show this provider's state
+    Status,
+    /// Authenticate/unlock this provider
+    Unlock {
+        #[arg(short, long)]
+        force: bool,
+    },
+    /// Sync this provider
+    Sync,
+    /// Manage this provider's unlock passwords
+    Password {
+        #[command(subcommand)]
+        action: PasswordOperation,
+    },
+}
+#[derive(Subcommand, Debug, PartialEq, Eq)]
+pub enum PasswordOperation {
+    Add {
+        #[arg(long)]
+        label: Option<String>,
+    },
+    Remove {
+        entry_id: String,
+    },
+    List,
+    Change,
+}
+#[derive(Parser)]
+#[command(name = "rosec provider <id>")]
+pub struct InstanceCli {
+    #[arg(long, short = 'c', global = true)]
+    pub config: Option<std::path::PathBuf>,
+    #[arg(long, global = true)]
+    pub deny_deprecated: bool,
+    #[command(subcommand)]
+    pub operation: ProviderOperation,
+}
+
+#[derive(Subcommand)]
+pub enum VaultCommands {
+    /// Recover a native vault from encrypted snapshots
+    Snapshot {
+        #[command(subcommand)]
+        action: VaultSnapshotCommands,
+    },
+}
+#[derive(Subcommand)]
+pub enum VaultSnapshotCommands {
+    /// Restore an encrypted snapshot (stop rosecd first); retain the current file
+    Restore(SnapshotRestoreArgs),
+}
+#[derive(Parser, Debug, PartialEq, Eq)]
+pub struct SnapshotRestoreArgs {
+    /// Encrypted snapshot to restore; its password may differ from the current vault
+    pub snapshot: std::path::PathBuf,
+    /// Native vault file to replace
+    #[arg(long)]
+    pub path: std::path::PathBuf,
+    /// Acknowledge that changes since the snapshot leave the active vault
+    #[arg(long, required = true)]
+    pub yes: bool,
 }

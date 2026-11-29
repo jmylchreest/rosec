@@ -1,10 +1,23 @@
 name: Security Audit
+run-name: ${{ inputs.fallback_of && format('fallback:{0}', inputs.fallback_of) || github.workflow }}
 
 on:
+  workflow_dispatch:
+    inputs:
+      backend:
+        description: Runner backend
+        type: choice
+        options: [hosted, arc]
+        default: arc
+      source_sha:
+        description: Exact source commit supplied by the fallback router
+        type: string
+      fallback_of:
+        description: Parent run ID supplied by the fallback router
+        type: string
   push:
     branches: [main]
   pull_request:
-    branches: [main]
   schedule:
     # Mondays 06:00 UTC — catch advisories published against the committed
     # lockfiles even when no code changes land.
@@ -13,13 +26,19 @@ on:
 env:
   CARGO_TERM_COLOR: always
 
+# Trusted pushes/schedules/dispatches use ephemeral homelab ARC runners.
+# Pull requests stay on GitHub-hosted runners; no fork code runs in the homelab.
 jobs:
   audit:
     name: cargo audit
-    runs-on: ubuntu-latest
+    if: ${{ !inputs.source_sha || inputs.source_sha == github.workflow_sha }}
+    runs-on: ${{ github.event_name != 'pull_request' && inputs.backend != 'hosted' && 'rosec-linux' || 'ubuntu-latest' }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.source_sha || github.sha }}
+          persist-credentials: false
 
       - name: Test audit exemption checker
         run: python3 tests/test_audit_exemptions.py
@@ -40,7 +59,7 @@ jobs:
       # Excluded WASM provider crates carry their own lockfiles. cargo-audit
       # only reads a cwd-local .cargo/audit.toml, so the accepted advisories
       # are passed explicitly (see .cargo/audit.toml for the rationale):
-      #   RUSTSEC-2023-0071  rsa "Marvin" — no upstream fix (via ssh-key)
+      #   RUSTSEC-2023-0071  rsa "Marvin" in the KeePassXC SSH stack
       - name: Audit WASM provider crates
         run: |
           for crate in rosec-bitwarden-pm rosec-bitwarden-sm rosec-gnome-keyring rosec-keepassxc-file rosec-protonpass; do
@@ -50,9 +69,9 @@ jobs:
             # criteria are recorded in .cargo/audit.toml and PR #69.
             extra_ignores=()
             if [[ "$crate" == rosec-keepassxc-file ]]; then
-              extra_ignores+=(--ignore RUSTSEC-2026-0387)
+              extra_ignores+=(--ignore RUSTSEC-2026-0387 --ignore RUSTSEC-2023-0071)
             fi
-            (cd "${crate}" && cargo audit --ignore RUSTSEC-2023-0071 "${extra_ignores[@]}")
+            (cd "${crate}" && cargo audit "${extra_ignores[@]}")
             echo "::endgroup::"
           done
 
@@ -62,3 +81,6 @@ jobs:
       # of its own output — so re-run with the ignore list out of scope.
       - name: Check for stale audit exemptions
         run: ./contrib/check-stale-audit-ignores.sh
+concurrency:
+  group: checks-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true

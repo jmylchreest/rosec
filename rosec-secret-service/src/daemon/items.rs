@@ -1,14 +1,14 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use rosec_core::{ItemMeta, ItemType, ItemUpdate, NewItem, Provider, SecretBytes};
+use rosec_core::{Capability, ItemMeta, ItemType, ItemUpdate, NewItem, Provider, SecretBytes};
 use tracing::info;
 use zbus::fdo::Error as FdoError;
 use zbus::interface;
 use zbus::message::Header;
 
 use super::log_dbus_caller;
-use crate::state::{ServiceState, make_item_path, map_provider_error};
+use crate::state::{ServiceState, map_provider_error};
 
 /// Tuple shape returned by `ReadItemsFromProvider`:
 /// `(item_id, label, attributes, secret_bytes)`.  Extracted to satisfy
@@ -36,6 +36,87 @@ impl RosecItems {
                 .provider_by_id(provider_id)
                 .ok_or_else(|| FdoError::Failed(format!("provider not found: {provider_id}")))
         }
+    }
+
+    async fn create_item(
+        &self,
+        provider_id: Option<&str>,
+        label: &str,
+        item_type: &str,
+        attributes: HashMap<String, String>,
+        secrets: HashMap<String, Vec<u8>>,
+        replace: bool,
+    ) -> Result<String, FdoError> {
+        self.state.touch_activity();
+
+        let parsed_type: ItemType = item_type
+            .parse()
+            .map_err(|e: String| FdoError::InvalidArgs(e))?;
+
+        let secret_map: HashMap<String, SecretBytes> = secrets
+            .into_iter()
+            .map(|(k, v)| (k, SecretBytes::new(v)))
+            .collect();
+
+        let item = NewItem {
+            content_types: Default::default(),
+            label: label.to_string(),
+            item_type: Some(parsed_type),
+            attributes,
+            secrets: secret_map,
+        };
+
+        // Route to the writable provider that already owns a matching item if
+        // one exists; otherwise fall back to the configured / highest-priority
+        // writable provider.  Read-only matches do not block the write — they
+        // are shadowed by the new item, and the dedup layer presents the
+        // priority winner to clients.
+        let write_provider = if let Some(id) = provider_id {
+            let provider = self.resolve_provider(id)?;
+            rosec_core::require(provider.as_ref(), Capability::Write)
+                .map_err(map_provider_error)?;
+            provider
+        } else {
+            match self
+                .state
+                .find_writable_match(&item.attributes)
+                .map_err(|e| FdoError::Failed(format!("match lookup failed: {e}")))?
+            {
+                Some(provider) => provider,
+                None => self.state.write_provider().ok_or_else(|| {
+                    FdoError::NotSupported("no write-capable provider available".into())
+                })?,
+            }
+        };
+
+        let supported = write_provider.supported_item_types();
+        if !supported.is_empty() && !supported.contains(&parsed_type) {
+            return Err(FdoError::NotSupported(format!(
+                "provider does not support item type '{item_type}'"
+            )));
+        }
+
+        let provider_id = write_provider.id().to_string();
+        let provider = Arc::clone(&write_provider);
+        let item_for_create = item.clone();
+
+        let id = self
+            .state
+            .run_on_tokio(async move { provider.create_item(item_for_create, replace).await })
+            .await?
+            .map_err(map_provider_error)?;
+
+        info!(item_id = %id, provider = %provider_id, item_type = %item_type, "created item via D-Bus (extended)");
+
+        let item_path = self.state.item_path(&provider_id, &id);
+        let meta = ItemMeta::from_new_item(id, provider_id, &item);
+
+        self.state
+            .insert_created_item(&item_path, meta)
+            .await
+            .map_err(|e| FdoError::Failed(format!("cache update failed: {e}")))?;
+
+        Ok(item_path)
     }
 }
 
@@ -65,68 +146,32 @@ impl RosecItems {
         #[zbus(header)] header: Header<'_>,
     ) -> Result<String, FdoError> {
         log_dbus_caller("items-extension", "CreateItemExtended", &header);
-        self.state.touch_activity();
-
-        let parsed_type: ItemType = item_type
-            .parse()
-            .map_err(|e: String| FdoError::InvalidArgs(e))?;
-
-        let secret_map: HashMap<String, SecretBytes> = secrets
-            .into_iter()
-            .map(|(k, v)| (k, SecretBytes::new(v)))
-            .collect();
-
-        let item = NewItem {
-            label: label.to_string(),
-            item_type: Some(parsed_type),
-            attributes,
-            secrets: secret_map,
-        };
-
-        // Route to the writable provider that already owns a matching item if
-        // one exists; otherwise fall back to the configured / highest-priority
-        // writable provider.  Read-only matches do not block the write — they
-        // are shadowed by the new item, and the dedup layer presents the
-        // priority winner to clients.
-        let write_provider = match self
-            .state
-            .find_writable_match(&item.attributes)
-            .map_err(|e| FdoError::Failed(format!("match lookup failed: {e}")))?
-        {
-            Some(provider) => provider,
-            None => self.state.write_provider().ok_or_else(|| {
-                FdoError::NotSupported("no write-capable provider available".into())
-            })?,
-        };
-
-        let supported = write_provider.supported_item_types();
-        if !supported.is_empty() && !supported.contains(&parsed_type) {
-            return Err(FdoError::NotSupported(format!(
-                "provider does not support item type '{item_type}'"
-            )));
-        }
-
-        let provider_id = write_provider.id().to_string();
-        let provider = Arc::clone(&write_provider);
-        let item_for_create = item.clone();
-
-        let id = self
-            .state
-            .run_on_tokio(async move { provider.create_item(item_for_create, replace).await })
-            .await?
-            .map_err(map_provider_error)?;
-
-        info!(item_id = %id, provider = %provider_id, item_type = %item_type, "created item via D-Bus (extended)");
-
-        let item_path = make_item_path(&provider_id, &id);
-        let meta = ItemMeta::from_new_item(id, provider_id, &item);
-
-        self.state
-            .insert_created_item(&item_path, meta)
+        self.create_item(None, label, item_type, attributes, secrets, replace)
             .await
-            .map_err(|e| FdoError::Failed(format!("cache update failed: {e}")))?;
+    }
 
-        Ok(item_path)
+    /// Create an item in the specified provider. An empty ID uses automatic routing.
+    #[allow(clippy::too_many_arguments)]
+    async fn create_item_in_provider(
+        &self,
+        provider_id: &str,
+        label: &str,
+        item_type: &str,
+        attributes: HashMap<String, String>,
+        secrets: HashMap<String, Vec<u8>>,
+        replace: bool,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<String, FdoError> {
+        log_dbus_caller("items-extension", "CreateItemInProvider", &header);
+        self.create_item(
+            (!provider_id.is_empty()).then_some(provider_id),
+            label,
+            item_type,
+            attributes,
+            secrets,
+            replace,
+        )
+        .await
     }
 
     /// Update an existing item's label, type, attributes, and/or secrets.
@@ -193,6 +238,7 @@ impl RosecItems {
         };
 
         let update = ItemUpdate {
+            content_types: Default::default(),
             label: update_label,
             item_type: parsed_type,
             attributes: update_attrs,

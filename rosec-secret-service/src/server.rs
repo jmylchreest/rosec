@@ -66,19 +66,23 @@ pub async fn register_objects_with_full_config(
     initial_config: Config,
 ) -> zbus::Result<Arc<ServiceState>> {
     let tokio_handle = tokio::runtime::Handle::current();
-    let state = Arc::new(ServiceState::new_with_config(
-        providers,
-        router,
-        sessions,
-        conn.clone(),
-        tokio_handle,
-        return_attr_map,
-        collection_map,
-        prompt_config,
-        initial_config,
-    ));
+    let state = Arc::new(
+        ServiceState::new_with_config(
+            providers,
+            router,
+            sessions,
+            conn.clone(),
+            tokio_handle,
+            return_attr_map,
+            collection_map,
+            prompt_config,
+            initial_config,
+        )
+        .map_err(|error| zbus::Error::Failure(error.to_string()))?,
+    );
 
     register_all_objects(conn, &state).await?;
+    crate::change_adapter::start(&state);
 
     Ok(state)
 }
@@ -94,7 +98,16 @@ pub async fn re_register_top_level_objects(
     conn: &Connection,
     state: &Arc<ServiceState>,
 ) -> zbus::Result<()> {
-    register_all_objects(conn, state).await
+    let _reload = state.collection_reload.lock().await;
+    register_all_objects(conn, state).await?;
+    Ok(())
+}
+
+pub async fn migrate_objects(conn: &Connection, state: &Arc<ServiceState>) -> zbus::Result<()> {
+    let _reload = state.collection_reload.lock().await;
+    register_all_objects(conn, state).await?;
+    state.swap_conn(conn.clone());
+    Ok(())
 }
 
 /// Shared registration logic — single source of truth for all D-Bus object
@@ -102,6 +115,7 @@ pub async fn re_register_top_level_objects(
 /// through this function, so adding a new interface only requires changing
 /// one place.
 async fn register_all_objects(conn: &Connection, state: &Arc<ServiceState>) -> zbus::Result<()> {
+    watch_session_owners(conn, state).await?;
     let server = conn.object_server();
 
     server
@@ -126,31 +140,76 @@ async fn register_all_objects(conn: &Connection, state: &Arc<ServiceState>) -> z
         )
         .await?;
 
-    let collection_state = CollectionState {
-        label: "default".to_string(),
+    for (path, _) in state.collections().objects() {
+        register_collection(conn, state, &path).await?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn register_collection(
+    conn: &Connection,
+    state: &Arc<ServiceState>,
+    path: &str,
+) -> zbus::Result<()> {
+    let collection = CollectionState {
+        label: String::new(),
         items: Arc::clone(&state.cache.items),
-        providers: state.providers_ordered(),
         service_state: Arc::clone(state),
         sessions: Arc::clone(&state.sessions),
         tokio_handle: tokio::runtime::Handle::current(),
     };
-    server
+    conn.object_server()
         .at(
-            DEFAULT_COLLECTION_PATH,
-            SecretCollection::new(collection_state.clone()),
+            path,
+            SecretCollection::for_path(collection, path.to_owned()),
         )
         .await?;
+    Ok(())
+}
 
-    // Per the Secret Service spec, /org/freedesktop/secrets/aliases/default
-    // must resolve to the default collection.  Most clients (including
-    // secret-tool from libsecret) access the default collection via this
-    // alias path rather than calling ReadAlias first.
-    server
-        .at(
-            "/org/freedesktop/secrets/aliases/default",
-            SecretCollection::new(collection_state),
-        )
-        .await?;
-
+/// Subscribe before exposing OpenSession so a caller cannot disappear between
+/// opening a session and installation of disconnect cleanup.
+async fn watch_session_owners(conn: &Connection, state: &Arc<ServiceState>) -> zbus::Result<()> {
+    use futures_util::StreamExt;
+    let proxy = zbus::fdo::DBusProxy::new(conn).await?;
+    let mut changes = proxy.receive_name_owner_changed().await?;
+    let conn = conn.clone();
+    let sessions = Arc::clone(&state.sessions);
+    let weak_state = Arc::downgrade(state);
+    state.spawn_on_tokio(async move {
+        let bus = conn.server_guid().to_string();
+        loop {
+            let change = tokio::select! {
+                _ = conn.closed() => break,
+                change = changes.next() => match change { Some(change) => change, None => break },
+            };
+            let Ok(args) = change.args() else {
+                continue;
+            };
+            if !args.name().as_str().starts_with(':') || args.new_owner().is_some() {
+                continue;
+            }
+            if let Some(state) = weak_state.upgrade() {
+                state.cancel_owner_prompts(&bus, Some(args.name().as_str()));
+            }
+            for path in sessions.remove_owner(&bus, Some(args.name().as_str())) {
+                let _ = conn
+                    .object_server()
+                    .remove::<crate::session_iface::SecretSession, _>(path.as_str())
+                    .await;
+            }
+        }
+        // A closed bus cannot have any usable sessions, even if individual
+        // NameOwnerChanged messages were lost during shutdown.
+        if let Some(state) = weak_state.upgrade() {
+            state.cancel_owner_prompts(&bus, None);
+        }
+        for path in sessions.remove_owner(&bus, None) {
+            let _ = conn
+                .object_server()
+                .remove::<crate::session_iface::SecretSession, _>(path.as_str())
+                .await;
+        }
+    });
     Ok(())
 }

@@ -32,7 +32,7 @@ optdepends+=(
     'rosec-provider-protonpass-bin: Proton Pass read-only provider (experimental)'
     'rosec-uhid-bin: FIDO2/WebAuthn virtual authenticator (serve passkeys to browsers)'
 )
-provides=('rosec' 'org.freedesktop.secrets')
+provides=("rosec=${pkgver}" 'org.freedesktop.secrets')
 conflicts=('rosec')
 install=rosec.install
 
@@ -65,6 +65,13 @@ package() {
         install -Dm755 "${srcdir_inner}/pam_rosec.so" \
             "${pkgdir}/usr/lib/security/pam_rosec.so"
     fi
+
+    install -Dm644 "${srcdir_inner}/contrib/pam/org.rosec.PamIdentity1.conf" \
+        "${pkgdir}/usr/share/dbus-1/system.d/org.rosec.PamIdentity1.conf"
+    install -Dm644 "${srcdir_inner}/contrib/pam/org.rosec.PamIdentity1.service" \
+        "${pkgdir}/usr/share/dbus-1/system-services/org.rosec.PamIdentity1.service"
+    install -Dm644 "${srcdir_inner}/contrib/pam/rosec-pam-identity.service" \
+        "${pkgdir}/usr/lib/systemd/system/rosec-pam-identity.service"
 
     # PAM config snippet (include from /etc/pam.d/system-local-login or screen locker)
     install -Dm644 "${srcdir_inner}/contrib/pam/rosec" \

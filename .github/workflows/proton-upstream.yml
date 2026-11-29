@@ -21,9 +21,11 @@ on:
 permissions:
   contents: read
 
+# Trusted pushes/schedules/dispatches use ephemeral homelab ARC runners.
+# Pull requests stay on GitHub-hosted runners; no fork code runs in the homelab.
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event_name != 'pull_request' && 'rosec-linux' || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v7
       - run: python3 tests/test_proton_upstream.py
@@ -31,7 +33,7 @@ jobs:
   upstream:
     needs: test
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event_name != 'pull_request' && 'rosec-linux' || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
@@ -39,3 +41,6 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: python3 contrib/check-proton-upstream.py
+concurrency:
+  group: checks-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true

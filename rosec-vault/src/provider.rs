@@ -7,46 +7,55 @@ use base64::prelude::{BASE64_STANDARD, Engine};
 use rosec_core::{
     AttributeDescriptor, Attributes, Capability, Fido2CredentialMeta, Fido2KeyMaterial,
     ItemAttributes, ItemMeta, ItemType, ItemUpdate, NewItem, Provider, ProviderCallbacks,
-    ProviderError, ProviderStatus, SecretBytes, SshKeyMeta, SshPrivateKeyMaterial, UnlockInput,
-    attributes_match,
+    ProviderError, ProviderStatus, SecretBytes, SecretValue, SshKeyMeta, SshPrivateKeyMaterial,
+    UnlockInput, attributes_match,
 };
 use tokio::fs;
-use tokio::sync::RwLock;
+use tokio::sync::{RwLock, Semaphore};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-/// Write `data` to `path` with Unix mode `0600`, replacing any existing file.
-///
-/// Uses a write-then-rename strategy so the file is never partially written.
-fn write_secret_file(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
+use crate::{
+    format,
+    storage::{self, write_secret_file},
+};
 
-    let tmp_path = path.with_extension("json.tmp");
+const MAX_WRAPPING_ENTRIES: usize = 32;
+const MAX_ENTRY_KDF_ITERATIONS: u32 = 2_000_000;
+const MAX_TOTAL_KDF_ITERATIONS: u64 = 8_000_000;
+static VAULT_LOADS: Semaphore = Semaphore::const_new(4);
 
-    {
-        #[cfg(unix)]
-        let mut f = {
-            use std::os::unix::fs::OpenOptionsExt;
-            std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&tmp_path)?
-        };
-        #[cfg(not(unix))]
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&tmp_path)?;
+type LoadedVault = (VaultData, Zeroizing<[u8; 32]>, Vec<WrappingEntry>, [u8; 32]);
 
-        f.write_all(data)?;
-        f.flush()?;
+async fn read_vault_file(path: &Path) -> std::io::Result<Vec<u8>> {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || storage::read_vault(&path))
+        .await
+        .map_err(std::io::Error::other)?
+}
+
+fn validate_wrapping_work(entries: &[WrappingEntry]) -> Result<(), ProviderError> {
+    if entries.is_empty() || entries.len() > MAX_WRAPPING_ENTRIES {
+        return Err(ProviderError::InvalidInput(
+            "vault wrapping entry count is outside supported limits".into(),
+        ));
     }
-
-    std::fs::rename(&tmp_path, path)?;
+    let mut total = 0;
+    for entry in entries {
+        let iterations = entry.kdf.iterations;
+        if !(1..=MAX_ENTRY_KDF_ITERATIONS).contains(&iterations) {
+            return Err(ProviderError::InvalidInput(
+                "vault entry KDF iterations are outside supported limits".into(),
+            ));
+        }
+        total += u64::from(iterations);
+    }
+    if total > MAX_TOTAL_KDF_ITERATIONS {
+        return Err(ProviderError::InvalidInput(
+            "vault cumulative KDF iterations exceed the supported limit".into(),
+        ));
+    }
     Ok(())
 }
 
@@ -102,6 +111,9 @@ struct UnlockedState {
     data: VaultData,
     /// Whether in-memory data has been modified since last save.
     dirty: bool,
+    disk_revision: [u8; 32],
+    committed_file: Vec<u8>,
+    lease: storage::Lease,
 }
 
 pub struct LocalVault {
@@ -117,7 +129,8 @@ pub struct LocalVault {
 
 impl LocalVault {
     pub fn new(id: impl Into<String>, path: impl AsRef<Path>) -> Self {
-        let path = path.as_ref().to_path_buf();
+        let path =
+            std::fs::canonicalize(path.as_ref()).unwrap_or_else(|_| path.as_ref().to_path_buf());
         let metadata = load_metadata_sidecar(&metadata_path_for(&path));
         Self {
             id: id.into(),
@@ -152,11 +165,27 @@ impl LocalVault {
     /// Tries each wrapping entry to unwrap the vault key. The first entry whose
     /// HMAC verifies is used to recover the vault key, which then decrypts the
     /// vault data.
-    async fn load_vault(
-        &self,
-        password: &[u8],
-    ) -> Result<(VaultData, Zeroizing<[u8; 32]>, Vec<WrappingEntry>), ProviderError> {
-        let content = fs::read(&self.path).await.map_err(|e| {
+    async fn load_vault(&self, password: &[u8]) -> Result<LoadedVault, ProviderError> {
+        Self::load_from(&self.path, password).await
+    }
+
+    async fn load_from(path: &Path, password: &[u8]) -> Result<LoadedVault, ProviderError> {
+        let permit = VAULT_LOADS
+            .acquire()
+            .await
+            .map_err(|error| ProviderError::Other(error.into()))?;
+        let path = path.to_path_buf();
+        let password = Zeroizing::new(password.to_vec());
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            Self::load_blocking(&path, &password)
+        })
+        .await
+        .map_err(|error| ProviderError::Other(error.into()))?
+    }
+
+    fn load_blocking(path: &Path, password: &[u8]) -> Result<LoadedVault, ProviderError> {
+        let content = storage::read_vault(path).map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
                 ProviderError::Unavailable("vault file not found".into())
             } else {
@@ -167,18 +196,10 @@ impl LocalVault {
         let vault_file: VaultFile =
             serde_json::from_slice(&content).map_err(|e| ProviderError::Other(e.into()))?;
 
-        if vault_file.version != crate::types::VAULT_FORMAT_VERSION {
-            return Err(ProviderError::Other(anyhow::anyhow!(
-                "unsupported vault version: {}",
-                vault_file.version
-            )));
-        }
+        let version =
+            format::VaultVersion::try_from(vault_file.version).map_err(ProviderError::Other)?;
 
-        if vault_file.wrapping_entries.is_empty() {
-            return Err(ProviderError::Other(anyhow::anyhow!(
-                "vault has no wrapping entries"
-            )));
-        }
+        validate_wrapping_work(&vault_file.wrapping_entries)?;
 
         let mut vault_key = None;
         for entry in &vault_file.wrapping_entries {
@@ -197,8 +218,12 @@ impl LocalVault {
             crypto::derive_mac_key(&*vault_key).map_err(|e| ProviderError::Other(e.into()))?;
 
         let encrypted_data = vault_file.encrypted_data_bytes();
-        let hmac_valid = crypto::verify_hmac(&*mac_key, &encrypted_data, &vault_file.hmac_bytes())
-            .map_err(|e| ProviderError::Other(e.into()))?;
+        let hmac_valid = crypto::verify_hmac(
+            &*mac_key,
+            &format::mac_input(version, &encrypted_data),
+            &vault_file.hmac_bytes(),
+        )
+        .map_err(|e| ProviderError::Other(e.into()))?;
         if !hmac_valid {
             return Err(ProviderError::AuthFailed);
         }
@@ -206,17 +231,22 @@ impl LocalVault {
         let decrypted = crypto::decrypt(&encrypted_data, &*vault_key)
             .map_err(|e| ProviderError::Other(anyhow::anyhow!("decryption failed: {}", e)))?;
 
-        let data: VaultData =
-            serde_json::from_slice(&decrypted).map_err(|e| ProviderError::Other(e.into()))?;
+        let data = format::decode(&decrypted, version).map_err(ProviderError::Other)?;
 
-        Ok((data, vault_key, vault_file.wrapping_entries))
+        Ok((
+            data,
+            vault_key,
+            vault_file.wrapping_entries,
+            storage::revision(&content),
+        ))
     }
 
     /// Create a new vault file with a random vault key wrapped by the password.
     async fn create_vault(
         &self,
         password: &[u8],
-    ) -> Result<(VaultData, Zeroizing<[u8; 32]>, Vec<WrappingEntry>), ProviderError> {
+        lease: &storage::Lease,
+    ) -> Result<LoadedVault, ProviderError> {
         let vault_key = crypto::generate_vault_key();
         let mac_key =
             crypto::derive_mac_key(&*vault_key).map_err(|e| ProviderError::Other(e.into()))?;
@@ -229,7 +259,7 @@ impl LocalVault {
         // Zeroizing: the serialized plaintext holds every secret in the vault;
         // scrub the buffer on drop rather than leaving it in freed heap.
         let plaintext =
-            Zeroizing::new(serde_json::to_vec(&data).map_err(|e| ProviderError::Other(e.into()))?);
+            format::encode(&data, format::required_version(&data)).map_err(ProviderError::Other)?;
         let encrypted = crypto::encrypt(&plaintext, &vault_key);
         let hmac = crypto::compute_hmac(&*mac_key, &encrypted)
             .map_err(|e| ProviderError::Other(e.into()))?;
@@ -244,38 +274,64 @@ impl LocalVault {
                 .map_err(|e| ProviderError::Other(e.into()))?;
         }
 
-        write_secret_file(&self.path, content.as_bytes())
-            .map_err(|e| ProviderError::Other(e.into()))?;
+        storage::replace(lease, content.as_bytes(), None, false).map_err(ProviderError::Other)?;
 
         info!(path = %self.path.display(), "created new vault");
 
-        Ok((data, vault_key, wrapping_entries))
+        Ok((
+            data,
+            vault_key,
+            wrapping_entries,
+            storage::revision(content.as_bytes()),
+        ))
     }
 
-    async fn save(&self) -> Result<(), ProviderError> {
-        let mut guard = self.state.write().await;
+    fn save(&self, state: &mut UnlockedState) -> Result<(), ProviderError> {
+        let result = self.save_inner(state);
+        if result.is_err() {
+            // Roll back an unacknowledged mutation from our last authenticated
+            // encrypted image, without retaining a second plaintext vault.
+            let file: VaultFile = serde_json::from_slice(&state.committed_file)
+                .map_err(|e| ProviderError::Other(e.into()))?;
+            let version =
+                format::VaultVersion::try_from(file.version).map_err(ProviderError::Other)?;
+            let plaintext = crypto::decrypt(&file.encrypted_data_bytes(), &*state.vault_key)
+                .map_err(|e| ProviderError::Other(anyhow::anyhow!(e)))?;
+            state.data = format::decode(&plaintext, version).map_err(ProviderError::Other)?;
+            state.wrapping_entries = file.wrapping_entries;
+            state.dirty = false;
+        }
+        result
+    }
 
-        let state = guard.as_mut().ok_or(ProviderError::Locked)?;
-
+    fn save_inner(&self, state: &mut UnlockedState) -> Result<(), ProviderError> {
         if !state.dirty {
             return Ok(());
         }
 
         // Zeroizing: the serialized plaintext holds every secret in the vault;
         // scrub the buffer on drop rather than leaving it in freed heap.
-        let plaintext = Zeroizing::new(
-            serde_json::to_vec(&state.data).map_err(|e| ProviderError::Other(e.into()))?,
-        );
+        let version = format::required_version(&state.data);
+        let plaintext = format::encode(&state.data, version).map_err(ProviderError::Other)?;
         let encrypted = crypto::encrypt(&plaintext, &state.vault_key);
-        let hmac = crypto::compute_hmac(&*state.mac_key, &encrypted)
+        let hmac = crypto::compute_hmac(&*state.mac_key, &format::mac_input(version, &encrypted))
             .map_err(|e| ProviderError::Other(e.into()))?;
 
-        let vault_file = VaultFile::new(state.wrapping_entries.clone(), &encrypted, &hmac);
+        validate_wrapping_work(&state.wrapping_entries)?;
+        let mut vault_file = VaultFile::new(state.wrapping_entries.clone(), &encrypted, &hmac);
+        vault_file.version = version.number();
         let content = serde_json::to_string_pretty(&vault_file)
             .map_err(|e| ProviderError::Other(e.into()))?;
 
-        write_secret_file(&self.path, content.as_bytes())
-            .map_err(|e| ProviderError::Other(e.into()))?;
+        storage::replace(
+            &state.lease,
+            content.as_bytes(),
+            Some(state.disk_revision),
+            false,
+        )
+        .map_err(ProviderError::Other)?;
+        state.disk_revision = storage::revision(content.as_bytes());
+        state.committed_file = content.into_bytes();
 
         // Vault-first ordering: a crash here leaves the sidecar stale, not
         // ghost-pathed.  Sidecar errors are warn-logged, not fatal.
@@ -283,6 +339,49 @@ impl LocalVault {
 
         state.dirty = false;
         debug!(path = %self.path.display(), "saved vault");
+        Ok(())
+    }
+
+    /// Restore an encrypted recovery snapshot. The vault must be locked in every
+    /// process. The current encrypted file is itself retained as a recovery point.
+    /// Password is for the snapshot, which may predate a password change.
+    pub async fn restore_snapshot(
+        &self,
+        snapshot: &Path,
+        password: &[u8],
+    ) -> Result<(), ProviderError> {
+        let guard = self.state.write().await;
+        if guard.is_some() {
+            return Err(ProviderError::InvalidInput(
+                "lock the vault before restoring a snapshot".into(),
+            ));
+        }
+        let lease = storage::acquire(&self.path).map_err(ProviderError::Other)?;
+        let (data, _, _, verified_revision) = Self::load_from(snapshot, password).await?;
+        let bytes = read_vault_file(snapshot)
+            .await
+            .map_err(|e| ProviderError::Other(e.into()))?;
+        if storage::revision(&bytes) != verified_revision {
+            return Err(ProviderError::Unavailable(
+                "snapshot changed while being verified".into(),
+            ));
+        }
+        let current = read_vault_file(&self.path)
+            .await
+            .map_err(|e| ProviderError::Other(e.into()))?;
+        storage::replace(&lease, &bytes, Some(storage::revision(&current)), true)
+            .map_err(ProviderError::Other)?;
+        // A failed sidecar refresh must not leave metadata from the replaced vault.
+        let meta = self.metadata_path();
+        match std::fs::remove_file(&meta) {
+            Ok(()) => (),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(ProviderError::Other(e.into())),
+        }
+        if let Ok(mut cache) = self.metadata_cache.write() {
+            *cache = None;
+        }
+        self.write_sidecar(&data.items);
         Ok(())
     }
 
@@ -515,15 +614,17 @@ impl Provider for LocalVault {
             return Ok(());
         }
 
+        let lease = storage::acquire(&self.path).map_err(ProviderError::Other)?;
         let password_bytes = password.as_bytes();
-        let (data, vault_key, wrapping_entries) = match self.load_vault(password_bytes).await {
-            Ok(result) => result,
-            Err(ProviderError::Unavailable(_)) => {
-                info!("vault not found, creating new vault");
-                self.create_vault(password_bytes).await?
-            }
-            Err(e) => return Err(e),
-        };
+        let (data, vault_key, wrapping_entries, disk_revision) =
+            match self.load_vault(password_bytes).await {
+                Ok(result) => result,
+                Err(ProviderError::Unavailable(_)) => {
+                    info!("vault not found, creating new vault");
+                    self.create_vault(password_bytes, &lease).await?
+                }
+                Err(e) => return Err(e),
+            };
 
         let mac_key =
             crypto::derive_mac_key(&*vault_key).map_err(|e| ProviderError::Other(e.into()))?;
@@ -540,12 +641,23 @@ impl Provider for LocalVault {
             self.write_sidecar(&data.items);
         }
 
+        let committed_file = read_vault_file(&self.path)
+            .await
+            .map_err(|e| ProviderError::Other(e.into()))?;
+        if storage::revision(&committed_file) != disk_revision {
+            return Err(ProviderError::Unavailable(
+                "vault changed during unlock".into(),
+            ));
+        }
         *guard = Some(UnlockedState {
             vault_key,
             mac_key,
             wrapping_entries,
             data,
             dirty: false,
+            disk_revision,
+            committed_file,
+            lease,
         });
 
         info!("provider unlocked");
@@ -623,8 +735,8 @@ impl Provider for LocalVault {
         state.wrapping_entries.retain(|e| e.id != old_entry_id);
         state.dirty = true;
 
+        self.save(state)?;
         drop(guard);
-        self.save().await?;
 
         info!("vault password changed");
         Ok(())
@@ -670,18 +782,32 @@ impl Provider for LocalVault {
     }
 
     async fn get_secret_attr(&self, id: &str, attr: &str) -> Result<SecretBytes, ProviderError> {
+        self.get_secret_value(id, attr)
+            .await
+            .map(|value| value.bytes)
+    }
+    async fn get_secret_value(&self, id: &str, attr: &str) -> Result<SecretValue, ProviderError> {
         let guard = self.state.read().await;
         let state = guard.as_ref().ok_or(ProviderError::Locked)?;
-
-        state
+        let item = state
             .data
             .items
             .iter()
-            .find(|item| item.id == id)
-            .and_then(|item| item.secrets.get(attr))
-            .and_then(|s| BASE64_STANDARD.decode(s).ok())
-            .map(SecretBytes::new)
-            .ok_or(ProviderError::NotFound)
+            .find(|i| i.id == id)
+            .ok_or(ProviderError::NotFound)?;
+        let bytes = item
+            .secrets
+            .get(attr)
+            .and_then(|s| BASE64_STANDARD.decode(s.as_str()).ok())
+            .ok_or(ProviderError::NotFound)?;
+        Ok(SecretValue {
+            bytes: SecretBytes::new(bytes),
+            content_type: item
+                .content_types
+                .get(attr)
+                .cloned()
+                .unwrap_or_else(|| "text/plain".into()),
+        })
     }
 
     async fn get_item_attributes(&self, id: &str) -> Result<ItemAttributes, ProviderError> {
@@ -762,15 +888,21 @@ impl Provider for LocalVault {
             existing.secrets = item
                 .secrets
                 .iter()
-                .map(|(k, v)| (k.clone(), BASE64_STANDARD.encode(v.as_slice())))
+                .map(|(k, v)| {
+                    (
+                        k.clone(),
+                        Zeroizing::new(BASE64_STANDARD.encode(v.as_slice())),
+                    )
+                })
                 .collect();
+            existing.content_types = item.content_types.clone();
             existing.modified = chrono::Utc::now().timestamp();
 
             let id = existing.id.clone();
             state.dirty = true;
 
+            self.save(state)?;
             drop(guard);
-            self.save().await?;
 
             return Ok(id);
         }
@@ -778,13 +910,19 @@ impl Provider for LocalVault {
         let id = Uuid::new_v4().to_string();
         let now = chrono::Utc::now().timestamp();
 
-        let secrets: HashMap<String, String> = item
+        let secrets: HashMap<_, _> = item
             .secrets
             .iter()
-            .map(|(k, v)| (k.clone(), BASE64_STANDARD.encode(v.as_slice())))
+            .map(|(k, v)| {
+                (
+                    k.clone(),
+                    Zeroizing::new(BASE64_STANDARD.encode(v.as_slice())),
+                )
+            })
             .collect();
 
         let new_item = VaultItemData {
+            content_types: item.content_types,
             id: id.clone(),
             label: item.label,
             attributes: stored_attributes,
@@ -796,8 +934,8 @@ impl Provider for LocalVault {
         state.data.items.push(new_item);
         state.dirty = true;
 
+        self.save(state)?;
         drop(guard);
-        self.save().await?;
 
         info!(item_id = %id, "created item");
         Ok(id)
@@ -824,6 +962,14 @@ impl Provider for LocalVault {
             .find(|item| item.id == id)
             .ok_or(ProviderError::NotFound)?;
 
+        if update.content_types.keys().any(|key| {
+            !item.secrets.contains_key(key)
+                && !update.secrets.as_ref().is_some_and(|s| s.contains_key(key))
+        }) {
+            return Err(ProviderError::InvalidInput(
+                "content type has no corresponding secret".into(),
+            ));
+        }
         let now = chrono::Utc::now().timestamp();
 
         if let Some(label) = update.label {
@@ -844,15 +990,23 @@ impl Provider for LocalVault {
 
         if let Some(secrets) = update.secrets {
             for (k, v) in secrets {
-                item.secrets.insert(k, BASE64_STANDARD.encode(v.as_slice()));
+                item.secrets
+                    .insert(k, Zeroizing::new(BASE64_STANDARD.encode(v.as_slice())));
             }
         }
 
+        for (key, content_type) in update.content_types {
+            if content_type == "text/plain" {
+                item.content_types.remove(&key);
+            } else {
+                item.content_types.insert(key, content_type);
+            }
+        }
         item.modified = now;
         state.dirty = true;
 
+        self.save(state)?;
         drop(guard);
-        self.save().await?;
 
         info!(item_id = %id, "updated item");
         Ok(())
@@ -871,8 +1025,8 @@ impl Provider for LocalVault {
 
         state.dirty = true;
 
+        self.save(state)?;
         drop(guard);
-        self.save().await?;
 
         info!(item_id = %id, "deleted item");
         Ok(())
@@ -949,7 +1103,17 @@ impl Provider for LocalVault {
         Ok(())
     }
 
-    async fn add_password(&self, password: &[u8], label: String) -> Result<String, ProviderError> {
+    async fn add_password(
+        &self,
+        current_password: &[u8],
+        password: &[u8],
+        label: String,
+    ) -> Result<String, ProviderError> {
+        if password.is_empty() {
+            return Err(ProviderError::InvalidInput(
+                "password cannot be empty".into(),
+            ));
+        }
         if label.is_empty() {
             return Err(ProviderError::InvalidInput(
                 "password label cannot be empty".into(),
@@ -958,6 +1122,15 @@ impl Provider for LocalVault {
 
         let mut guard = self.state.write().await;
         let state = guard.as_mut().ok_or(ProviderError::Locked)?;
+
+        if !state.wrapping_entries.iter().any(|entry| {
+            crypto::unwrap_vault_key(entry, current_password)
+                .ok()
+                .flatten()
+                .is_some_and(|key| *key == *state.vault_key)
+        }) {
+            return Err(ProviderError::AuthFailed);
+        }
 
         if state
             .wrapping_entries
@@ -969,22 +1142,41 @@ impl Provider for LocalVault {
             ));
         }
 
+        if state.wrapping_entries.len() >= MAX_WRAPPING_ENTRIES {
+            return Err(ProviderError::InvalidInput(
+                "vault already has the maximum number of wrapping entries".into(),
+            ));
+        }
+
         let entry = crypto::wrap_vault_key(&state.vault_key, password, Some(label))
             .map_err(|e| ProviderError::Other(e.into()))?;
         let id = entry.id.clone();
         state.wrapping_entries.push(entry);
         state.dirty = true;
 
+        self.save(state)?;
         drop(guard);
-        self.save().await?;
 
         info!(entry_id = %id, "added wrapping entry");
         Ok(id)
     }
 
-    async fn remove_password(&self, entry_id: &str) -> Result<(), ProviderError> {
+    async fn remove_password(
+        &self,
+        current_password: &[u8],
+        entry_id: &str,
+    ) -> Result<(), ProviderError> {
         let mut guard = self.state.write().await;
         let state = guard.as_mut().ok_or(ProviderError::Locked)?;
+
+        if !state.wrapping_entries.iter().any(|entry| {
+            crypto::unwrap_vault_key(entry, current_password)
+                .ok()
+                .flatten()
+                .is_some_and(|key| *key == *state.vault_key)
+        }) {
+            return Err(ProviderError::AuthFailed);
+        }
 
         if state.wrapping_entries.len() <= 1 {
             return Err(ProviderError::InvalidInput(
@@ -1001,8 +1193,8 @@ impl Provider for LocalVault {
 
         state.dirty = true;
 
+        self.save(state)?;
         drop(guard);
-        self.save().await?;
 
         info!(entry_id = %entry_id, "removed wrapping entry");
         Ok(())

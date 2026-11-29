@@ -2,24 +2,27 @@ name: Release
 
 on:
   push:
-    branches: [main]
     tags: ["v*"]
   workflow_dispatch:
+  schedule:
+    - cron: 17 4 * * *
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
 
+# Trusted pushes/schedules/dispatches use ephemeral homelab ARC runners.
+# Pull requests stay on GitHub-hosted runners; no fork code runs in the homelab.
 jobs:
   # ---------------------------------------------------------------------------
   # Determine version and whether to skip (commit already tagged for release)
   # ---------------------------------------------------------------------------
   prepare:
     name: Prepare
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event_name != 'pull_request' && 'rosec-linux' || 'ubuntu-latest' }}
     outputs:
       version: ${{ steps.version.outputs.version }}
       version_tag: ${{ steps.version.outputs.version_tag }}
@@ -28,8 +31,9 @@ jobs:
       should_skip: ${{ steps.version.outputs.should_skip }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       - name: Determine version
@@ -106,72 +110,36 @@ jobs:
           echo "Is prerelease: ${IS_PRERELEASE}"
           echo "Should skip:   ${SHOULD_SKIP}"
 
+          # Manual runs remain available to intentionally rebuild the same commit.
+          if [ "$GITHUB_EVENT_NAME" = schedule ]; then
+            previous=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/release.yml/runs" \
+              --method GET -f head_sha="$GITHUB_SHA" -f status=success -f per_page=100 \
+              --jq '[.workflow_runs[] | select(.event == "schedule" or .event == "workflow_dispatch")] | length')
+            if [ "$previous" -gt 0 ]; then
+              echo 'Unchanged since the last successful snapshot; skipping.'
+              echo 'should_skip=true' >> "$GITHUB_OUTPUT"
+            fi
+          fi
+
   # ---------------------------------------------------------------------------
   # CI gate — test, clippy, fmt must pass before any build or release job
   # ---------------------------------------------------------------------------
+        env:
+          GH_TOKEN: ${{ github.token }}
+    permissions:
+      contents: read
+      actions: read
   ci:
-    name: CI
-    runs-on: ubuntu-latest
+    name: CI gate
     needs: prepare
     if: needs.prepare.outputs.should_skip != 'true'
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-
-      - name: Install system dependencies
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends \
-            libdbus-1-dev \
-            pkg-config
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy, rustfmt
-          targets: wasm32-wasip1
-
-      - name: Cache Cargo registry and build artifacts
-        uses: Swatinem/rust-cache@v2
-
-      - name: Test
-        run: cargo test --workspace --locked
-
-      - name: Clippy (warnings as errors)
-        run: cargo clippy --workspace --locked -- -D warnings
-
-      - name: Format check
-        run: cargo fmt --all -- --check
-
-      - name: Proton Pass regression and lint checks
-        working-directory: rosec-protonpass
-        run: |
-          cargo fmt -- --check
-          cargo test --locked --all-features
-          cargo clippy --locked --all-targets --all-features -- -D warnings
-          cargo clippy --locked --target wasm32-wasip1 --all-features -- -D warnings
-
-      - name: Proton Pass production and sandbox integration
-        working-directory: rosec-protonpass
-        run: |
-          cargo build --locked --release --target wasm32-wasip1
-          PROTONPASS_WASM="$PWD/target/wasm32-wasip1/release/rosec_protonpass.wasm" cargo run --locked --example probe -- --check-production
-          CARGO_TARGET_DIR=target-fixture cargo build --locked --release --target wasm32-wasip1 --features test-http
-          PROTONPASS_WASM="$PWD/target-fixture/wasm32-wasip1/release/rosec_protonpass.wasm" cargo run --locked --example probe
-
-  # ---------------------------------------------------------------------------
-  # Build binaries for all target platforms
-  #
-  # Targets: Linux only — rosec requires D-Bus, which is Linux-specific.
-  #   x86_64-unknown-linux-gnu   — standard desktops / servers  (native)
-  #   aarch64-unknown-linux-gnu  — Raspberry Pi, ARM servers    (cross)
-  #   x86_64-unknown-linux-musl  — static binary                (cross)
-  #   aarch64-unknown-linux-musl — ARM static binary            (cross)
-  # ---------------------------------------------------------------------------
+    uses: ./.github/workflows/ci.yml
   build:
     name: Build (${{ matrix.target }})
-    runs-on: ubuntu-latest
-    needs: [prepare, ci]
+    runs-on: ${{ matrix.cross && 'ubuntu-latest' || 'rosec-linux' }}
+    needs:
+      - prepare
+      - ci
     if: needs.prepare.outputs.should_skip != 'true'
     strategy:
       fail-fast: false
@@ -191,10 +159,12 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Install system dependencies
-        if: matrix.cross == false
+        if: matrix.cross == false && runner.environment == 'github-hosted'
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
@@ -203,18 +173,19 @@ jobs:
             pkg-config
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           targets: ${{ matrix.target }}
 
       - name: Cache Cargo registry and build artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: ${{ matrix.target }}
 
       - name: Install cross
-        run: cargo install cross --git https://github.com/cross-rs/cross
+        run: command -v cross >/dev/null || cargo install cross --git https://github.com/cross-rs/cross --locked
 
+        if: matrix.cross == true
       - name: Build (native)
         if: matrix.cross == false
         run: |
@@ -261,7 +232,7 @@ jobs:
           sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256"
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: rosec-${{ matrix.target }}
           retention-days: 1
@@ -284,20 +255,24 @@ jobs:
   # ---------------------------------------------------------------------------
   build-wasm:
     name: Build WASM Providers
-    runs-on: ubuntu-latest
-    needs: [prepare, ci]
+    runs-on: ${{ github.event_name != 'pull_request' && 'rosec-linux' || 'ubuntu-latest' }}
+    needs:
+      - prepare
+      - ci
     if: needs.prepare.outputs.should_skip != 'true'
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           targets: wasm32-wasip1
 
       - name: Cache Cargo registry and build artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: wasm-providers
           workspaces: |
@@ -310,19 +285,19 @@ jobs:
 
       - name: Build bitwarden-pm provider
         working-directory: rosec-bitwarden-pm
-        run: cargo build --target wasm32-wasip1 --release
+        run: cargo build --locked --target wasm32-wasip1 --release
 
       - name: Build bitwarden-sm provider
         working-directory: rosec-bitwarden-sm
-        run: cargo build --target wasm32-wasip1 --release
+        run: cargo build --locked --target wasm32-wasip1 --release
 
       - name: Build gnome-keyring provider
         working-directory: rosec-gnome-keyring
-        run: cargo build --target wasm32-wasip1 --release
+        run: cargo build --locked --target wasm32-wasip1 --release
 
       - name: Build keepassxc-file provider
         working-directory: rosec-keepassxc-file
-        run: cargo build --target wasm32-wasip1 --release
+        run: cargo build --locked --target wasm32-wasip1 --release
 
       - name: Build Proton Pass provider (production)
         working-directory: rosec-protonpass
@@ -376,6 +351,39 @@ jobs:
           cd "dist/protonpass-rebuild/rosec-protonpass-source-${VERSION}/rosec-protonpass"
           cargo build --offline --locked --release --target wasm32-wasip1 --lib
 
+      - name: Upload unsigned WASM inputs
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: unsigned-wasm-inputs
+          retention-days: 1
+          path: |
+            dist/providers/*.wasm
+            dist/providers/*.wasm.policy.toml
+            dist/protonpass/*.source.tar.gz
+            dist/protonpass/notices/
+          if-no-files-found: error
+
+  sign-wasm:
+    name: Sign WASM Providers
+    runs-on: ubuntu-latest
+    needs:
+      - prepare
+      - build-wasm
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+
+      - name: Download unsigned WASM inputs
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: unsigned-wasm-inputs
+          path: dist
+
       # rosec-package-wasm validates each policy schema before signing and
       # reads the key from the WASM_SIGNING_KEY env var in-process (the key
       # never touches disk). The .minisig covers (wasm_bytes || policy_bytes)
@@ -384,7 +392,7 @@ jobs:
       # Dev profile on purpose: signing needs no optimisation and the dev
       # build of the workspace compiles much faster in CI.
       - name: Build packaging tool
-        run: cargo build -p rosec-tools
+        run: cargo build --locked -p rosec-tools
 
       - name: Sign WASM providers (combined wasm || policy)
         env:
@@ -423,7 +431,7 @@ jobs:
           sha256sum rosec-provider-protonpass-*.source.tar.gz > protonpass-source.sha256
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: rosec-wasm-providers
           retention-days: 1
@@ -439,14 +447,19 @@ jobs:
   # ---------------------------------------------------------------------------
   build-sbom:
     name: Generate SBOM
-    runs-on: ubuntu-latest
-    needs: [prepare, ci]
+    runs-on: ${{ github.event_name != 'pull_request' && 'rosec-linux' || 'ubuntu-latest' }}
+    needs:
+      - prepare
+      - ci
     if: needs.prepare.outputs.should_skip != 'true'
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Install system dependencies
+        if: runner.environment == 'github-hosted'
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
@@ -454,10 +467,13 @@ jobs:
             pkg-config
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
 
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: sbom-tools
       - name: Install cargo-cyclonedx
-        run: cargo install cargo-cyclonedx
+        run: command -v cargo-cyclonedx >/dev/null || cargo install cargo-cyclonedx --locked
 
       - name: Generate SBOM
         run: |
@@ -468,7 +484,7 @@ jobs:
           mv rosec/rosec.cdx.json "rosec-${VERSION}.sbom.cdx.json"
 
       - name: Upload SBOM artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: rosec-sbom
           retention-days: 1
@@ -480,8 +496,14 @@ jobs:
   # ---------------------------------------------------------------------------
   snapshot:
     name: Snapshot Release
-    runs-on: ubuntu-latest
-    needs: [prepare, build, build-wasm, build-sbom]
+    permissions:
+      contents: write
+    runs-on: ${{ github.event_name != 'pull_request' && 'rosec-linux' || 'ubuntu-latest' }}
+    needs:
+      - prepare
+      - build
+      - sign-wasm
+      - build-sbom
     if: |
       needs.prepare.outputs.should_skip != 'true' &&
       needs.prepare.outputs.is_release == 'false' &&
@@ -489,11 +511,14 @@ jobs:
       github.ref == 'refs/heads/main'
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Download all build artifacts
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
+          pattern: rosec-*
           path: artifacts
 
       - name: Collect release assets
@@ -508,12 +533,12 @@ jobs:
       - name: Delete existing snapshot release and tag
         run: |
           gh release delete snapshot --yes 2>/dev/null || true
-          git push origin :refs/tags/snapshot 2>/dev/null || true
+          gh api --method DELETE "repos/${GITHUB_REPOSITORY}/git/refs/tags/snapshot" 2>/dev/null || true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Create snapshot release
-        uses: softprops/action-gh-release@v3
+        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3
         with:
           name: "Development Snapshot"
           tag_name: snapshot
@@ -537,18 +562,27 @@ jobs:
   # ---------------------------------------------------------------------------
   release:
     name: Release
-    runs-on: ubuntu-latest
-    needs: [prepare, build, build-wasm, build-sbom]
+    permissions:
+      contents: write
+    runs-on: ${{ github.event_name != 'pull_request' && 'rosec-linux' || 'ubuntu-latest' }}
+    needs:
+      - prepare
+      - build
+      - sign-wasm
+      - build-sbom
     if: |
       needs.prepare.outputs.is_release == 'true' ||
       needs.prepare.outputs.is_prerelease == 'true'
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Download all build artifacts
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
+          pattern: rosec-*
           path: artifacts
 
       - name: Collect release assets
@@ -561,7 +595,7 @@ jobs:
           ls -lh release/
 
       - name: Create GitHub release
-        uses: softprops/action-gh-release@v3
+        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3
         with:
           name: "rosec ${{ needs.prepare.outputs.version_tag }}"
           tag_name: ${{ needs.prepare.outputs.version_tag }}
@@ -582,14 +616,18 @@ jobs:
   aur-publish:
     name: Publish to AUR
     runs-on: ubuntu-latest
-    needs: [prepare, release]
+    needs:
+      - prepare
+      - release
     if: needs.prepare.outputs.is_release == 'true'
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Download x86_64 artifact (for PKGBUILD checksum)
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: rosec-x86_64-unknown-linux-gnu
           path: artifacts
@@ -609,7 +647,7 @@ jobs:
             contrib/aur/PKGBUILD-bin > "$GITHUB_WORKSPACE/PKGBUILD-rendered"
 
       - name: Publish to AUR
-        uses: KSXGitHub/github-actions-deploy-aur@v4.2.0
+        uses: KSXGitHub/github-actions-deploy-aur@084b0d9b15415bf9cdb65d44dad1efe37a354050 # v4.2.0
         with:
           pkgname: rosec-bin
           pkgbuild: ${{ github.workspace }}/PKGBUILD-rendered
@@ -630,14 +668,18 @@ jobs:
   aur-publish-uhid:
     name: Publish rosec-uhid-bin to AUR
     runs-on: ubuntu-latest
-    needs: [prepare, release]
+    needs:
+      - prepare
+      - release
     if: needs.prepare.outputs.is_release == 'true'
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Download x86_64 artifact (for PKGBUILD checksum)
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: rosec-x86_64-unknown-linux-gnu
           path: artifacts
@@ -657,7 +699,7 @@ jobs:
             contrib/aur/PKGBUILD-uhid-bin > "$GITHUB_WORKSPACE/PKGBUILD-rendered"
 
       - name: Publish to AUR
-        uses: KSXGitHub/github-actions-deploy-aur@v4.2.0
+        uses: KSXGitHub/github-actions-deploy-aur@084b0d9b15415bf9cdb65d44dad1efe37a354050 # v4.2.0
         with:
           pkgname: rosec-uhid-bin
           pkgbuild: ${{ github.workspace }}/PKGBUILD-rendered
@@ -677,7 +719,9 @@ jobs:
   aur-publish-providers:
     name: Publish provider -bin to AUR
     runs-on: ubuntu-latest
-    needs: [prepare, release]
+    needs:
+      - prepare
+      - release
     if: needs.prepare.outputs.is_release == 'true'
     strategy:
       fail-fast: false
@@ -700,10 +744,12 @@ jobs:
             aur_name: rosec-provider-keepassxc-file-bin
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Download WASM provider artifacts
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: rosec-wasm-providers
           path: artifacts
@@ -725,7 +771,7 @@ jobs:
             ${{ matrix.pkgbuild }} > "$GITHUB_WORKSPACE/PKGBUILD-rendered"
 
       - name: Publish to AUR
-        uses: KSXGitHub/github-actions-deploy-aur@v4.2.0
+        uses: KSXGitHub/github-actions-deploy-aur@084b0d9b15415bf9cdb65d44dad1efe37a354050 # v4.2.0
         with:
           pkgname: ${{ matrix.aur_name }}
           pkgbuild: ${{ github.workspace }}/PKGBUILD-rendered
@@ -746,11 +792,15 @@ jobs:
   aur-publish-git:
     name: Publish rosec-git to AUR
     runs-on: ubuntu-latest
-    needs: [prepare, release]
+    needs:
+      - prepare
+      - release
     if: needs.prepare.outputs.is_release == 'true'
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Render PKGBUILD from template
         run: |
@@ -760,7 +810,7 @@ jobs:
             contrib/aur/PKGBUILD-git > "$GITHUB_WORKSPACE/PKGBUILD-git-rendered"
 
       - name: Publish to AUR
-        uses: KSXGitHub/github-actions-deploy-aur@v4.2.0
+        uses: KSXGitHub/github-actions-deploy-aur@084b0d9b15415bf9cdb65d44dad1efe37a354050 # v4.2.0
         with:
           pkgname: rosec-git
           pkgbuild: ${{ github.workspace }}/PKGBUILD-git-rendered
@@ -779,11 +829,15 @@ jobs:
   aur-publish-uhid-git:
     name: Publish rosec-uhid-git to AUR
     runs-on: ubuntu-latest
-    needs: [prepare, release]
+    needs:
+      - prepare
+      - release
     if: needs.prepare.outputs.is_release == 'true'
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Render PKGBUILD from template
         run: |
@@ -793,7 +847,7 @@ jobs:
             contrib/aur/PKGBUILD-uhid-git > "$GITHUB_WORKSPACE/PKGBUILD-uhid-git-rendered"
 
       - name: Publish to AUR
-        uses: KSXGitHub/github-actions-deploy-aur@v4.2.0
+        uses: KSXGitHub/github-actions-deploy-aur@084b0d9b15415bf9cdb65d44dad1efe37a354050 # v4.2.0
         with:
           pkgname: rosec-uhid-git
           pkgbuild: ${{ github.workspace }}/PKGBUILD-uhid-git-rendered
@@ -803,3 +857,6 @@ jobs:
           ssh_private_key: ${{ secrets.AUR_SSH_KEY }}
           commit_message: "Update to ${{ needs.prepare.outputs.version }}"
           force_push: true
+concurrency:
+  group: release-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}

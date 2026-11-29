@@ -5,6 +5,7 @@ use std::time::{Duration, SystemTime};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+pub mod changes;
 pub mod config;
 pub mod config_edit;
 pub mod config_load;
@@ -249,9 +250,26 @@ impl std::str::FromStr for ItemType {
     }
 }
 
+/// Bytes and their interpretation, retrieved from one provider snapshot.
+#[derive(Debug)]
+pub struct SecretValue {
+    pub bytes: SecretBytes,
+    pub content_type: String,
+}
+impl SecretValue {
+    pub fn text(bytes: SecretBytes) -> Self {
+        Self {
+            bytes,
+            content_type: "text/plain".into(),
+        }
+    }
+}
+
 /// A request to create a new vault item.
 #[derive(Debug, Clone)]
 pub struct NewItem {
+    /// Content type per secret. Missing entries mean text/plain.
+    pub content_types: HashMap<String, String>,
     /// Display label (required, non-empty).
     pub label: String,
     /// Item type hint.
@@ -275,6 +293,15 @@ impl NewItem {
     /// - no secrets provided
     /// - reserved attribute names are used
     pub fn validate(&self) -> Result<(), ProviderError> {
+        if self
+            .content_types
+            .keys()
+            .any(|key| !self.secrets.contains_key(key))
+        {
+            return Err(ProviderError::InvalidInput(
+                "content type has no corresponding secret".into(),
+            ));
+        }
         if self.label.is_empty() {
             return Err(ProviderError::InvalidInput("label cannot be empty".into()));
         }
@@ -299,6 +326,9 @@ impl NewItem {
 /// All fields are optional — only provided values are changed.
 #[derive(Debug, Clone, Default)]
 pub struct ItemUpdate {
+    /// Update content types for existing or supplied secret keys. Unspecified
+    /// entries are preserved; text/plain explicitly removes a non-default type.
+    pub content_types: HashMap<String, String>,
     /// New display label (None = no change).
     pub label: Option<String>,
     /// New item type (None = no change).
@@ -339,7 +369,7 @@ pub struct ProviderStatus {
     pub last_cache_write: Option<SystemTime>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ItemMeta {
     pub id: String,
     pub provider_id: String,
@@ -553,6 +583,7 @@ pub struct TwoFactorMethod {
     /// Human-readable label shown to the user (e.g. "Authenticator app (TOTP)").
     pub label: String,
     /// How the host should collect the credential:
+    /// - `"totp"` — six-digit numeric authenticator code (segmented GUI input).
     /// - `"text"` — prompt for a text string (TOTP, email code, YubiKey OTP, passcode).
     /// - `"fido2"` — perform a FIDO2/WebAuthn ceremony (deferred — not yet implemented).
     /// - `"browser_redirect"` — open a URL and wait for callback (deferred).
@@ -1165,6 +1196,11 @@ pub trait Provider: Send + Sync {
     /// All providers must implement this — there is no default.
     async fn get_secret_attr(&self, id: &str, attr: &str) -> Result<SecretBytes, ProviderError>;
 
+    /// Existing providers need no MIME implementation; guest protocols stay unchanged.
+    async fn get_secret_value(&self, id: &str, attr: &str) -> Result<SecretValue, ProviderError> {
+        self.get_secret_attr(id, attr).await.map(SecretValue::text)
+    }
+
     /// List all SSH keys available from this provider (public metadata only).
     ///
     /// Gated behind [`Capability::Ssh`].  Returns one [`SshKeyMeta`] per
@@ -1275,6 +1311,7 @@ pub trait Provider: Send + Sync {
     /// Default: `NotSupported` (providers without key wrapping).
     async fn add_password(
         &self,
+        _current_password: &[u8],
         _password: &[u8],
         _label: String,
     ) -> Result<String, ProviderError> {
@@ -1287,7 +1324,11 @@ pub trait Provider: Send + Sync {
     /// (the last entry cannot be removed).
     ///
     /// Default: `NotSupported`.
-    async fn remove_password(&self, _entry_id: &str) -> Result<(), ProviderError> {
+    async fn remove_password(
+        &self,
+        _current_password: &[u8],
+        _entry_id: &str,
+    ) -> Result<(), ProviderError> {
         Err(ProviderError::NotSupported)
     }
 
@@ -1318,6 +1359,29 @@ pub async fn primary_secret(
     let item_type = ItemType::from_attributes(&attrs.public);
     provider
         .get_secret_attr(id, item_type.default_secret_attr())
+        .await
+}
+
+/// Resolve the same selected secret and MIME value for all transport reads.
+pub async fn selected_secret_value(
+    provider: &dyn Provider,
+    id: &str,
+    patterns: &[String],
+) -> Result<SecretValue, ProviderError> {
+    let attrs = provider.get_item_attributes(id).await?;
+    for pattern in patterns {
+        let matcher = wildmatch::WildMatch::new(pattern);
+        if let Some(name) = attrs.secret_names.iter().find(|n| matcher.matches(n)) {
+            match provider.get_secret_value(id, name).await {
+                Ok(value) => return Ok(value),
+                Err(ProviderError::NotFound) => continue,
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    let kind = ItemType::from_attributes(&attrs.public);
+    provider
+        .get_secret_value(id, kind.default_secret_attr())
         .await
 }
 

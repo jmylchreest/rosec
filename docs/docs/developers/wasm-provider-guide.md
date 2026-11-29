@@ -128,19 +128,36 @@ is lost.
 | Source | Examples | Guest can prevent? |
 |--------|----------|--------------------|
 | Guest panic | `.unwrap()` on `None`/`Err`, array OOB, explicit `panic!()` | **Yes** |
-| HTTP host function | DNS failure, TLS error, URL parse error, response too large | Partially (readiness probes prevent most) |
-| Timeout | Extism epoch interrupt (60s default) | Avoid long computations |
+| HTTP host function | Disallowed destination, invalid request, response too large | Validate requests and bound responses |
+| Execution timeout | Extism epoch interrupt (180s default; 60s for Proton Pass) | Avoid long computations |
 | OOM | WASM linear memory exhausted | Avoid unbounded allocations |
 | Variable store | `var_set` when store is full | Check capacity |
 
-**Traps from HTTP are the most common cause of corruption in practice.**
-The Extism PDK's `http::request()` calls an Extism host function that uses
-`ureq`.  Any non-HTTP-status error (DNS, TLS, connection refused, timeout)
-causes the host function to `bail!()`, which becomes a WASM trap.  The guest
-never gets a chance to handle the error.
+### Recoverable HTTP failures
 
-This is why readiness probes exist: they let the host check connectivity
-*before* calling guest functions that would trigger HTTP.
+rosec overrides Extism's HTTP host functions. DNS, TLS, connection failures,
+request timeouts, and interrupted response bodies return status `0`, an empty
+body, and no headers. Check `response.status_code()` even when `http::request()`
+returns `Ok`. Status `0` means no complete response was received; return an
+application error with `error_kind: Unavailable` and retain the current vault.
+The host marks failed syncs as cached and retries through background sync.
+
+Scheduled remote-change checks and notification-triggered syncs share one
+per-provider retry gate. A failed attempt delays further automatic requests
+for 30 seconds, doubling after consecutive failures up to 5 minutes. The
+delay starts when the attempt finishes, and concurrent triggers are skipped.
+Successful sync or a fresh unlock resets the backoff; manual sync can bypass
+the delay. Cached-mode scheduling does not bypass this gate.
+
+Temporary server responses such as HTTP 429 and 5xx should also be recoverable.
+Reserve `AuthFailed` for confirmed credential rejection, since the daemon locks
+providers on that error. Bitwarden refresh uses the structured `invalid_grant`
+response to identify an unusable refresh credential.
+Credential rejection stops automatic retries until a fresh unlock or successful
+manual sync, even if the provider's lock operation fails.
+
+Policy violations, response-size limits, cancellation, and expiry of the whole
+guest execution deadline still fail the WASM call and discard the instance.
 
 ## Readiness probes
 
@@ -148,8 +165,9 @@ This is why readiness probes exist: they let the host check connectivity
 
 Readiness probes are declarative connectivity checks that the host evaluates
 natively (no WASM execution) before calling network-facing guest functions.
-They prevent WASM traps caused by network unavailability (e.g. after
-laptop resume from sleep before WiFi reconnects).
+They avoid unnecessary guest calls and allow prompt offline-cache fallback
+when the network is unavailable, such as after laptop resume before WiFi reconnects.
+A successful probe does not guarantee that a later request will succeed.
 
 ### How to declare them
 
@@ -308,7 +326,7 @@ Two host imports give per-file scoping instead, registered in the
 
 | Import           | Args                | Returns                        | Purpose |
 |------------------|---------------------|--------------------------------|---------|
-| `file_read`      | `path: string`      | `bytes`                        | Read the entire file. Path must be in the per-provider allow-list. |
+| `file_read`      | `path: string`      | `bytes`                        | Read an allowlisted regular file up to 64 MiB. |
 | `file_stat`      | `path: string`      | `{ mtime_secs, size }` JSON    | Stat without reading. Used for cheap mtime-poll cache invalidation. |
 | `register_watch` | `path: string`      | `()`                           | Subscribe to inotify-style change events. Path must be in the same allow-list. |
 
@@ -421,7 +439,8 @@ keep a compatible encrypted backup before downgrading.
 The shared runtime requires Rust 1.96. Default guest calls retain a 180-second
 execution limit for slow KeePass KDFs; callers allow another five seconds. Proton
 uses 60/65 seconds and an 8 MiB response cap. Blocking HTTP requests have a
-10-second cap within the guest execution deadline. Cancellation or timeout
+10-second cap within the guest execution deadline. A request timeout returns
+the recoverable status `0` described above. Cancellation or execution timeout
 invalidates pending calls and the entire authentication generation, including
 credential replay. Queue saturation returns `unavailable` without blocking Tokio.
 
@@ -918,3 +937,49 @@ all connection lifecycle — the guest only provides the URL and frame parsing.
 | `"password_change"` | `"PasswordChange"` | `Capability::PasswordChange` | `P` |
 | `"offline_cache"` | `"OfflineCache"` | `Capability::OfflineCache` | `C` |
 | `"notifications"` | `"Notifications"` | `Capability::Notifications` | `N` |
+
+### Separate provider authentication cache
+
+Authentication state and offline vault state have separate interfaces and stores.
+`UnlockRequest.auth_state_b64` is an optional, sensitive, base64-encoded auth-only
+record. It must never contain vault items, notes, passwords or vault decryption
+keys. The host does not read or decrypt the offline vault cache on this path.
+The existing `export_cache` / `restore_cache` interface and vault-cache format
+remain unchanged.
+
+Guests opt in using two optional no-input exports:
+
+| Export | Response | Contract |
+| --- | --- | --- |
+| `auth_cache_policy` | `AuthCachePolicy { max_age_secs }` | Zero disables persistence and requests deletion; the host caps positive durations at 30 days. |
+| `export_auth_state` | `ExportAuthStateResponse { state_b64, expires_at_epoch_secs }` | Auth-only state with an absolute expiry; `state_b64: null` requests deletion. |
+
+Both exports must exist to enable this interface. Older guests receive no auth
+state. Provider-specific options such as Bitwarden's `two_factor_remember_days`
+are interpreted exclusively by the guest. This store is independent of
+`offline_cache` and the `OfflineCache` capability.
+
+The host uses a separate `rosec/auth-cache/<provider-id>.bin` file and a distinct
+Argon2id key-derivation domain (`rosec-provider-auth-v1`), bound to the password,
+machine key and provider ID. It reuses the existing encrypt-then-MAC envelope,
+atomic replacement and `0600` permissions. Auth files are bounded to 24 KiB, with
+a 16 KiB limit on the encoded guest payload. Absolute expiry and policy age are
+checked before passing a credential to the guest; malformed, tampered or
+undecryptable records supply no credential and normal online login can proceed.
+There is no migration that reads a vault cache to recover an auth token.
+
+After online unlock, the host calls `export_auth_state` even when the guest
+returns a 2FA challenge. A successful login may save a new record. A failed login
+may only delete an existing record if it was authenticated with the supplied
+password; it cannot replace it or erase it following a failed decryption. This
+persists rejected-token removal without letting a mistyped password destroy a
+valid record. Storage failures are surfaced rather than silently retaining a
+rejected credential. Disabled policies and provider removal delete only the auth
+record, leaving vault retention rules unchanged.
+
+The Bitwarden PM payload contains only `token`, `issued_at`, `email`,
+`identity_url` and `device_id`. It rejects unknown fields and validates scope and
+age before reuse. Neither token rotation nor reuse extends the issuance time.
+Receiving auth state is not proof of online authentication: the guest must still
+perform online login and password-based vault-key decryption. Sensitive request,
+response and decoded buffers are zeroized and excluded from debug output.

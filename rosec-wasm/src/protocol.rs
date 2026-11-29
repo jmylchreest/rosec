@@ -34,12 +34,35 @@ pub struct StatusResponse {
     pub last_sync_epoch_secs: Option<u64>,
 }
 
+/// Session handed from a locking guest to the next instance, in memory only.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ResumeSession {
+    pub refresh_token: zeroize::Zeroizing<String>,
+    pub protected_key: zeroize::Zeroizing<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct LockResponse {
+    #[serde(flatten)]
+    pub result: SimpleResponse,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_session: Option<ResumeSession>,
+}
+
 /// Sent to `unlock`.
 ///
 /// `Debug` is manually implemented to redact `password`,
 /// `registration_fields`, and `auth_fields` (which may contain secrets).
 #[derive(Serialize, Deserialize, Clone)]
 pub struct UnlockRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_session: Option<ResumeSession>,
+
+    /// Optional base64-encoded provider authentication state from its separate
+    /// encrypted auth store. Must never contain vault items or vault keys.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_state_b64: Option<zeroize::Zeroizing<String>>,
+
     /// The user's master password.
     pub password: String,
     /// Additional registration fields (for first-time setup).
@@ -114,6 +137,7 @@ pub struct SimpleResponse {
 /// current provider.
 ///
 /// The host uses `prompt_kind` to decide how to collect the credential:
+/// - `"totp"` — six-digit numeric authenticator code (segmented GUI input).
 /// - `"text"` — prompt for a text string (TOTP code, email code, YubiKey OTP,
 ///   Duo passcode).
 /// - `"fido2"` — perform a FIDO2/WebAuthn ceremony on the host (requires
@@ -657,4 +681,19 @@ pub enum NotificationActionKind {
     Lock,
     /// Ignore this frame (ping, ack, handshake response, unknown).
     Ignore,
+}
+
+/// Optional guest policy for its separate authentication cache. Zero disables it.
+/// The host caps this at 30 days; provider-specific options stay in the guest.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct AuthCachePolicy {
+    pub max_age_secs: u64,
+}
+
+/// Authentication state only, never offline vault contents. None requests deletion.
+/// No Debug implementation: this response contains a credential.
+#[derive(Serialize, Deserialize)]
+pub struct ExportAuthStateResponse {
+    pub state_b64: Option<zeroize::Zeroizing<String>>,
+    pub expires_at_epoch_secs: Option<u64>,
 }

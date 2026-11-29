@@ -40,7 +40,7 @@ optdepends=(
     'rosec-uhid-bin: FIDO2/WebAuthn virtual authenticator (serve passkeys to browsers)'
 )
 provides=(
-    'rosec'
+    "rosec=${pkgver}"
     'org.freedesktop.secrets'
     'rosec-provider-bitwarden-pm'
     'rosec-provider-bitwarden-sm'
@@ -125,27 +125,23 @@ prepare() {
     cargo fetch --locked
 }
 
-build() {
-    # Build WASM providers
-    cd "${srcdir}/${pkgname}/rosec-bitwarden-pm"
-    cargo build --target wasm32-wasip1 --release --locked 2>/dev/null || \
-    cargo build --target wasm32-wasip1 --release
-
-    cd "${srcdir}/${pkgname}/rosec-bitwarden-sm"
-    cargo build --target wasm32-wasip1 --release --locked 2>/dev/null || \
-    cargo build --target wasm32-wasip1 --release
-
-    cd "${srcdir}/${pkgname}/rosec-gnome-keyring"
-    cargo build --target wasm32-wasip1 --release --locked 2>/dev/null || \
-    cargo build --target wasm32-wasip1 --release
-
-    cd "${srcdir}/${pkgname}/rosec-keepassxc-file"
-    cargo build --target wasm32-wasip1 --release --locked 2>/dev/null || \
-    cargo build --target wasm32-wasip1 --release
-
-    # Production guest only; never enable the test-http fixture feature.
-    cd "${srcdir}/${pkgname}/rosec-protonpass"
+# makepkg's CPU tuning applies to native binaries, not portable WASM guests.
+# A subshell keeps the original flags intact for subsequent native/PAM builds.
+_build_wasm() (
+    export RUSTFLAGS= CARGO_ENCODED_RUSTFLAGS=
+    export CFLAGS= CXXFLAGS= CPPFLAGS= LDFLAGS=
     cargo build --target wasm32-wasip1 --release --locked
+)
+
+build() {
+    # Production guests only; never enable the test-http fixture feature.
+    local crate
+    for crate in rosec-bitwarden-pm rosec-bitwarden-sm rosec-gnome-keyring rosec-keepassxc-file rosec-protonpass; do
+        (
+            cd "${srcdir}/${pkgname}/${crate}"
+            _build_wasm
+        ) || return
+    done
 
     # Bind the host to the exact installed bytes; no private key or global
     # wasm_verify=disabled setting is needed for this source-built package.
@@ -170,7 +166,7 @@ build() {
 check() {
     cd "${srcdir}/${pkgname}"
     export ROSEC_PACKAGED_PROVIDERS="${srcdir}/packaged-providers.json"
-    cargo test --release --locked --workspace
+    dbus-run-session -- cargo test --release --locked --workspace
 }
 
 package() {
@@ -188,6 +184,8 @@ package() {
     # PAM module (native .so — stashes password in auth, forks helper in session)
     install -Dm755 contrib/pam/pam_rosec.so \
         "${pkgdir}/usr/lib/security/pam_rosec.so"
+
+    make -C contrib/pam DESTDIR="${pkgdir}" install-identity
 
     # PAM config snippet (include from /etc/pam.d/system-local-login or screen locker)
     install -Dm644 contrib/pam/rosec \

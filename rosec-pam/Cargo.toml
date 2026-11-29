@@ -14,7 +14,8 @@ path = "src/main.rs"
 anyhow = { workspace = true }
 rosec-core = { path = "../rosec-core" }
 zbus = { workspace = true }
-zvariant = { workspace = true }
 zeroize = { workspace = true }
 tokio = { workspace = true }
 libc = { workspace = true }
+nix = { version = "0.32", features = ["socket", "uio"] }
+rustix = { version = "1.1", features = ["thread"] }

@@ -78,11 +78,7 @@ static STATE: WasmCell<Option<GuestState>> = WasmCell::new(None);
 struct GuestState {
     config: GuestConfig,
     auth: Option<AuthState>,
-    /// Cached session from previous unlock — survives `lock()` so the next
-    /// `unlock()` can use a `refresh_token` grant instead of a full
-    /// `grant_type=password` login.  This prevents Bitwarden's server from
-    /// invalidating other clients' sessions on every lock/unlock cycle.
-    cached_session: Option<CachedSession>,
+    remembered_two_factor: Option<RememberedTwoFactor>,
 }
 
 /// One-time configuration injected by `init`.
@@ -91,6 +87,43 @@ struct GuestConfig {
     email: String,
     urls: ServerUrls,
     device_id: String,
+    two_factor_remember_days: u64,
+}
+
+/// Accept numeric TOML values and text values from the provider-add prompt.
+fn parse_two_factor_remember_days(value: Option<&serde_json::Value>) -> Result<u64, &'static str> {
+    let Some(value) = value else {
+        return Ok(0);
+    };
+    value
+        .as_u64()
+        .or_else(|| value.as_str().and_then(|s| s.parse::<u64>().ok()))
+        .map(|days| days.min(30))
+        .ok_or("two_factor_remember_days must be a non-negative whole number")
+}
+
+/// Server-issued credential, scoped to the account, server and device.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RememberedTwoFactor {
+    token: Zeroizing<String>,
+    issued_at: u64,
+    email: String,
+    identity_url: String,
+    device_id: String,
+}
+
+impl RememberedTwoFactor {
+    fn valid_for(&self, config: &GuestConfig, now: u64) -> bool {
+        config.two_factor_remember_days > 0
+            && self.email == config.email
+            && self.identity_url == config.urls.identity_url
+            && self.device_id == config.device_id
+            && !self.token.is_empty()
+            && now
+                .checked_sub(self.issued_at)
+                .is_some_and(|age| age < config.two_factor_remember_days.min(30) * 24 * 60 * 60)
+    }
 }
 
 /// Authenticated state — populated by `unlock`, cleared by `lock`.
@@ -101,17 +134,6 @@ struct AuthState {
     /// Cached here so we can reconstruct the vault on refresh-based unlock.
     protected_key: Zeroizing<String>,
     vault: VaultState,
-}
-
-/// Minimal session state preserved across lock/unlock cycles.
-///
-/// The `protected_key` is the server-encrypted vault key — it is useless
-/// without the password-derived master key, so caching it does not weaken
-/// the security model.  The user must still provide their password on
-/// every unlock to derive vault decryption keys.
-struct CachedSession {
-    refresh_token: Zeroizing<String>,
-    protected_key: Zeroizing<String>,
 }
 
 // ═══════════════════════════════════════════════════════════════════
@@ -845,7 +867,8 @@ fn authenticate(
     config: &GuestConfig,
     password: &str,
     two_factor: Option<TwoFactorSubmission>,
-    cached_session: Option<CachedSession>,
+    cached_session: Option<ResumeSession>,
+    remembered: &mut Option<RememberedTwoFactor>,
 ) -> Result<AuthState, BitwardenError> {
     let email = &config.email;
     let api = ApiClient::new(config.urls.clone(), config.device_id.clone());
@@ -858,36 +881,45 @@ fn authenticate(
     let master_key = crypto::derive_master_key(password.as_bytes(), email, &kdf)?;
     let identity_keys = crypto::expand_master_key(&master_key)?;
 
-    // Step 3: Obtain access token + protected key.
-    //
-    // Try refresh_token grant first (no new device session).
-    // Fall back to full password login if refresh fails or isn't available.
-    let (access_token, refresh_token, protected_key) = if two_factor.is_none() {
-        if let Some(cached) = cached_session {
+    // Verify the password against the cached key before a refresh can rotate
+    // the token. A changed vault key or explicit 2FA submission uses login.
+    let resumed = cached_session
+        .filter(|_| two_factor.is_none())
+        .and_then(|cached| {
+            let vault = VaultState::new(&identity_keys, &cached.protected_key).ok()?;
             match api.refresh_token(&cached.refresh_token) {
                 Ok(resp) => {
                     extism_pdk::info!("unlocked via refresh token (no new device session)");
-                    (resp.access_token, resp.refresh_token, cached.protected_key)
+                    Some((
+                        resp.access_token,
+                        resp.refresh_token.or(Some(cached.refresh_token)),
+                        cached.protected_key,
+                        vault,
+                    ))
                 }
                 Err(e) => {
-                    extism_pdk::info!(
-                        "refresh token expired or rejected, falling back to password login: {e}"
-                    );
-                    full_password_login(&api, email, password, &master_key, None)?
+                    extism_pdk::info!("refresh failed, falling back to password login: {e}");
+                    None
                 }
             }
-        } else {
-            full_password_login(&api, email, password, &master_key, None)?
+        });
+    let (access_token, refresh_token, protected_key, mut vault_state) = match resumed {
+        Some(session) => session,
+        None => {
+            let (access_token, refresh_token, protected_key) = full_password_login(
+                &api,
+                email,
+                password,
+                &master_key,
+                two_factor,
+                config,
+                remembered,
+            )?;
+            let vault = VaultState::new(&identity_keys, &protected_key)?;
+            (access_token, refresh_token, protected_key, vault)
         }
-    } else {
-        // 2FA requires a full password login.
-        full_password_login(&api, email, password, &master_key, two_factor)?
     };
 
-    // Step 4: Initialize vault state from protected key.
-    let mut vault_state = VaultState::new(&identity_keys, &protected_key)?;
-
-    // Step 5: Sync.
     let sync = api.sync(&access_token)?;
     vault_state.process_sync(&sync)?;
 
@@ -913,10 +945,14 @@ fn full_password_login(
     password: &str,
     master_key: &[u8],
     two_factor: Option<TwoFactorSubmission>,
+    config: &GuestConfig,
+    remembered: &mut Option<RememberedTwoFactor>,
 ) -> Result<LoginTokens, BitwardenError> {
     let password_hash = crypto::derive_password_hash(master_key, password.as_bytes());
-    let hash_b64 = crypto::b64_encode(&password_hash);
-    let login_resp = api.login_password(email, &hash_b64, two_factor)?;
+    let hash_b64 = Zeroizing::new(crypto::b64_encode(&password_hash));
+    let login_resp = login_with_remembered(config, two_factor, remembered, |submission| {
+        api.login_password(email, &hash_b64, submission)
+    })?;
 
     let protected_key = login_resp
         .key
@@ -927,6 +963,53 @@ fn full_password_login(
         login_resp.refresh_token,
         protected_key,
     ))
+}
+
+/// A rejected remember token is discarded before retrying the ordinary login challenge.
+fn login_with_remembered(
+    config: &GuestConfig,
+    two_factor: Option<TwoFactorSubmission>,
+    remembered: &mut Option<RememberedTwoFactor>,
+    mut login: impl FnMut(Option<TwoFactorSubmission>) -> Result<api::LoginResponse, BitwardenError>,
+) -> Result<api::LoginResponse, BitwardenError> {
+    let using_remembered = two_factor.is_none() && remembered.is_some();
+    let submission = two_factor.or_else(|| {
+        remembered.as_ref().map(|r| TwoFactorSubmission {
+            token: Zeroizing::new(r.token.to_string()),
+            provider: 5,
+            remember: false,
+        })
+    });
+    let result = login(submission);
+    let mut login_resp = match result {
+        Err(BitwardenError::TwoFactorRequired { .. } | BitwardenError::Auth(_))
+            if using_remembered =>
+        {
+            *remembered = None;
+            login(None)?
+        }
+        other => other?,
+    };
+    if config.two_factor_remember_days > 0
+        && let Some(token) = login_resp.two_factor_token.take()
+    {
+        *remembered = Some(RememberedTwoFactor {
+            token,
+            issued_at: if using_remembered {
+                remembered
+                    .as_ref()
+                    .map(|r| r.issued_at)
+                    .unwrap_or_else(|| to_epoch_secs(SystemTime::now()))
+            } else {
+                to_epoch_secs(SystemTime::now())
+            },
+            email: config.email.to_owned(),
+            identity_url: config.urls.identity_url.to_owned(),
+            device_id: config.device_id.to_owned(),
+        });
+    }
+
+    Ok(login_resp)
 }
 
 /// Re-sync the vault using the existing access token.
@@ -1007,7 +1090,7 @@ fn bitwarden_2fa_methods(providers: &[u8], email_hint: Option<&str>) -> Vec<TwoF
         .iter()
         .filter_map(|&code| {
             let (id, label, prompt_kind) = match code {
-                0 => ("0", "Authenticator app (TOTP)", "text"),
+                0 => ("0", "Authenticator app (TOTP)", "totp"),
                 1 => {
                     // Enhance label with email hint when available.
                     let label = match email_hint {
@@ -1059,7 +1142,8 @@ fn simple_ok() -> SimpleResponse {
 /// Called by the host **before** `init` — no global state is accessed.
 /// This allows the host to scan `.wasm` files and discover provider
 /// kinds, config requirements, and allowed hosts automatically.
-#[plugin_fn]
+// Export the Extism ABI only on WASM; native unit tests have no Extism host.
+#[cfg_attr(target_family = "wasm", plugin_fn)]
 pub fn plugin_manifest(_: ()) -> FnResult<Json<PluginManifest>> {
     Ok(Json(PluginManifest {
         kind: "bitwarden-pm".to_string(),
@@ -1094,6 +1178,12 @@ pub fn plugin_manifest(_: ()) -> FnResult<Json<PluginManifest>> {
                 kind: "text".to_string(),
             },
             PluginOptionDescriptor {
+                key: "two_factor_remember_days".to_string(),
+                description: "Days to remember two-factor login (default 0; capped at 30)"
+                    .to_string(),
+                kind: "text".to_string(),
+            },
+            PluginOptionDescriptor {
                 key: "collection".to_string(),
                 description:
                     "Label stamped on all items as the 'collection' attribute (e.g. 'work')"
@@ -1110,7 +1200,7 @@ pub fn plugin_manifest(_: ()) -> FnResult<Json<PluginManifest>> {
 /// Called once by the host after loading the WASM module.
 /// Expects `InitRequest` JSON with `provider_id`, `provider_name`, and
 /// `options` containing `email`, `device_id`, and URL configuration.
-#[plugin_fn]
+#[cfg_attr(target_family = "wasm", plugin_fn)]
 pub fn init(Json(req): Json<InitRequest>) -> FnResult<Json<InitResponse>> {
     let email = req
         .options
@@ -1180,11 +1270,23 @@ pub fn init(Json(req): Json<InitRequest>) -> FnResult<Json<InitResponse>> {
         },
     };
 
+    let two_factor_remember_days =
+        match parse_two_factor_remember_days(req.options.get("two_factor_remember_days")) {
+            Ok(days) => days,
+            Err(error) => {
+                return Ok(Json(InitResponse {
+                    ok: false,
+                    error: Some(error.into()),
+                }));
+            }
+        };
+
     let config = GuestConfig {
         provider_id: req.provider_id,
         email,
         urls,
         device_id,
+        two_factor_remember_days,
     };
 
     extism_pdk::info!(
@@ -1196,7 +1298,7 @@ pub fn init(Json(req): Json<InitRequest>) -> FnResult<Json<InitResponse>> {
     *guard = Some(GuestState {
         config,
         auth: None,
-        cached_session: None,
+        remembered_two_factor: None,
     });
 
     Ok(Json(InitResponse {
@@ -1206,7 +1308,7 @@ pub fn init(Json(req): Json<InitRequest>) -> FnResult<Json<InitResponse>> {
 }
 
 /// Return the current provider status (locked/unlocked + last sync time).
-#[plugin_fn]
+#[cfg_attr(target_family = "wasm", plugin_fn)]
 pub fn status(_input: ()) -> FnResult<Json<StatusResponse>> {
     let guard = STATE.lock();
 
@@ -1231,7 +1333,7 @@ pub fn status(_input: ()) -> FnResult<Json<StatusResponse>> {
 }
 
 /// Unlock the vault with a master password (and optional registration/auth fields).
-#[plugin_fn]
+#[cfg_attr(target_family = "wasm", plugin_fn)]
 pub fn unlock(Json(req): Json<UnlockRequest>) -> FnResult<Json<SimpleResponse>> {
     let mut guard = STATE.lock();
 
@@ -1311,17 +1413,37 @@ pub fn unlock(Json(req): Json<UnlockRequest>) -> FnResult<Json<SimpleResponse>> 
                 }));
             };
             Some(TwoFactorSubmission {
-                token: token.clone(),
+                token: Zeroizing::new(token.to_owned()),
                 provider,
+                remember: state.config.two_factor_remember_days > 0,
             })
         }
         _ => None,
     };
 
-    // Take the cached session so it can be consumed by authenticate().
-    let cached_session = state.cached_session.take();
+    // Only auth state is accepted here. The offline vault cache is never read.
+    if state.remembered_two_factor.is_none() {
+        state.remembered_two_factor = req
+            .auth_state_b64
+            .as_ref()
+            .and_then(|s| decode_auth_state(s, &state.config, to_epoch_secs(SystemTime::now())));
+    }
+    let now = to_epoch_secs(SystemTime::now());
+    if !state
+        .remembered_two_factor
+        .as_ref()
+        .is_some_and(|r| r.valid_for(&state.config, now))
+    {
+        state.remembered_two_factor = None;
+    }
 
-    match authenticate(&state.config, &req.password, two_factor, cached_session) {
+    match authenticate(
+        &state.config,
+        &req.password,
+        two_factor,
+        req.resume_session,
+        &mut state.remembered_two_factor,
+    ) {
         Ok(auth) => {
             let ciphers = auth.vault.ciphers().len();
             state.auth = Some(auth);
@@ -1342,33 +1464,27 @@ pub fn unlock(Json(req): Json<UnlockRequest>) -> FnResult<Json<SimpleResponse>> 
     }
 }
 
-/// Lock the vault — drop decrypted secrets but preserve the refresh token
-/// so the next unlock can reuse the existing Bitwarden session instead of
-/// performing a full password login (which deauths other clients).
-#[plugin_fn]
-pub fn lock(_input: ()) -> FnResult<Json<SimpleResponse>> {
+/// Drop decrypted state and return the minimal session needed for online unlock.
+#[cfg_attr(target_family = "wasm", plugin_fn)]
+pub fn lock(_input: ()) -> FnResult<Json<LockResponse>> {
     let mut guard = STATE.lock();
-
-    if let Some(state) = guard.as_mut() {
-        // Stash the refresh token + protected key before dropping auth.
-        // The protected key is server-encrypted and useless without the
-        // password-derived master key, so it's safe to hold in memory.
-        state.cached_session = state.auth.as_ref().and_then(|auth| {
-            auth.refresh_token.as_ref().map(|rt| CachedSession {
-                refresh_token: rt.clone(),
-                protected_key: auth.protected_key.clone(),
+    let resume_session = guard
+        .as_mut()
+        .and_then(|state| state.auth.take())
+        .and_then(|auth| {
+            auth.refresh_token.map(|refresh_token| ResumeSession {
+                refresh_token,
+                protected_key: auth.protected_key,
             })
         });
-        // Drop all decrypted vault data, keys, and access token.
-        state.auth = None;
-        extism_pdk::info!("vault locked (session cached for refresh)");
-    }
-
-    Ok(Json(simple_ok()))
+    Ok(Json(LockResponse {
+        result: simple_ok(),
+        resume_session,
+    }))
 }
 
 /// Re-sync the vault with the Bitwarden server.
-#[plugin_fn]
+#[cfg_attr(target_family = "wasm", plugin_fn)]
 pub fn sync(_input: ()) -> FnResult<Json<SimpleResponse>> {
     let mut guard = STATE.lock();
 
@@ -1400,7 +1516,7 @@ pub fn sync(_input: ()) -> FnResult<Json<SimpleResponse>> {
 }
 
 /// List all items in the vault.
-#[plugin_fn]
+#[cfg_attr(target_family = "wasm", plugin_fn)]
 pub fn list_items(_input: ()) -> FnResult<Json<ItemListResponse>> {
     let guard = STATE.lock();
 
@@ -1439,7 +1555,7 @@ pub fn list_items(_input: ()) -> FnResult<Json<ItemListResponse>> {
 }
 
 /// Search for items matching the given attributes.
-#[plugin_fn]
+#[cfg_attr(target_family = "wasm", plugin_fn)]
 pub fn search(Json(req): Json<SearchRequest>) -> FnResult<Json<ItemListResponse>> {
     let guard = STATE.lock();
 
@@ -1489,7 +1605,7 @@ pub fn search(Json(req): Json<SearchRequest>) -> FnResult<Json<ItemListResponse>
 }
 
 /// Get full attributes (public + secret names) for a single item.
-#[plugin_fn]
+#[cfg_attr(target_family = "wasm", plugin_fn)]
 pub fn get_item_attributes(
     Json(req): Json<ItemIdRequest>,
 ) -> FnResult<Json<ItemAttributesResponse>> {
@@ -1539,7 +1655,7 @@ pub fn get_item_attributes(
 /// Get a specific secret attribute value for an item.
 ///
 /// Returns the secret bytes base64-encoded.
-#[plugin_fn]
+#[cfg_attr(target_family = "wasm", plugin_fn)]
 pub fn get_secret_attr(Json(req): Json<SecretAttrRequest>) -> FnResult<Json<SecretAttrResponse>> {
     let guard = STATE.lock();
 
@@ -1591,7 +1707,7 @@ pub fn get_secret_attr(Json(req): Json<SecretAttrRequest>) -> FnResult<Json<Secr
 }
 
 /// List all SSH keys in the vault.
-#[plugin_fn]
+#[cfg_attr(target_family = "wasm", plugin_fn)]
 pub fn list_ssh_keys(_input: ()) -> FnResult<Json<SshKeyListResponse>> {
     let guard = STATE.lock();
 
@@ -1630,7 +1746,7 @@ pub fn list_ssh_keys(_input: ()) -> FnResult<Json<SshKeyListResponse>> {
 }
 
 /// Get the PEM-encoded SSH private key for an item.
-#[plugin_fn]
+#[cfg_attr(target_family = "wasm", plugin_fn)]
 pub fn get_ssh_private_key(
     Json(req): Json<SshPrivateKeyRequest>,
 ) -> FnResult<Json<SshPrivateKeyResponse>> {
@@ -1779,7 +1895,7 @@ fn to_fido2_meta(
 }
 
 /// List FIDO2 credentials (passkeys) across all login ciphers.
-#[plugin_fn]
+#[cfg_attr(target_family = "wasm", plugin_fn)]
 pub fn list_fido2_credentials(_input: ()) -> FnResult<Json<Fido2CredentialListResponse>> {
     let guard = STATE.lock();
 
@@ -1824,7 +1940,7 @@ pub fn list_fido2_credentials(_input: ()) -> FnResult<Json<Fido2CredentialListRe
 }
 
 /// Get the PEM-encoded PKCS#8 private key for one FIDO2 credential.
-#[plugin_fn]
+#[cfg_attr(target_family = "wasm", plugin_fn)]
 pub fn get_fido2_key(Json(req): Json<Fido2KeyRequest>) -> FnResult<Json<Fido2KeyResponse>> {
     let guard = STATE.lock();
 
@@ -1895,7 +2011,7 @@ pub fn get_fido2_key(Json(req): Json<Fido2KeyRequest>) -> FnResult<Json<Fido2Key
 ///
 /// Bitwarden PM supports: Sync, Ssh, Fido2, OfflineCache, Notifications,
 /// Totp (NOT Write, NOT PasswordChange).
-#[plugin_fn]
+#[cfg_attr(target_family = "wasm", plugin_fn)]
 pub fn capabilities(_input: ()) -> FnResult<Json<CapabilitiesResponse>> {
     Ok(Json(CapabilitiesResponse {
         capabilities: vec![
@@ -1910,7 +2026,7 @@ pub fn capabilities(_input: ()) -> FnResult<Json<CapabilitiesResponse>> {
 }
 
 /// Return the full attribute descriptor catalogue.
-#[plugin_fn]
+#[cfg_attr(target_family = "wasm", plugin_fn)]
 pub fn attribute_descriptors(_input: ()) -> FnResult<Json<AttributeDescriptorsResponse>> {
     Ok(Json(AttributeDescriptorsResponse {
         descriptors: bitwarden_attribute_descriptors(),
@@ -1918,7 +2034,7 @@ pub fn attribute_descriptors(_input: ()) -> FnResult<Json<AttributeDescriptorsRe
 }
 
 /// Return registration info (device registration instructions + fields).
-#[plugin_fn]
+#[cfg_attr(target_family = "wasm", plugin_fn)]
 pub fn registration_info(_input: ()) -> FnResult<Json<RegistrationInfoResponse>> {
     Ok(Json(RegistrationInfoResponse {
         has_registration: true,
@@ -1948,7 +2064,7 @@ pub fn registration_info(_input: ()) -> FnResult<Json<RegistrationInfoResponse>>
 }
 
 /// Return the auth fields for this provider (just the master password).
-#[plugin_fn]
+#[cfg_attr(target_family = "wasm", plugin_fn)]
 pub fn auth_fields(_input: ()) -> FnResult<Json<AuthFieldsResponse>> {
     // The password field is already declared via `password_field()` on the
     // host side.  `auth_fields` is for *additional* authentication fields
@@ -1960,13 +2076,13 @@ pub fn auth_fields(_input: ()) -> FnResult<Json<AuthFieldsResponse>> {
 ///
 /// The host evaluates these natively (no WASM involved) before calling
 /// network-facing functions like `unlock`, `sync`, or
-/// `check_remote_changed`.  This prevents DNS/TLS failures from causing
-/// WASM traps that corrupt the plugin's internal state.
+/// `check_remote_changed`. This avoids unnecessary requests when connectivity
+/// is unavailable and lets the host attempt offline unlock promptly.
 ///
 /// For Bitwarden PM, the identity server is the first endpoint hit during
 /// unlock (prelogin + login).  If it's unreachable, there's no point
 /// attempting the call.
-#[plugin_fn]
+#[cfg_attr(target_family = "wasm", plugin_fn)]
 pub fn readiness_probes(_input: ()) -> FnResult<Json<ReadinessProbesResponse>> {
     let guard = STATE.lock();
 
@@ -1990,6 +2106,66 @@ pub fn readiness_probes(_input: ()) -> FnResult<Json<ReadinessProbesResponse>> {
             timeout_secs: 5,
         }],
     }))
+}
+
+fn decode_auth_state(encoded: &str, config: &GuestConfig, now: u64) -> Option<RememberedTwoFactor> {
+    use base64::Engine;
+    if config.two_factor_remember_days == 0 || encoded.len() > 16 * 1024 {
+        return None;
+    }
+    let bytes = Zeroizing::new(
+        base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .ok()?,
+    );
+    let token: RememberedTwoFactor = serde_json::from_slice(&bytes).ok()?;
+    token.valid_for(config, now).then_some(token)
+}
+
+fn encode_auth_state(
+    token: &RememberedTwoFactor,
+    days: u64,
+) -> Result<ExportAuthStateResponse, serde_json::Error> {
+    use base64::Engine;
+    let bytes = Zeroizing::new(serde_json::to_vec(token)?);
+    Ok(ExportAuthStateResponse {
+        state_b64: Some(Zeroizing::new(
+            base64::engine::general_purpose::STANDARD.encode(&*bytes),
+        )),
+        expires_at_epoch_secs: Some(token.issued_at.saturating_add(days.min(30) * 86400)),
+    })
+}
+
+/// Generic auth-cache policy; only this guest knows the Bitwarden option name.
+#[cfg_attr(target_family = "wasm", plugin_fn)]
+pub fn auth_cache_policy(_: ()) -> FnResult<Json<AuthCachePolicy>> {
+    let guard = STATE.lock();
+    let max_age_secs = guard
+        .as_ref()
+        .map(|s| s.config.two_factor_remember_days * 86400)
+        .unwrap_or(0);
+    Ok(Json(AuthCachePolicy { max_age_secs }))
+}
+
+/// Export authentication metadata only, including after a rejected login so
+/// the host can persist deletion of a rejected/expired credential.
+#[cfg_attr(target_family = "wasm", plugin_fn)]
+pub fn export_auth_state(_: ()) -> FnResult<Json<ExportAuthStateResponse>> {
+    let guard = STATE.lock();
+    let token = guard.as_ref().and_then(|state| {
+        state
+            .remembered_two_factor
+            .as_ref()
+            .filter(|r| r.valid_for(&state.config, to_epoch_secs(SystemTime::now())))
+            .map(|r| (r, state.config.two_factor_remember_days))
+    });
+    match token {
+        Some((token, days)) => Ok(Json(encode_auth_state(token, days)?)),
+        None => Ok(Json(ExportAuthStateResponse {
+            state_b64: None,
+            expires_at_epoch_secs: None,
+        })),
+    }
 }
 
 // ── Offline cache ────────────────────────────────────────────────
@@ -2022,7 +2198,7 @@ pub fn readiness_probes(_input: ()) -> FnResult<Json<ReadinessProbesResponse>> {
 /// `offline_cache = false` in config).
 ///
 /// Returns an error response if the provider is locked (no vault state).
-#[plugin_fn]
+#[cfg_attr(target_family = "wasm", plugin_fn)]
 pub fn export_cache(_input: ()) -> FnResult<Json<ExportCacheResponse>> {
     use base64::Engine;
 
@@ -2062,7 +2238,8 @@ pub fn export_cache(_input: ()) -> FnResult<Json<ExportCacheResponse>> {
 
     match blob_ref.to_bytes() {
         Ok(blob) => {
-            let blob_b64 = base64::engine::general_purpose::STANDARD.encode(&blob);
+            let blob = Zeroizing::new(blob);
+            let blob_b64 = Zeroizing::new(base64::engine::general_purpose::STANDARD.encode(&*blob));
             Ok(Json(ExportCacheResponse {
                 ok: true,
                 error: None,
@@ -2103,12 +2280,12 @@ pub fn export_cache(_input: ()) -> FnResult<Json<ExportCacheResponse>> {
 /// `Capability::OfflineCache` is declared *and* the host's
 /// `offline_cache` config is enabled.** If either condition is false,
 /// the host never calls `export_cache` and no tokens are persisted.
-#[plugin_fn]
+#[cfg_attr(target_family = "wasm", plugin_fn)]
 pub fn restore_cache(Json(input): Json<RestoreCacheRequest>) -> FnResult<Json<SimpleResponse>> {
     use base64::Engine;
 
-    let blob = match base64::engine::general_purpose::STANDARD.decode(&input.blob_b64) {
-        Ok(b) => b,
+    let blob = match base64::engine::general_purpose::STANDARD.decode(input.blob_b64.as_bytes()) {
+        Ok(b) => Zeroizing::new(b),
         Err(e) => {
             return Ok(Json(SimpleResponse {
                 ok: false,
@@ -2231,7 +2408,7 @@ struct SignalRArgument {
 /// handshake as the `handshake_message`.
 ///
 /// Returns an error if not authenticated (no access token).
-#[plugin_fn]
+#[cfg_attr(target_family = "wasm", plugin_fn)]
 pub fn get_notification_config(_input: ()) -> FnResult<Json<protocol::NotificationConfigResponse>> {
     let guard = STATE.lock();
     let Some(state) = guard.as_ref() else {
@@ -2326,7 +2503,7 @@ pub fn get_notification_config(_input: ()) -> FnResult<Json<protocol::Notificati
 /// Classifies each `\x1e`-delimited sub-frame as sync, lock, or ignore.
 /// If a frame contains multiple sub-frames and at least one is a sync or
 /// lock event, the most important action wins (lock > sync > ignore).
-#[plugin_fn]
+#[cfg_attr(target_family = "wasm", plugin_fn)]
 pub fn parse_notification(
     Json(frame): Json<protocol::NotificationFrame>,
 ) -> FnResult<Json<protocol::NotificationAction>> {
@@ -2371,4 +2548,243 @@ pub fn parse_notification(
     }
 
     Ok(Json(protocol::NotificationAction { action: result }))
+}
+
+#[cfg(test)]
+mod remember_tests {
+    use super::*;
+
+    fn config() -> GuestConfig {
+        GuestConfig {
+            provider_id: "test".into(),
+            email: "test@example.com".into(),
+            urls: ServerUrls::official_us(),
+            device_id: "device".into(),
+            two_factor_remember_days: 30,
+        }
+    }
+
+    fn remembered() -> RememberedTwoFactor {
+        let c = config();
+        RememberedTwoFactor {
+            token: Zeroizing::new("remember-secret".into()),
+            issued_at: 100,
+            email: c.email,
+            identity_url: c.urls.identity_url,
+            device_id: c.device_id,
+        }
+    }
+
+    fn response(token: Option<&str>) -> api::LoginResponse {
+        api::LoginResponse {
+            access_token: Zeroizing::new("access".into()),
+            refresh_token: None,
+            key: None,
+            two_factor_token: token.map(|s| Zeroizing::new(s.into())),
+        }
+    }
+
+    #[test]
+    fn expiry_and_clock_rollback_fail_closed() {
+        let token = remembered();
+        let c = config();
+        assert!(token.valid_for(&c, 100));
+        assert!(token.valid_for(&c, 100 + 30 * 86400 - 1));
+        assert!(!token.valid_for(&c, 100 + 30 * 86400));
+        assert!(!token.valid_for(&c, 99));
+    }
+
+    #[test]
+    fn token_is_bound_to_account_server_device_and_opt_in() {
+        let token = remembered();
+        let mut c = config();
+        c.two_factor_remember_days = 0;
+        assert!(!token.valid_for(&c, 100));
+        c = config();
+        c.email = "other@example.com".into();
+        assert!(!token.valid_for(&c, 100));
+        c = config();
+        c.urls = ServerUrls::official_eu();
+        assert!(!token.valid_for(&c, 100));
+        c = config();
+        c.device_id = "another-device".into();
+        assert!(!token.valid_for(&c, 100));
+    }
+
+    #[test]
+    fn rejected_token_retries_without_it_and_surfaces_challenge() {
+        let mut token = Some(remembered());
+        let mut calls = 0;
+        let result = login_with_remembered(&config(), None, &mut token, |submission| {
+            calls += 1;
+            if calls == 1 {
+                let submission = submission.unwrap();
+                assert_eq!(submission.provider, 5);
+                assert_eq!(submission.token.as_str(), "remember-secret");
+                assert!(!submission.remember);
+                Err(BitwardenError::Auth("rejected".into()))
+            } else {
+                assert!(submission.is_none());
+                Err(BitwardenError::TwoFactorRequired {
+                    providers: vec![0],
+                    email_hint: None,
+                })
+            }
+        });
+        assert!(matches!(
+            result,
+            Err(BitwardenError::TwoFactorRequired { .. })
+        ));
+        assert_eq!(calls, 2);
+        assert!(token.is_none());
+    }
+
+    #[test]
+    fn network_failure_does_not_retry_or_discard_token() {
+        let mut token = Some(remembered());
+        let mut calls = 0;
+        let result = login_with_remembered(&config(), None, &mut token, |_| {
+            calls += 1;
+            Err(BitwardenError::Http("offline".into()))
+        });
+        assert!(matches!(result, Err(BitwardenError::Http(_))));
+        assert_eq!(calls, 1);
+        assert!(token.is_some());
+    }
+
+    #[test]
+    fn explicit_totp_takes_precedence_and_replaces_token() {
+        let mut token = Some(remembered());
+        let submission = TwoFactorSubmission {
+            token: Zeroizing::new("123456".into()),
+            provider: 0,
+            remember: true,
+        };
+        login_with_remembered(&config(), Some(submission), &mut token, |s| {
+            let s = s.unwrap();
+            assert_eq!(s.provider, 0);
+            assert!(s.remember);
+            Ok(response(Some("new-secret")))
+        })
+        .unwrap();
+        assert_eq!(token.unwrap().token.as_str(), "new-secret");
+    }
+
+    #[test]
+    fn successful_reuse_does_not_extend_local_expiry() {
+        let mut token = Some(remembered());
+        login_with_remembered(&config(), None, &mut token, |_| Ok(response(None))).unwrap();
+        assert_eq!(token.unwrap().issued_at, 100);
+    }
+
+    #[test]
+    fn disabled_setting_does_not_save_server_token() {
+        let mut c = config();
+        c.two_factor_remember_days = 0;
+        let mut token = None;
+        login_with_remembered(&c, None, &mut token, |_| Ok(response(Some("ignored")))).unwrap();
+        assert!(token.is_none());
+    }
+
+    #[test]
+    fn remembered_credential_round_trip_preserves_scope_and_expiry() {
+        let token = remembered();
+        let bytes = Zeroizing::new(serde_json::to_vec(&token).unwrap());
+        let restored: RememberedTwoFactor = serde_json::from_slice(&bytes).unwrap();
+        assert!(restored.valid_for(&config(), 100));
+        assert_eq!(restored.token.as_str(), token.token.as_str());
+        assert_eq!(restored.issued_at, token.issued_at);
+    }
+    #[test]
+    fn remember_days_default_cap_and_invalid_values() {
+        use serde_json::json;
+        assert_eq!(parse_two_factor_remember_days(None), Ok(0));
+        for (value, expected) in [
+            (json!(0), 0),
+            (json!(7), 7),
+            (json!(30), 30),
+            (json!(31), 30),
+            (json!(u64::MAX), 30),
+            (json!("7"), 7),
+            (json!("90"), 30),
+        ] {
+            assert_eq!(parse_two_factor_remember_days(Some(&value)), Ok(expected));
+        }
+        for value in [
+            json!(-1),
+            json!(1.5),
+            json!(true),
+            json!("false"),
+            json!("-1"),
+            json!(null),
+        ] {
+            assert!(parse_two_factor_remember_days(Some(&value)).is_err());
+        }
+    }
+
+    #[test]
+    fn shorter_duration_expires_from_original_issue_time() {
+        let token = remembered();
+        let mut c = config();
+        c.two_factor_remember_days = 7;
+        assert!(token.valid_for(&c, 100 + 7 * 86400 - 1));
+        assert!(!token.valid_for(&c, 100 + 7 * 86400));
+        c.two_factor_remember_days = 0;
+        assert!(!token.valid_for(&c, 100));
+    }
+
+    #[test]
+    fn server_rotation_does_not_extend_local_expiry() {
+        let mut token = Some(remembered());
+        login_with_remembered(&config(), None, &mut token, |_| {
+            Ok(response(Some("rotated")))
+        })
+        .unwrap();
+        assert_eq!(token.unwrap().issued_at, 100);
+    }
+    #[test]
+    fn auth_payload_contains_only_allowlisted_auth_fields() {
+        use base64::Engine;
+        let r = encode_auth_state(&remembered(), 7).unwrap();
+        let encoded = r.state_b64.unwrap();
+        let bytes = Zeroizing::new(
+            base64::engine::general_purpose::STANDARD
+                .decode(encoded.as_bytes())
+                .unwrap(),
+        );
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let mut keys: Vec<_> = value
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            ["device_id", "email", "identity_url", "issued_at", "token"]
+        );
+        assert_eq!(r.expires_at_epoch_secs, Some(100 + 7 * 86400));
+        assert!(decode_auth_state(&encoded, &config(), 100).is_some());
+    }
+
+    #[test]
+    fn auth_import_rejects_vault_blobs_extra_fields_and_expiry() {
+        use base64::Engine;
+        let r = encode_auth_state(&remembered(), 30).unwrap();
+        let encoded = r.state_b64.unwrap();
+        let mut value = serde_json::to_value(remembered()).unwrap();
+        value["vault"] = serde_json::json!({"password": "VAULT-PASSWORD-MARKER"});
+        let extra =
+            base64::engine::general_purpose::STANDARD.encode(serde_json::to_vec(&value).unwrap());
+        assert!(decode_auth_state(&extra, &config(), 100).is_none());
+        let vault = base64::engine::general_purpose::STANDARD
+            .encode(br#"{"version":2,"vault":{"password":"VAULT-PASSWORD-MARKER"}}"#);
+        assert!(decode_auth_state(&vault, &config(), 100).is_none());
+        assert!(decode_auth_state(&encoded, &config(), 100 + 30 * 86400).is_none());
+        assert!(decode_auth_state("not base64!", &config(), 100).is_none());
+        let mut disabled = config();
+        disabled.two_factor_remember_days = 0;
+        assert!(decode_auth_state(&encoded, &disabled, 100).is_none());
+    }
 }

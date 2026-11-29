@@ -29,7 +29,7 @@
  *      - Pipe write-end closed immediately after write, signalling EOF.
  *
  *   3. Fork/exec safety:
- *      - Child closes all fds > STDERR before exec.
+ *      - Child closes all inherited fds > STDERR before opening its verifier channel.
  *      - Child uses _exit() on error (not exit()) to avoid running atexit
  *        handlers from the parent.
  *      - SIGPIPE ignored during the fork/write/wait window.
@@ -59,6 +59,8 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
+#include <stdint.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -66,6 +68,7 @@
 #include <syslog.h>
 #include <unistd.h>
 #include <sys/types.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <grp.h>
 #include <pwd.h>
@@ -93,6 +96,34 @@
 /* Timeout for the helper process (seconds).  The helper self-exits
  * after this long to avoid lingering if rosecd is unresponsive. */
 #define HELPER_TIMEOUT_SECS 30
+
+#include "peer_verifier.h"
+
+/* Both session unlock and password changes use the same privilege drop and
+ * verifier channel. This function runs after closing inherited descriptors. */
+static void
+exec_user_helper(const char *username, int change_password)
+{
+    const char *verify_arg = NULL;
+    if (geteuid() == 0 && username) {
+        struct passwd *pw = getpwnam(username);
+        if (!pw)
+            _exit(1);
+        uid_t uid = pw->pw_uid;
+        gid_t gid = pw->pw_gid;
+        if (start_pam_verifier(uid) < 0 ||
+            initgroups(username, gid) < 0 || setgid(gid) < 0 || setuid(uid) < 0)
+            _exit(1);
+        verify_arg = "--pam-verifier";
+    }
+    if (username && setenv("PAM_USER", username, 1) < 0)
+        _exit(1);
+    if (change_password)
+        execl(ROSEC_PAM_UNLOCK_PATH, "rosec-pam-unlock", "--chauthtok", verify_arg, (char *)NULL);
+    else
+        execl(ROSEC_PAM_UNLOCK_PATH, "rosec-pam-unlock", verify_arg, (char *)NULL);
+    _exit(127);
+}
 
 /* ── Password zeroization ─────────────────────────────────────────── */
 
@@ -178,6 +209,56 @@ write_password_to_pipe(int write_fd, const char *password)
     return (written == 1) ? 0 : -1;
 }
 
+/* The forked child has a private fd table. Use kernel interfaces here
+ * so a multithreaded PAM caller cannot leave a libc directory lock held. */
+static int
+close_inherited_fds(void)
+{
+#ifdef SYS_close_range
+    if (syscall(SYS_close_range, (unsigned int)STDERR_FILENO + 1, UINT_MAX, 0) == 0)
+        return 0;
+#endif
+
+#ifdef SYS_getdents64
+    /* Older kernels or filters can reject close_range. Enumerate the actual
+     * descriptors, including ones above a subsequently lowered RLIMIT_NOFILE. */
+    struct fd_dirent {
+        uint64_t inode;
+        int64_t offset;
+        unsigned short reclen;
+        unsigned char type;
+        char name[];
+    };
+    _Alignas(struct fd_dirent) char buf[4096];
+    int dir = open("/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dir < 0)
+        return -1;
+
+    long count;
+    do {
+        count = syscall(SYS_getdents64, dir, buf, sizeof(buf));
+        for (long pos = 0; pos < count;) {
+            const struct fd_dirent *entry = (const void *)(buf + pos);
+            int fd = 0;
+            const char *digit = entry->name;
+            for (; *digit >= '0' && *digit <= '9'; digit++) {
+                if (fd > (INT_MAX - (*digit - '0')) / 10)
+                    break;
+                fd = fd * 10 + (*digit - '0');
+            }
+            if (*digit == '\0' && fd > STDERR_FILENO && fd != dir)
+                close(fd);
+            pos += entry->reclen;
+        }
+    } while (count > 0 || (count < 0 && errno == EINTR));
+
+    close(dir);
+    return count == 0 ? 0 : -1;
+#else
+    return -1;
+#endif
+}
+
 /* ── Fork/exec the unlock helper (fire-and-forget) ────────────────── */
 
 /*
@@ -249,8 +330,8 @@ run_unlock_helper(const char *password, const char *username)
 
         /* Close all fds above stderr.  This prevents leaking parent
          * fds (D-Bus sockets, log files, etc.) into the helper. */
-        for (int fd = STDERR_FILENO + 1; fd < 1024; fd++)
-            close(fd);
+        if (close_inherited_fds() < 0)
+            _exit(1);
 
         /* Redirect stdout/stderr to /dev/null.  The helper should
          * never produce visible output — all communication is via
@@ -263,36 +344,7 @@ run_unlock_helper(const char *password, const char *username)
                 close(devnull);
         }
 
-        /* Drop privileges before exec — display managers run PAM as root
-         * and dbus-broker rejects root connections to user session buses. */
-        if (getuid() == 0 && username) {
-            struct passwd *pw = getpwnam(username);
-            if (pw == NULL)
-                _exit(1);
-            if (initgroups(username, pw->pw_gid) < 0 ||
-                setgid(pw->pw_gid) < 0 ||
-                setuid(pw->pw_uid) < 0)
-                _exit(1);
-        }
-
-        /*
-         * Set PAM_USER in the child's environment so the helper can
-         * derive the user's UID and locate the D-Bus session bus.
-         * GDM's session worker runs as root and may not have
-         * DBUS_SESSION_BUS_ADDRESS or XDG_RUNTIME_DIR set.
-         */
-        if (username)
-            setenv("PAM_USER", username, 1);
-
-        /*
-         * Exec the helper.  argv[0] is the binary name, no other args.
-         * Environment is inherited from the PAM caller, augmented with
-         * PAM_USER above.
-         */
-        execl(ROSEC_PAM_UNLOCK_PATH, "rosec-pam-unlock", (char *)NULL);
-
-        /* exec failed — _exit (not exit) to avoid atexit handlers */
-        _exit(127);
+        exec_user_helper(username, 0);
     }
 
     /* ── Parent process (fire-and-forget) ───────────────────────── */
@@ -557,8 +609,8 @@ run_chauthtok_helper(const char *old_password, const char *new_password,
         if (dup2(pipe_fds[0], STDIN_FILENO) < 0)
             _exit(1);
 
-        for (int fd = STDERR_FILENO + 1; fd < 1024; fd++)
-            close(fd);
+        if (close_inherited_fds() < 0)
+            _exit(1);
 
         int devnull = open("/dev/null", O_WRONLY);
         if (devnull >= 0) {
@@ -568,23 +620,7 @@ run_chauthtok_helper(const char *old_password, const char *new_password,
                 close(devnull);
         }
 
-        /* Drop privileges (same reasoning as run_unlock_helper). */
-        if (getuid() == 0 && username) {
-            struct passwd *pw = getpwnam(username);
-            if (pw == NULL)
-                _exit(1);
-            if (initgroups(username, pw->pw_gid) < 0 ||
-                setgid(pw->pw_gid) < 0 ||
-                setuid(pw->pw_uid) < 0)
-                _exit(1);
-        }
-
-        if (username)
-            setenv("PAM_USER", username, 1);
-
-        execl(ROSEC_PAM_UNLOCK_PATH, "rosec-pam-unlock",
-              "--chauthtok", (char *)NULL);
-        _exit(127);
+        exec_user_helper(username, 1);
     }
 
     /* ── Parent process ────────────────────────────────────────── */

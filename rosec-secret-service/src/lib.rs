@@ -1,3 +1,4 @@
+mod change_adapter;
 pub mod collection;
 pub mod crypto;
 pub mod daemon;
@@ -15,6 +16,7 @@ pub mod service;
 pub mod session;
 pub mod session_iface;
 pub mod state;
+mod sync_backoff;
 pub mod tty;
 pub mod unlock;
 
@@ -27,7 +29,7 @@ mod tests {
     #[test]
     fn opens_plain_session() {
         let sessions = std::sync::Arc::new(crate::session::SessionManager::new());
-        let (output, path) = match sessions.open_session("plain", &zvariant::Value::from("")) {
+        let (output, path) = match sessions.open_session("plain", &zbus::Variant::from("")) {
             Ok(result) => result,
             Err(err) => panic!("open session failed: {err}"),
         };
@@ -36,3 +38,12 @@ mod tests {
         assert!(sessions.is_valid(&path).unwrap_or(false));
     }
 }
+
+#[cfg(test)]
+mod prompt_subprocess_tests;
+
+mod unlock_plan;
+
+mod collection_layout;
+
+mod collection_metadata;

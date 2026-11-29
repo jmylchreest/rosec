@@ -7,6 +7,7 @@ license = { workspace = true }
 repository = { workspace = true }
 
 [dependencies]
+rosec-events = { path = "../rosec-events" }
 anyhow = { workspace = true }
 rosec-core = { path = "../rosec-core" }
 rosec-vault = { path = "../rosec-vault" }
@@ -41,5 +42,6 @@ private-socket = ["dep:busd"]
 console = ["dep:console-subscriber"]
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 tempfile = { workspace = true }
 husky-rs = { workspace = true }

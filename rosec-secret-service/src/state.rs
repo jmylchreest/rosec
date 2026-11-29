@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use std::os::unix::process::CommandExt as _;
 use std::process::{Child, ExitStatus};
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 /// Cap how long we'll wait for a prompt subprocess. 120 s is comfortably past
 /// any human interaction window; beyond that the prompt is hung and we kill
@@ -27,12 +27,14 @@ fn wait_with_timeout(child: &mut Child) -> std::io::Result<ExitStatus> {
     }
 }
 
+use rosec_core::changes::{ChangesSince, Inventory, RefreshOutcome};
 use rosec_core::config::{Config, PromptConfig};
 
 use crate::item_cache::ItemCache;
 use crate::lock_policy::LockPolicy;
 use crate::prompt_manager::PromptManager;
 use crate::provider_registry::ProviderRegistry;
+use crate::sync_backoff::SyncBackoff;
 use rosec_core::dedup::is_stale;
 use rosec_core::router::Router;
 use rosec_core::{
@@ -82,6 +84,11 @@ pub struct ServiceState {
     /// Registered providers, ordering, and per-provider config (return-attr
     /// patterns and optional collection label).  See [`ProviderRegistry`].
     pub registry: ProviderRegistry,
+    collections: RwLock<Arc<crate::collection_layout::CollectionLayout>>,
+    config_path: std::sync::OnceLock<std::path::PathBuf>,
+    collection_metadata_path: std::sync::OnceLock<std::path::PathBuf>,
+    pub config_reload: tokio::sync::Mutex<()>,
+    pub(crate) collection_reload: tokio::sync::Mutex<()>,
     pub router: Arc<Router>,
     pub sessions: Arc<SessionManager>,
     /// Item registry (mounted items, registered D-Bus paths, last-sync
@@ -109,10 +116,8 @@ pub struct ServiceState {
     /// The full non-provider configuration, kept live so background tasks always
     /// read the latest values rather than a snapshot taken at startup.
     live_config: Arc<RwLock<Config>>,
-    /// Optional callback fired after any item create/update/delete. Wired by
-    /// rosecd to rebuild the SSH/TOTP key stores. Must not block — it runs on
-    /// the zbus async-io executor, so it hands off to a runtime.
-    items_changed_cb: RwLock<Option<Arc<dyn Fn() + Send + Sync>>>,
+    pub events: rosec_events::EventCoordinator<String>,
+    object_lock: tokio::sync::Mutex<()>,
 }
 
 impl std::fmt::Debug for ServiceState {
@@ -142,6 +147,7 @@ impl ServiceState {
             PromptConfig::default(),
             Config::default(),
         )
+        .expect("implicit collection layout is valid")
     }
 
     /// Like `new`, but accepts per-provider `return_attr` patterns from config.
@@ -167,6 +173,7 @@ impl ServiceState {
             PromptConfig::default(),
             Config::default(),
         )
+        .expect("implicit collection layout is valid")
     }
 
     /// Full constructor: accepts `return_attr` patterns, collection map, `PromptConfig`,
@@ -182,44 +189,328 @@ impl ServiceState {
         collection_map: HashMap<String, String>,
         prompt_config: PromptConfig,
         initial_config: Config,
-    ) -> Self {
-        Self {
+    ) -> anyhow::Result<Self> {
+        let collections = Arc::new(crate::collection_layout::CollectionLayout::new(
+            &initial_config,
+            &providers,
+        )?);
+        let events = rosec_events::EventCoordinator::new(|meta| {
+            make_item_path(
+                crate::server::DEFAULT_COLLECTION_PATH,
+                &meta.provider_id,
+                &meta.id,
+            )
+        });
+        let cache = ItemCache {
+            items: events.projection(),
+            ..ItemCache::new()
+        };
+        Ok(Self {
+            collections: RwLock::new(collections),
+            config_path: std::sync::OnceLock::new(),
+            collection_metadata_path: std::sync::OnceLock::new(),
+            config_reload: tokio::sync::Mutex::new(()),
+            collection_reload: tokio::sync::Mutex::new(()),
             registry: ProviderRegistry::new(providers, return_attr_map, collection_map),
             router,
             sessions,
-            cache: ItemCache::new(),
+            cache,
             provider_health: std::sync::Mutex::new(HashMap::new()),
             conn: RwLock::new(conn),
             locks: LockPolicy::new(),
             tokio_handle,
             prompts: PromptManager::new(prompt_config),
             live_config: Arc::new(RwLock::new(initial_config)),
-            items_changed_cb: RwLock::new(None),
-        }
+            events,
+            object_lock: tokio::sync::Mutex::new(()),
+        })
     }
 
-    /// Register a callback fired after any item create/update/delete.
-    pub fn set_items_changed_callback(&self, cb: Arc<dyn Fn() + Send + Sync>) {
-        if let Ok(mut guard) = self.items_changed_cb.write() {
-            *guard = Some(cb);
-        }
+    pub(crate) fn collections(&self) -> Arc<crate::collection_layout::CollectionLayout> {
+        Arc::clone(&self.collections.read().unwrap_or_else(|e| e.into_inner()))
     }
 
-    /// Fire the items-changed callback if one is registered.
-    fn notify_items_changed(&self) {
-        let cb = self
-            .items_changed_cb
-            .read()
-            .ok()
-            .and_then(|guard| guard.clone());
-        if let Some(cb) = cb {
-            cb();
-        }
+    pub fn set_config_path(&self, path: std::path::PathBuf) {
+        let _ = self.config_path.set(path);
     }
 
-    /// Return a clone of the active D-Bus connection.
-    ///
-    /// `Connection` is internally `Arc`-based, so cloning is cheap.
+    pub fn collection_metadata_path(
+        state_dir: &std::path::Path,
+        config_path: &std::path::Path,
+    ) -> std::io::Result<std::path::PathBuf> {
+        use sha2::{Digest, Sha256};
+        use std::fmt::Write as _;
+        let absolute = std::path::absolute(config_path)?;
+        let key = Sha256::digest(absolute.as_os_str().as_encoded_bytes());
+        let mut name = String::with_capacity(69);
+        for byte in key {
+            write!(name, "{byte:02x}").expect("writing to a string");
+        }
+        name.push_str(".json");
+        Ok(state_dir.join("rosec/collections").join(name))
+    }
+
+    pub fn set_collection_metadata_path(&self, path: std::path::PathBuf) {
+        let _ = self.collection_metadata_path.set(path);
+    }
+
+    pub(crate) async fn persist_collection_alias(
+        self: &Arc<Self>,
+        name: &str,
+        path: &str,
+    ) -> zbus::fdo::Result<()> {
+        use rosec_core::config::{ALL_COLLECTION_ID, valid_collection_component};
+        if name == ALL_COLLECTION_ID || !valid_collection_component(name) {
+            return Err(FdoError::InvalidArgs(
+                "invalid or reserved collection alias".into(),
+            ));
+        }
+        if self.config_path.get().is_none() && self.collections().alias(name) == path {
+            return Ok(());
+        }
+        self.edit_collection_config(|config, layout| {
+            let target = if path == "/" {
+                None
+            } else {
+                let view = layout
+                    .canonical
+                    .get(path)
+                    .ok_or_else(|| FdoError::InvalidArgs("unknown collection".into()))?;
+                Some(view.id.as_str())
+            };
+            let old_target = if config
+                .all_collection_aliases
+                .iter()
+                .any(|alias| alias == name)
+            {
+                Some(ALL_COLLECTION_ID)
+            } else {
+                config
+                    .collection
+                    .iter()
+                    .find(|entry| entry.aliases.iter().any(|alias| alias == name))
+                    .map(|entry| entry.id.as_str())
+            };
+            if old_target == target {
+                return Ok(false);
+            }
+            rosec_core::config_edit::assign_collection_alias(
+                &mut config.collection,
+                &mut config.all_collection_aliases,
+                name,
+                target,
+            )
+            .map_err(|e| FdoError::InvalidArgs(e.to_string()))?;
+            Ok(true)
+        })
+        .await
+    }
+
+    pub(crate) async fn persist_collection_label(
+        self: &Arc<Self>,
+        path: &str,
+        label: String,
+    ) -> zbus::fdo::Result<()> {
+        self.edit_collection_config(|config, layout| {
+            let view = layout
+                .at(path)
+                .ok_or_else(|| FdoError::UnknownObject("collection retired".into()))?;
+            if view.label == label {
+                return Ok(false);
+            }
+            if view.legacy {
+                config.all_collection_label = Some(label);
+            } else if let Some(entry) = config
+                .collection
+                .iter_mut()
+                .find(|entry| entry.id == view.id)
+            {
+                entry.label = Some(label);
+            }
+            Ok(true)
+        })
+        .await
+    }
+
+    async fn edit_collection_config(
+        self: &Arc<Self>,
+        edit: impl FnOnce(
+            &mut Config,
+            &crate::collection_layout::CollectionLayout,
+        ) -> zbus::fdo::Result<bool>,
+    ) -> zbus::fdo::Result<()> {
+        use rosec_core::config::resolve_collections;
+        let _reload = self.config_reload.lock().await;
+        let layout = self.collections();
+        let config_path = self
+            .config_path
+            .get()
+            .ok_or_else(|| FdoError::NotSupported("collection config is unavailable".into()))?;
+        let lock_path = config_path.clone();
+        let _edit_lock = tokio::task::spawn_blocking(move || {
+            rosec_core::config_edit::lock_collection_config(&lock_path)
+        })
+        .await
+        .map_err(|e| FdoError::Failed(e.to_string()))?
+        .map_err(|e| FdoError::Failed(e.to_string()))?;
+        let mut config = rosec_core::config_load::load(config_path)
+            .map_err(|e| FdoError::Failed(e.to_string()))?
+            .config;
+        // Leave pending provider and collection changes to the config watcher.
+        let live = self.live_config();
+        if live.collection != config.collection
+            || live.all_collection_aliases != config.all_collection_aliases
+            || live.all_collection_label != config.all_collection_label
+            || live
+                .provider
+                .iter()
+                .map(|p| &p.id)
+                .ne(config.provider.iter().map(|p| &p.id))
+        {
+            return Err(FdoError::Failed(
+                "collection configuration is awaiting reload".into(),
+            ));
+        }
+        if !edit(&mut config, &layout)? {
+            return Ok(());
+        }
+        resolve_collections(&config.collection, &config.all_collection_aliases, |id| {
+            self.provider_by_id(id)
+                .map(|p| p.capabilities().contains(&Capability::Write))
+        })
+        .map_err(|e| FdoError::Failed(e.to_string()))?;
+        rosec_core::config_edit::write_collections(
+            config_path,
+            &config.collection,
+            &config.all_collection_aliases,
+            config.all_collection_label.as_deref(),
+        )
+        .map_err(|e| FdoError::Failed(e.to_string()))?;
+        self.reload_collections(&config)
+            .await
+            .map_err(|e| FdoError::Failed(e.to_string()))?;
+        let mut live = self.live_config.write().unwrap_or_else(|e| e.into_inner());
+        live.collection = config.collection;
+        live.all_collection_aliases = config.all_collection_aliases;
+        live.all_collection_label = config.all_collection_label;
+        Ok(())
+    }
+
+    pub async fn reload_collections(self: &Arc<Self>, config: &Config) -> anyhow::Result<()> {
+        let _reload = self.collection_reload.lock().await;
+        let old = self.collections();
+        let mut next =
+            crate::collection_layout::CollectionLayout::new(config, &self.providers_ordered())?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs();
+        if let Err(error) = crate::collection_metadata::apply(
+            self.collection_metadata_path
+                .get()
+                .map(|path| path.as_path()),
+            &old,
+            &mut next,
+            now,
+        ) {
+            tracing::warn!(%error, "could not persist collection timestamps");
+            crate::collection_metadata::apply(None, &old, &mut next, now)?;
+        }
+        let layout = Arc::new(next);
+        if *old == *layout {
+            return Ok(());
+        }
+        let conn = self.conn();
+        let server = conn.object_server();
+        let mut added: Vec<String> = Vec::new();
+        for (path, _) in layout.objects().filter(|(path, _)| old.at(path).is_none()) {
+            if let Err(error) = crate::server::register_collection(&conn, self, &path).await {
+                for path in &added {
+                    let _ = server
+                        .remove::<crate::collection::SecretCollection, _>(path.as_str())
+                        .await;
+                }
+                return Err(error.into());
+            }
+            added.push(path);
+        }
+        {
+            let projection_changed = old.legacy != layout.legacy;
+            let _refresh = if projection_changed {
+                Some(self.events.refresh_guard().await)
+            } else {
+                None
+            };
+            let mut current = self.collections.write().unwrap_or_else(|e| e.into_inner());
+            if projection_changed {
+                self.events.reproject(|inventory| {
+                    if layout.legacy {
+                        self.router
+                            .dedup(inventory.items(), &self.registry.order_snapshot())
+                    } else {
+                        inventory.items()
+                    }
+                });
+            }
+            *current = Arc::clone(&layout);
+        }
+        for (path, _) in old.objects().filter(|(path, _)| layout.at(path).is_none()) {
+            if let Err(error) = server
+                .remove::<crate::collection::SecretCollection, _>(path.as_str())
+                .await
+            {
+                tracing::warn!(%path, %error, "could not remove retired collection object");
+            }
+        }
+        layout.log_changes_from(&old);
+        self.events.wake();
+        Ok(())
+    }
+
+    pub(crate) fn item_path(&self, provider: &str, item_id: &str) -> String {
+        make_item_path(crate::server::DEFAULT_COLLECTION_PATH, provider, item_id)
+    }
+
+    pub(crate) async fn collection_is_locked(
+        &self,
+        view: &crate::collection_layout::CollectionView,
+    ) -> bool {
+        for provider in self.providers_ordered() {
+            if view.includes(provider.id())
+                && provider.status().await.is_ok_and(|status| !status.locked)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Subscribe to revision wakeups. Read `changes_since` after each wakeup;
+    /// watch coalesces wakeups, while the bounded journal retains individual commits.
+    pub fn subscribe_changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.events.subscribe()
+    }
+    pub fn changes_since(&self, revision: u64) -> ChangesSince {
+        self.events.changes_since(revision)
+    }
+    pub fn change_snapshot(&self) -> (u64, Vec<ItemMeta>) {
+        self.events.snapshot()
+    }
+    pub fn note_provider_content_changed(&self, provider: &str) {
+        self.events.note_hint(provider);
+    }
+    fn set_cached_lock(&self, provider: Option<&str>, locked: bool) {
+        let providers = provider
+            .map(|id| vec![id.to_owned()])
+            .unwrap_or_else(|| self.registry.order_snapshot());
+        self.events.set_locked(provider, locked, &providers);
+    }
+    fn edit_inventory(
+        &self,
+        edit: impl FnOnce(&mut Inventory, &mut HashMap<String, ItemMeta>) -> Option<String>,
+    ) {
+        self.events.edit(edit);
+    }
+
     pub fn conn(&self) -> Connection {
         self.conn.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
@@ -238,6 +529,7 @@ impl ServiceState {
     /// all items on the new connection's `ObjectServer`.
     pub fn clear_registered_items(&self) {
         self.cache.clear_registered();
+        self.wake_change_adapter();
     }
 
     /// Atomically replace the live config.
@@ -281,29 +573,18 @@ impl ServiceState {
         provider: Arc<dyn Provider>,
         item_id: &str,
     ) -> Result<SecretBytes, ProviderError> {
+        self.resolve_primary_secret_value(provider, item_id)
+            .await
+            .map(|value| value.bytes)
+    }
+
+    pub async fn resolve_primary_secret_value(
+        &self,
+        provider: Arc<dyn Provider>,
+        item_id: &str,
+    ) -> Result<rosec_core::SecretValue, ProviderError> {
         let patterns = self.return_attr_patterns(provider.id());
-
-        // Ask the provider for the available secret attribute names so we can
-        // do pattern matching without calling get_secret_attr for every pattern.
-        let attr_names: Vec<String> = match provider.get_item_attributes(item_id).await {
-            Ok(ia) => ia.secret_names,
-            Err(e) => return Err(e),
-        };
-
-        for pattern in &patterns {
-            let wm = WildMatch::new(pattern);
-            if let Some(matched) = attr_names.iter().find(|n| wm.matches(n)) {
-                match provider.get_secret_attr(item_id, matched).await {
-                    Ok(secret) => return Ok(secret),
-                    // Attr exists in the list but couldn't be resolved — skip.
-                    Err(ProviderError::NotFound) => continue,
-                    Err(e) => return Err(e),
-                }
-            }
-        }
-
-        // No pattern matched — fall back to primary_secret.
-        rosec_core::primary_secret(&*provider, item_id).await
+        rosec_core::selected_secret_value(&*provider, item_id, &patterns).await
     }
 
     /// Resolve a D-Bus item path to the `(provider, item_id)` pair needed by
@@ -519,7 +800,7 @@ impl ServiceState {
 
     /// Hot-add a new provider at runtime.  No-op if the ID is already registered.
     pub fn hotreload_add_provider(&self, provider: Arc<dyn Provider>) {
-        self.registry.add(provider);
+        self.events.registry_change(|| self.registry.add(provider));
     }
 
     /// Reorder providers to match the given config ordering.
@@ -535,19 +816,11 @@ impl ServiceState {
     /// and purges its items from both caches.
     /// Returns `true` if a provider with that ID was found and removed.
     pub async fn hotreload_remove_provider(&self, id: &str) -> bool {
-        let Some(provider) = self.registry.remove(id) else {
+        let Some(provider) = self.events.remove_provider(id, || self.registry.remove(id)) else {
             return false;
         };
         if let Err(e) = provider.lock().await {
             warn!(provider_id = id, error = %e, "error locking provider during hot-remove");
-        }
-        // provider is dropped here — Zeroizing<> fields zeroize on drop
-        drop(provider);
-
-        // Purge all items belonging to the removed provider so they don't
-        // appear as ghost entries in SearchItems results.
-        if let Ok(mut items) = self.cache.items.lock() {
-            items.retain(|_, meta| meta.provider_id != id);
         }
         true
     }
@@ -568,6 +841,51 @@ impl ServiceState {
         self.prompts.allocate_with_operation(provider_id, op)
     }
 
+    /// Register on the initiating connection, and close the disconnect race
+    /// between allocating state and publishing the object.
+    pub async fn register_prompt(
+        self: &Arc<Self>,
+        conn: &Connection,
+        owner: crate::session::SessionOwner,
+        provider_id: String,
+        op: crate::prompt::PendingOperation,
+    ) -> Result<String, FdoError> {
+        let path = self.prompts.allocate_owned(
+            op,
+            crate::prompt_manager::PromptRoute {
+                owner: owner.clone(),
+                conn: conn.clone(),
+            },
+        );
+        let object = crate::prompt::SecretPrompt::new(path.clone(), provider_id, Arc::clone(self));
+        if let Err(error) = conn.object_server().at(path.clone(), object).await {
+            self.prompts.remove(&path);
+            return Err(map_zbus_error(error));
+        }
+        let live = match zbus::fdo::DBusProxy::new(conn).await {
+            Ok(proxy) => match owner.name.as_str().try_into() {
+                Ok(name) => proxy.name_has_owner(name).await.unwrap_or(false),
+                Err(_) => false,
+            },
+            Err(_) => false,
+        };
+        if !live || !self.prompts.contains_path(&path) {
+            self.cancel_prompt(&path);
+            let _ = conn
+                .object_server()
+                .remove::<crate::prompt::SecretPrompt, _>(path.as_str())
+                .await;
+            return Err(FdoError::Failed("prompt owner disconnected".into()));
+        }
+        Ok(path)
+    }
+
+    pub fn cancel_owner_prompts(&self, bus: &str, name: Option<&str>) {
+        for path in self.prompts.owner_paths(bus, name) {
+            self.cancel_prompt(&path);
+        }
+    }
+
     /// Retrieve and remove the pending operation for a completed prompt.
     pub fn take_pending_operation(
         &self,
@@ -576,31 +894,62 @@ impl ServiceState {
         self.prompts.take_pending_operation(prompt_path)
     }
 
-    pub fn set_prompt_pid(&self, prompt_path: &str, pid: u32) {
-        self.prompts.set_pid(prompt_path, pid);
+    pub fn set_prompt_pid(&self, prompt_path: &str, pid: u32) -> bool {
+        self.prompts.set_pid(prompt_path, pid)
     }
 
     /// Kill the active prompt subprocess (if any) and deregister the D-Bus
     /// object.  Safe to call after the child has exited.
-    pub fn cancel_prompt(&self, prompt_path: &str) {
-        if let Some(pid) = self.prompts.remove_and_get_pid(prompt_path) {
-            #[cfg(unix)]
-            unsafe {
-                libc::kill(pid as libc::pid_t, libc::SIGTERM);
-            }
-            tracing::debug!(prompt = %prompt_path, pid, "prompt child terminated");
+    pub fn cancel_prompt(&self, prompt_path: &str) -> bool {
+        let route = self.prompts.route(prompt_path);
+        let Some(pid) = self.prompts.remove_and_get_pid(prompt_path) else {
+            return false;
+        };
+        if let Some(child) = pid {
+            child.terminate();
+            tracing::debug!(prompt = %prompt_path, pid = child.pid, "prompt child terminated");
         }
-        self.deregister_prompt_object(prompt_path);
+        let conn = route
+            .as_ref()
+            .map(|route| route.conn.clone())
+            .unwrap_or_else(|| self.conn());
+        let path = prompt_path.to_string();
+        self.spawn_on_tokio(async move {
+            if let Ok(mut emitter) = zbus::object_server::SignalEmitter::new(&conn, path.as_str()) {
+                if let Some(route) = &route {
+                    let Ok(destination) = route.owner.name.as_str().try_into() else {
+                        return;
+                    };
+                    emitter = emitter.set_destination(destination);
+                }
+                if let Err(error) =
+                    crate::prompt::SecretPrompt::completed(&emitter, true, &zbus::Variant::from(""))
+                        .await
+                {
+                    tracing::debug!(%error, "failed to emit prompt cancellation");
+                }
+            }
+            let _ = conn
+                .object_server()
+                .remove::<crate::prompt::SecretPrompt, _>(path.as_str())
+                .await;
+        });
+        true
     }
 
     /// Remove a completed prompt from the registry without killing the child.
     pub fn finish_prompt(&self, prompt_path: &str) {
-        self.prompts.remove(prompt_path);
-        self.deregister_prompt_object(prompt_path);
+        let conn = self
+            .prompts
+            .route(prompt_path)
+            .map(|route| route.conn)
+            .unwrap_or_else(|| self.conn());
+        self.finish_prompt_on(&conn, prompt_path);
     }
 
-    fn deregister_prompt_object(&self, prompt_path: &str) {
-        let conn = self.conn();
+    pub(crate) fn finish_prompt_on(&self, conn: &Connection, prompt_path: &str) {
+        self.prompts.remove(prompt_path);
+        let conn = conn.clone();
         let path = prompt_path.to_string();
         self.spawn_on_tokio(async move {
             if let Err(e) = conn
@@ -757,7 +1106,11 @@ impl ServiceState {
             };
 
             let pid = child.id();
-            self.set_prompt_pid(&prompt_path, pid);
+            if !self.set_prompt_pid(&prompt_path, pid) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(FdoError::Failed("prompt cancelled".into()));
+            }
 
             // Read exactly one line from stdout into a zeroizing buffer.
             let password = {
@@ -781,8 +1134,10 @@ impl ServiceState {
                 line
             };
 
-            let status = wait_with_timeout(&mut child)
-                .map_err(|e| FdoError::Failed(format!("SSH_ASKPASS wait error: {e}")))?;
+            let status = wait_with_timeout(&mut child);
+            self.prompts.clear_pid(&prompt_path, pid);
+            let status =
+                status.map_err(|e| FdoError::Failed(format!("SSH_ASKPASS wait error: {e}")))?;
 
             if !status.success() || password.is_empty() {
                 return Err(FdoError::Failed(
@@ -843,7 +1198,11 @@ impl ServiceState {
             match cmd.spawn() {
                 Ok(mut child) => {
                     let pid = child.id();
-                    self.set_prompt_pid(&prompt_path, pid);
+                    if !self.set_prompt_pid(&prompt_path, pid) {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(FdoError::Failed("prompt cancelled".into()));
+                    }
 
                     if let Some(mut stdin) = child.stdin.take() {
                         use std::io::Write as _;
@@ -867,8 +1226,10 @@ impl ServiceState {
                         line
                     };
 
-                    let status = wait_with_timeout(&mut child)
-                        .map_err(|e| FdoError::Failed(format!("rosec-prompt wait: {e}")))?;
+                    let status = wait_with_timeout(&mut child);
+                    self.prompts.clear_pid(&prompt_path, pid);
+                    let status =
+                        status.map_err(|e| FdoError::Failed(format!("rosec-prompt wait: {e}")))?;
 
                     if !status.success() {
                         return Err(FdoError::Failed("prompt cancelled".to_string()));
@@ -925,7 +1286,7 @@ impl ServiceState {
         // read_hidden() — the same code path used by UnlockWithTty, minus
         // the D-Bus fd-passing overhead.
         if has_tty {
-            return self.builtin_tty_prompt(provider_id, label);
+            return self.builtin_tty_prompt(&prompt_path, provider_id, label);
         }
         tracing::debug!(
             %provider_id,
@@ -1032,7 +1393,11 @@ impl ServiceState {
 
         let pid = child.id();
         let prompt_path_owned = prompt_path.to_string();
-        self.set_prompt_pid(&prompt_path_owned, pid);
+        if !self.set_prompt_pid(&prompt_path_owned, pid) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(FdoError::Failed("prompt cancelled".into()));
+        }
 
         // Write the request; stdin drops at scope end → EOF to the child.
         if let Some(mut stdin) = child.stdin.take() {
@@ -1056,8 +1421,9 @@ impl ServiceState {
             line
         };
 
-        let status = wait_with_timeout(&mut child)
-            .map_err(|e| FdoError::Failed(format!("rosec-prompt wait: {e}")))?;
+        let status = wait_with_timeout(&mut child);
+        self.prompts.clear_pid(&prompt_path_owned, pid);
+        let status = status.map_err(|e| FdoError::Failed(format!("rosec-prompt wait: {e}")))?;
 
         if !status.success() {
             return Err(FdoError::Failed("prompt cancelled".to_string()));
@@ -1088,6 +1454,7 @@ impl ServiceState {
     ///   error paths.
     fn builtin_tty_prompt(
         &self,
+        prompt_path: &str,
         provider_id: &str,
         label: &str,
     ) -> Result<Zeroizing<String>, FdoError> {
@@ -1114,7 +1481,11 @@ impl ServiceState {
             let _ = w.flush();
         }
 
-        let password = crate::tty::read_hidden(fd, None)
+        let cancellation = self
+            .prompts
+            .tty_cancel_reader(prompt_path)
+            .map_err(|e| FdoError::Failed(format!("TTY prompt cancellation: {e}")))?;
+        let password = crate::tty::read_hidden(fd, Some(cancellation.as_raw_fd()))
             .map_err(|e| FdoError::Failed(format!("built-in TTY prompt read error: {e}")))?;
 
         if password.is_empty() {
@@ -1237,7 +1608,7 @@ impl ServiceState {
                 // libsecret clients overwrite their entries.
                 if let Err(e) = this.try_sync_provider(&provider_id).await {
                     warn!(provider = %provider_id, "post-auth sync failed: {e}");
-                    if let Err(rebuild_err) = this.rebuild_cache_inner().await {
+                    if let Err(rebuild_err) = this.refresh_cache_inner().await {
                         warn!(
                             provider = %provider_id,
                             error = %rebuild_err,
@@ -1521,30 +1892,14 @@ impl ServiceState {
         meta: ItemMeta,
     ) -> Result<(), FdoError> {
         // 1. Insert into the items cache.
-        if let Ok(mut items) = self.cache.items.lock() {
+        self.edit_inventory(|inventory, items| {
+            inventory.upsert(meta.clone());
             items.insert(path.to_string(), meta.clone());
-        }
-        // 2. If a D-Bus object already exists at this path (replace/update
-        //    path), remove it so register_items will create a fresh one with
-        //    updated metadata (label, attributes, etc.).
-        let already_registered = self
-            .cache
-            .registered_items
-            .lock()
-            .map(|r| r.contains(path))
-            .unwrap_or(false);
-        if already_registered {
-            let conn = self.conn();
-            let server = conn.object_server();
-            // Ignore errors — the object might already be gone.
-            let _ = server.remove::<SecretItem, _>(path).await;
-            if let Ok(mut registered) = self.cache.registered_items.lock() {
-                registered.remove(path);
-            }
-        }
-        // 3. Register the D-Bus object so GetSecret works on the new path.
-        self.register_items(&[(path.to_string(), meta)]).await?;
-        self.notify_items_changed();
+            Some(meta.provider_id.clone())
+        });
+        // Existing objects read live metadata, so replacement does not need
+        // to remove and recreate an object that clients may be using.
+        self.register_current_items().await?;
         Ok(())
     }
 
@@ -1580,25 +1935,28 @@ impl ServiceState {
             meta.modified = Some(std::time::SystemTime::now());
         };
 
-        if let Ok(mut items) = self.cache.items.lock()
-            && let Some(meta) = items.get_mut(path)
-        {
-            patch(meta);
-        }
-        self.notify_items_changed();
+        self.edit_inventory(|inventory, items| {
+            if let Some(meta) = items.get_mut(path) {
+                patch(meta);
+                inventory.upsert(meta.clone());
+                Some(meta.provider_id.clone())
+            } else {
+                None
+            }
+        });
     }
 
     /// Remove a deleted item from the cache so it disappears from
     /// `SearchItems` immediately.
     pub(crate) fn remove_deleted_item(&self, path: &str) {
-        if let Ok(mut items) = self.cache.items.lock() {
-            items.remove(path);
-        }
-        // Note: we do NOT deregister the D-Bus object here. zbus keeps
-        // it registered but it will fail with NotFound on GetSecret
-        // because the provider no longer has the item. The next cache
-        // rebuild will skip registering it again (already registered).
-        self.notify_items_changed();
+        self.edit_inventory(|inventory, items| {
+            if let Some(meta) = items.remove(path) {
+                inventory.remove(&meta.provider_id, &meta.id);
+                Some(meta.provider_id)
+            } else {
+                None
+            }
+        });
     }
 
     /// Mark all items belonging to a specific provider as locked.
@@ -1607,24 +1965,14 @@ impl ServiceState {
     /// manual lock, etc.).  Does NOT remove items — they remain queryable
     /// via `SearchItems` and friends, just in the `locked` partition.
     pub fn mark_provider_locked_in_cache(&self, provider_id: &str) {
-        if let Ok(mut cache) = self.cache.items.lock() {
-            for meta in cache.values_mut() {
-                if meta.provider_id == provider_id {
-                    meta.locked = true;
-                }
-            }
-        }
+        self.set_cached_lock(Some(provider_id), true);
     }
 
     /// Mark every cached item as locked.
     ///
     /// Called during `auto_lock` / `Lock` when all providers are locked at once.
     fn mark_all_locked_in_cache(&self) {
-        if let Ok(mut cache) = self.cache.items.lock() {
-            for meta in cache.values_mut() {
-                meta.locked = true;
-            }
-        }
+        self.set_cached_lock(None, true);
     }
 
     /// Returns true if the provider is currently within its quarantine window.
@@ -1682,13 +2030,7 @@ impl ServiceState {
     /// which libsecret clients (e.g. Chromium safe storage) interpret as
     /// "secret not loadable" and react to by regenerating and overwriting.
     pub fn mark_provider_unlocked_in_cache(&self, provider_id: &str) {
-        if let Ok(mut cache) = self.cache.items.lock() {
-            for meta in cache.values_mut() {
-                if meta.provider_id == provider_id {
-                    meta.locked = false;
-                }
-            }
-        }
+        self.set_cached_lock(Some(provider_id), false);
     }
 
     /// Resolve item paths or search by attributes.
@@ -1743,23 +2085,63 @@ impl ServiceState {
     /// Return (or lazily create) the per-provider `tokio::sync::Mutex` used to
     /// coalesce concurrent sync operations.
     ///
-    /// Two sync callers for the same provider will share one `Arc<Mutex<()>>`.
+    /// Two sync callers for the same provider share a mutex and retry state.
     /// An `await` caller serialises behind the in-flight sync; a `try_lock`
     /// caller (background timer, SignalR nudge) skips without redundant work.
-    fn sync_mutex_for(&self, provider_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+    fn sync_mutex_for(&self, provider_id: &str) -> Arc<tokio::sync::Mutex<SyncBackoff>> {
         self.locks.sync_mutex_for(provider_id)
+    }
+
+    /// Apply retry policy while the sync guard is held, before converting the
+    /// typed provider error to a D-Bus error. All triggers share this path.
+    async fn sync_failed(
+        &self,
+        provider: &Arc<dyn Provider>,
+        retry: &mut SyncBackoff,
+        error: ProviderError,
+    ) -> FdoError {
+        let auth_failed = matches!(error, ProviderError::AuthFailed);
+        let delay = retry.failed(Instant::now(), auth_failed);
+        if auth_failed {
+            warn!(
+                provider = provider.id(),
+                "sync credentials rejected; locking provider until re-unlock"
+            );
+            match provider.lock().await {
+                Ok(()) => {
+                    if self
+                        .provider_by_id(provider.id())
+                        .is_some_and(|current| Arc::ptr_eq(&current, provider))
+                    {
+                        self.clear_provider_unlocked(provider.id());
+                        self.mark_provider_locked_in_cache(provider.id());
+                    }
+                }
+                Err(error) => {
+                    tracing::error!(provider = provider.id(), %error,
+                        "failed to lock provider after credential rejection; automatic retries remain disabled");
+                }
+            }
+        } else {
+            debug!(
+                provider = provider.id(),
+                retry_after_secs = delay.as_secs(),
+                "sync failed; automatic attempts delayed"
+            );
+        }
+        map_provider_error(error)
     }
 
     /// Sync a specific provider against the remote server, then rebuild the cache.
     ///
     /// Uses a per-provider mutex to coalesce concurrent calls:
     /// - The caller **awaits** the lock, so if another sync is already running
-    ///   it blocks until that one finishes (and returns immediately after,
-    ///   since the cache is now fresh).
+    ///   it blocks until that one finishes before attempting the requested sync.
     /// - Background callers (timer, SignalR) should use `try_sync_provider`
     ///   instead to skip rather than wait.
     ///
     /// Dispatches to Tokio so that network and cache futures run on the Tokio reactor.
+    /// Manual requests bypass the automatic retry delay; success resets it.
     pub async fn sync_provider(self: &Arc<Self>, provider_id: &str) -> Result<u32, FdoError> {
         let provider = self
             .provider_by_id(provider_id)
@@ -1773,14 +2155,22 @@ impl ServiceState {
         let provider_id = provider_id.to_string();
         self.tokio_handle
             .spawn(async move {
-                let _sync_guard = sync_guard; // held until task completes
+                let mut sync_guard = sync_guard; // held until task completes
                 this.ensure_provider_unlocked(&provider_id).await?;
-                provider.sync().await.map_err(map_provider_error)?;
-                let entries = this.rebuild_cache_inner().await?;
-                // Count only items belonging to this provider.
-                let count = entries
-                    .iter()
-                    .filter(|(_, meta)| meta.provider_id == provider_id)
+                sync_guard.observe_unlock(this.locks.provider_unlocked_at(&provider_id));
+                if let Err(error) = provider.sync().await {
+                    return Err(this.sync_failed(&provider, &mut sync_guard, error).await);
+                }
+                sync_guard.succeeded();
+                this.refresh_cache_inner().await?;
+                // Count only items belonging to this provider without copying metadata.
+                let count = this
+                    .cache
+                    .items
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .values()
+                    .filter(|meta| meta.provider_id == provider_id)
                     .count() as u32;
                 Ok(count)
             })
@@ -1789,15 +2179,34 @@ impl ServiceState {
     }
 
     /// Attempt a background sync for a specific provider, skipping if one is
-    /// already in progress.
+    /// already in progress, locked, or waiting for its retry cooldown.
     ///
     /// Intended for callers that have nothing to gain from waiting — the
     /// background refresh timer and the SignalR notification handler.  If a
     /// sync is already running the in-flight result will be fresh enough; no
     /// duplicate HTTP request is issued.
     ///
-    /// Returns `true` if a sync was started, `false` if one was already running.
+    /// Returns `true` on sync success, `false` when skipped. Temporary failures
+    /// back off for 30 seconds, doubling up to 5 minutes. Authentication failures
+    /// disable automatic retries until a fresh unlock or successful manual sync.
     pub async fn try_sync_provider(self: &Arc<Self>, provider_id: &str) -> Result<bool, FdoError> {
+        self.try_sync_provider_inner(provider_id, false).await
+    }
+
+    /// Scheduled variant of `try_sync_provider`: check for remote changes
+    /// under the same mutex and cooldown before deciding whether to sync.
+    pub async fn check_and_sync_provider(
+        self: &Arc<Self>,
+        provider_id: &str,
+    ) -> Result<bool, FdoError> {
+        self.try_sync_provider_inner(provider_id, true).await
+    }
+
+    async fn try_sync_provider_inner(
+        self: &Arc<Self>,
+        provider_id: &str,
+        check_remote: bool,
+    ) -> Result<bool, FdoError> {
         let provider = self
             .provider_by_id(provider_id)
             .ok_or_else(|| FdoError::Failed(format!("provider '{provider_id}' not found")))?;
@@ -1819,15 +2228,40 @@ impl ServiceState {
         let provider_id = provider_id.to_string();
         self.tokio_handle
             .spawn(async move {
-                let _sync_guard = sync_guard; // held until task completes
-                this.ensure_provider_unlocked(&provider_id).await?;
-                provider.sync().await.map_err(map_provider_error)?;
-                this.rebuild_cache_inner().await?;
-                Ok::<_, FdoError>(())
+                let mut sync_guard = sync_guard; // held until task completes
+                sync_guard.observe_unlock(this.locks.provider_unlocked_at(&provider_id));
+                if !sync_guard.ready(Instant::now()) {
+                    return Ok(false);
+                }
+                let status = match provider.status().await {
+                    Ok(status) => status,
+                    Err(error) => {
+                        return Err(this.sync_failed(&provider, &mut sync_guard, error).await);
+                    }
+                };
+                if status.locked {
+                    return Ok(false);
+                }
+                if check_remote {
+                    match provider.check_remote_changed().await {
+                        Ok(false) if !status.cached && !sync_guard.has_failures() => {
+                            return Ok(false);
+                        }
+                        Ok(_) => {}
+                        Err(error) => {
+                            return Err(this.sync_failed(&provider, &mut sync_guard, error).await);
+                        }
+                    }
+                }
+                if let Err(error) = provider.sync().await {
+                    return Err(this.sync_failed(&provider, &mut sync_guard, error).await);
+                }
+                sync_guard.succeeded();
+                this.refresh_cache_inner().await?;
+                Ok(true)
             })
             .await
             .map_err(|e| FdoError::Failed(format!("sync task panicked: {e}")))?
-            .map(|_| true)
     }
 
     /// Ensure a *single* provider is unlocked.
@@ -1857,6 +2291,15 @@ impl ServiceState {
             .spawn(async move { this.rebuild_cache_inner().await })
             .await
             .map_err(|e| FdoError::Failed(format!("cache rebuild task panicked: {e}")))?
+    }
+
+    /// Refresh the inventory without cloning it for callers that only need a count.
+    pub async fn refresh_cache(self: &Arc<Self>) -> Result<usize, FdoError> {
+        let this = Arc::clone(self);
+        self.tokio_handle
+            .spawn(async move { this.refresh_cache_inner().await })
+            .await
+            .map_err(|e| FdoError::Failed(format!("cache refresh task panicked: {e}")))?
     }
 
     pub(crate) async fn ensure_cache_inner(
@@ -1891,55 +2334,48 @@ impl ServiceState {
         // First-time population: attempt to unlock interactive providers so the
         // initial cache contains as many items as possible.
         self.ensure_unlocked_inner().await?;
-        let entries = self.fetch_entries().await?;
-        self.register_items(&entries).await?;
-        let mut state_items = self.cache.items.lock().map_err(|_| {
-            map_provider_error(ProviderError::Unavailable(
-                "items lock poisoned".to_string(),
-            ))
-        })?;
-        state_items.clear();
-        for (path, item) in entries.iter() {
-            state_items.insert(path.clone(), item.clone());
-        }
-        Ok(entries)
+        self.rebuild_cache_inner().await
     }
 
     pub(crate) async fn rebuild_cache_inner(
         self: &Arc<Self>,
     ) -> Result<Vec<(String, ItemMeta)>, FdoError> {
-        let entries = self.fetch_entries().await?;
-        self.register_items(&entries).await?;
-
-        // Determine which providers contributed fresh entries so we can
-        // selectively replace only those providers' items, preserving
-        // cached items from providers that were skipped (still locked).
-        let fresh_providers: HashSet<String> = entries
+        self.refresh_cache_inner().await?;
+        Ok(self
+            .cache
+            .items
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
             .iter()
-            .map(|(_, meta)| meta.provider_id.clone())
-            .collect();
-
-        {
-            let mut state_items = self.cache.items.lock().map_err(|_| {
-                map_provider_error(ProviderError::Unavailable(
-                    "items lock poisoned".to_string(),
-                ))
-            })?;
-            // Remove old entries only for providers that were refreshed.
-            state_items.retain(|_, meta| !fresh_providers.contains(&meta.provider_id));
-            // Insert fresh entries.
-            for (path, item) in entries.iter() {
-                state_items.insert(path.clone(), item.clone());
-            }
-        }
-
-        self.update_cache_time()?;
-        Ok(entries)
+            .map(|(path, meta)| (path.clone(), meta.clone()))
+            .collect())
     }
 
-    async fn fetch_entries(&self) -> Result<Vec<(String, ItemMeta)>, FdoError> {
-        let mut all_items: Vec<ItemMeta> = Vec::new();
-        let mut provider_ids: Vec<String> = Vec::new();
+    async fn refresh_cache_inner(self: &Arc<Self>) -> Result<usize, FdoError> {
+        let _refresh = self.events.refresh_guard().await;
+        let epoch = self.events.begin_refresh();
+        let outcomes = self.fetch_entries().await?;
+        self.events.commit_refresh(epoch, outcomes, |inventory| {
+            if self.collections().legacy {
+                self.router
+                    .dedup(inventory.items(), &self.registry.order_snapshot())
+            } else {
+                // Global deduplication could hide the only copy visible in another collection.
+                inventory.items()
+            }
+        });
+        self.register_current_items().await?;
+        self.update_cache_time()?;
+        Ok(self
+            .cache
+            .items
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len())
+    }
+
+    async fn fetch_entries(&self) -> Result<Vec<(String, RefreshOutcome)>, FdoError> {
+        let mut outcomes = Vec::new();
         for provider in self.providers_ordered() {
             let bid = provider.id().to_string();
             // Honour the circuit breaker: a provider with repeated failures
@@ -1947,7 +2383,7 @@ impl ServiceState {
             // rebuild loop from spamming the same dead plugin.
             if self.is_provider_quarantined(&bid) {
                 debug!(provider = %bid, "skipping quarantined provider during cache fetch");
-                provider_ids.push(bid);
+                outcomes.push((bid, RefreshOutcome::Unavailable));
                 continue;
             }
             let result = self
@@ -1967,7 +2403,7 @@ impl ServiceState {
                     // is now just locked doesn't stay quarantined.
                     self.record_provider_success(&bid);
                     debug!(provider = %bid, "skipping locked provider during cache fetch");
-                    provider_ids.push(bid);
+                    outcomes.push((bid, RefreshOutcome::Locked));
                     continue;
                 }
                 // Any other per-provider failure (e.g. wasm guest returning
@@ -1979,7 +2415,7 @@ impl ServiceState {
                 Err(e) => {
                     warn!(provider = %bid, error = %e, "provider failed during cache fetch — skipping");
                     self.record_provider_failure(&bid);
-                    provider_ids.push(bid);
+                    outcomes.push((bid, RefreshOutcome::Unavailable));
                     continue;
                 }
             };
@@ -2007,9 +2443,11 @@ impl ServiceState {
                 };
             let tagged: Vec<ItemMeta> = fetched
                 .into_iter()
-                .map(|mut item| {
-                    if item.provider_id.is_empty() {
-                        item.provider_id = bid.clone();
+                .enumerate()
+                .map(|(idx, mut item)| {
+                    item.provider_id = bid.clone();
+                    if item.id.is_empty() {
+                        item.id = format!("auto-{idx}");
                     }
                     // Stamp provider identity so clients can see where items
                     // came from and filter by provider in searches.
@@ -2030,27 +2468,9 @@ impl ServiceState {
                     item
                 })
                 .collect();
-            all_items.extend(tagged);
-            provider_ids.push(bid);
+            outcomes.push((bid, RefreshOutcome::Complete(tagged)));
         }
-        let deduped = self.router.dedup(all_items, &provider_ids);
-        let fallback_bid = provider_ids
-            .first()
-            .map(String::as_str)
-            .unwrap_or("unknown")
-            .to_string();
-        let mut entries = Vec::with_capacity(deduped.len());
-        for (idx, mut item) in deduped.into_iter().enumerate() {
-            if item.provider_id.is_empty() {
-                item.provider_id = fallback_bid.clone();
-            }
-            if item.id.is_empty() {
-                item.id = format!("auto-{idx}");
-            }
-            let path = make_item_path(&item.provider_id, &item.id);
-            entries.push((path, item));
-        }
-        Ok(entries)
+        Ok(outcomes)
     }
 
     fn should_rebuild_cache(&self) -> Result<bool, FdoError> {
@@ -2072,70 +2492,155 @@ impl ServiceState {
         Ok(())
     }
 
-    pub(crate) async fn register_items(
-        self: &Arc<Self>,
-        entries: &[(String, ItemMeta)],
-    ) -> Result<(), FdoError> {
+    fn prepare_object_bus(&self, conn: &Connection) {
+        let identity = (
+            conn.server_guid().to_string(),
+            conn.unique_name()
+                .map(ToString::to_string)
+                .unwrap_or_default(),
+        );
+        let mut bus = self
+            .cache
+            .object_bus
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if bus.as_ref() != Some(&identity) {
+            self.cache
+                .registered_items
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+            self.cache
+                .registered_sources
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+            *bus = Some(identity);
+        }
+    }
+
+    pub(crate) async fn register_current_items(self: &Arc<Self>) -> Result<(), FdoError> {
+        let _objects = self.object_lock.lock().await;
         let conn = self.conn();
+        self.prepare_object_bus(&conn);
+        // Never register a caller's earlier snapshot after a concurrent delete.
+        let (_, snapshot) = self.change_snapshot();
+        self.register_items_inner(&conn, &snapshot).await
+    }
+
+    async fn register_items_inner(
+        self: &Arc<Self>,
+        conn: &Connection,
+        entries: &[ItemMeta],
+    ) -> Result<(), FdoError> {
         let server = conn.object_server();
-        let mut pending = Vec::new();
-        {
-            let registered = self.cache.registered_items.lock().map_err(|_| {
-                map_provider_error(ProviderError::Unavailable(
-                    "registered lock poisoned".to_string(),
-                ))
-            })?;
-            for (path, item) in entries {
-                if registered.contains(path) {
-                    continue;
-                }
-                pending.push((path.clone(), item.clone()));
+        for item in entries {
+            let path = self.item_path(&item.provider_id, &item.id);
+            let Some(provider) = self.provider_by_id(&item.provider_id) else {
+                continue;
+            };
+            let registered = self
+                .cache
+                .registered_items
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&path);
+            let same_source = self
+                .cache
+                .registered_sources
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&path)
+                .is_some_and(|old| old.ptr_eq(&Arc::downgrade(&provider)));
+            if registered && same_source {
+                continue;
             }
-        }
-
-        if pending.is_empty() {
-            return Ok(());
-        }
-
-        for (path, item) in &pending {
-            // Look up the correct provider for this item
-            let provider = self
-                .provider_by_id(&item.provider_id)
-                .or_else(|| self.providers_ordered().into_iter().next())
-                .ok_or_else(|| {
-                    map_provider_error(ProviderError::Unavailable(format!(
-                        "no provider found for item provider_id '{}'",
-                        item.provider_id
-                    )))
-                })?;
-            let return_attr_patterns = self.return_attr_patterns(&item.provider_id);
+            if registered {
+                match server.remove::<SecretItem, _>(path.as_str()).await {
+                    Ok(_) | Err(zbus::Error::InterfaceNotFound) => {}
+                    Err(e) => return Err(map_zbus_error(e)),
+                }
+            }
+            let source = Arc::downgrade(&provider);
             let state = ItemState {
                 meta: item.clone(),
                 path: path.clone(),
                 provider,
-                sessions: self.sessions.clone(),
-                return_attr_patterns,
+                sessions: Arc::clone(&self.sessions),
+                return_attr_patterns: self.return_attr_patterns(&item.provider_id),
                 tokio_handle: self.tokio_handle.clone(),
                 items_cache: Arc::clone(&self.cache.items),
                 service_state: Arc::clone(self),
             };
             server
-                .at(path.clone(), SecretItem::new(state))
+                .at(path.as_str(), SecretItem::new(state))
                 .await
                 .map_err(map_zbus_error)?;
-        }
-
-        let mut registered = self.cache.registered_items.lock().map_err(|_| {
-            map_provider_error(ProviderError::Unavailable(
-                "registered lock poisoned".to_string(),
-            ))
-        })?;
-        for (path, _) in pending {
-            registered.insert(path);
+            self.cache
+                .registered_items
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(path.clone());
+            self.cache
+                .registered_sources
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(path, source);
         }
         Ok(())
     }
 
+    /// Use one connection for registration, deletion and notification even if
+    /// migration swaps the active connection while this operation is suspended.
+    pub(crate) async fn reconcile_item_objects(
+        self: &Arc<Self>,
+    ) -> Result<(Connection, u64, Vec<ItemMeta>), FdoError> {
+        let _objects = self.object_lock.lock().await;
+        let conn = self.conn();
+        self.prepare_object_bus(&conn);
+        let (revision, snapshot) = self.change_snapshot();
+        self.register_items_inner(&conn, &snapshot).await?;
+        let current: HashSet<_> = snapshot
+            .iter()
+            .map(|meta| self.item_path(&meta.provider_id, &meta.id))
+            .collect();
+        let removed: Vec<_> = self
+            .cache
+            .registered_items
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|path| !current.contains(*path))
+            .cloned()
+            .collect();
+        for path in removed {
+            match conn
+                .object_server()
+                .remove::<SecretItem, _>(path.as_str())
+                .await
+            {
+                Ok(_) | Err(zbus::Error::InterfaceNotFound) => {}
+                Err(e) => return Err(map_zbus_error(e)),
+            }
+            self.cache
+                .registered_items
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&path);
+            self.cache
+                .registered_sources
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&path);
+        }
+        Ok((conn, revision, snapshot))
+    }
+
+    pub(crate) fn wake_change_adapter(&self) {
+        self.events.wake();
+    }
+
+    #[cfg(test)]
     pub(crate) fn ensure_session(&self, session: &str) -> Result<(), FdoError> {
         self.sessions.validate(session).map_err(map_provider_error)
     }
@@ -2334,6 +2839,8 @@ fn extract_cert_reason(msg: &str) -> Option<&str> {
 pub(crate) fn map_provider_error_ss(err: ProviderError) -> crate::error::SecretServiceError {
     use crate::error::SecretServiceError;
     match err {
+        ProviderError::NotFound => SecretServiceError::NoSuchObject("item not found".into()),
+        ProviderError::InvalidInput(reason) => SecretServiceError::InvalidArgs(reason.to_string()),
         ProviderError::Locked => SecretServiceError::IsLocked("item is locked".to_string()),
         ProviderError::NotSupported => {
             SecretServiceError::NotSupported("not supported".to_string())
@@ -2394,11 +2901,11 @@ fn partition_by_glob<'a>(
     (unlocked, locked)
 }
 
-pub(crate) fn make_item_path(provider: &str, item_id: &str) -> String {
+fn make_item_path(parent: &str, provider: &str, item_id: &str) -> String {
     let provider_part = sanitize_component(provider);
     let item_part = sanitize_component(item_id);
     let hash = hash_id(&format!("{provider}:{item_id}"));
-    format!("/org/freedesktop/secrets/collection/default/{provider_part}_{item_part}_{hash:016x}")
+    format!("{parent}/{provider_part}_{item_part}_{hash:016x}")
 }
 
 fn sanitize_component(raw: &str) -> String {
@@ -2451,16 +2958,33 @@ impl ServiceState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::VecDeque;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use rosec_core::router::RouterConfig;
     use rosec_core::{ProviderStatus, SecretBytes, UnlockInput};
+
+    #[derive(Debug, Default)]
+    struct MockSync {
+        sync_results: std::sync::Mutex<VecDeque<Result<(), ProviderError>>>,
+        check_results: std::sync::Mutex<VecDeque<Result<bool, ProviderError>>>,
+        sync_calls: AtomicUsize,
+        check_calls: AtomicUsize,
+        lock_calls: AtomicUsize,
+        locked: AtomicBool,
+        lock_fails: AtomicBool,
+        block_sync: AtomicBool,
+        sync_started: tokio::sync::Notify,
+        sync_resume: tokio::sync::Notify,
+    }
 
     #[derive(Debug)]
     struct MockProvider {
         items: Vec<ItemMeta>,
         id: String,
         caps: &'static [Capability],
+        sync: Option<Arc<MockSync>>,
     }
 
     impl MockProvider {
@@ -2469,6 +2993,7 @@ mod tests {
                 items,
                 id: "mock".to_string(),
                 caps: &[],
+                sync: None,
             }
         }
 
@@ -2479,7 +3004,19 @@ mod tests {
                 items: Vec::new(),
                 id: id.to_string(),
                 caps,
+                sync: None,
             }
+        }
+
+        fn syncable(id: &str) -> (Arc<Self>, Arc<MockSync>) {
+            let sync = Arc::new(MockSync::default());
+            let provider = Arc::new(Self {
+                items: vec![],
+                id: id.to_string(),
+                caps: &[Capability::Sync],
+                sync: Some(Arc::clone(&sync)),
+            });
+            (provider, sync)
         }
     }
 
@@ -2503,7 +3040,10 @@ mod tests {
 
         async fn status(&self) -> Result<ProviderStatus, ProviderError> {
             Ok(ProviderStatus {
-                locked: false,
+                locked: self
+                    .sync
+                    .as_ref()
+                    .is_some_and(|s| s.locked.load(Ordering::SeqCst)),
                 last_sync: None,
                 cached: false,
                 offline_cache: false,
@@ -2512,11 +3052,47 @@ mod tests {
         }
 
         async fn unlock(&self, _input: UnlockInput) -> Result<(), ProviderError> {
+            if let Some(sync) = &self.sync {
+                sync.locked.store(false, Ordering::SeqCst);
+            }
             Ok(())
         }
 
         async fn lock(&self) -> Result<(), ProviderError> {
+            if let Some(sync) = &self.sync {
+                sync.lock_calls.fetch_add(1, Ordering::SeqCst);
+                if sync.lock_fails.load(Ordering::SeqCst) {
+                    return Err(ProviderError::Unavailable("lock fixture".into()));
+                }
+                sync.locked.store(true, Ordering::SeqCst);
+            }
             Ok(())
+        }
+
+        async fn sync(&self) -> Result<(), ProviderError> {
+            let sync = self.sync.as_ref().ok_or(ProviderError::NotSupported)?;
+            sync.sync_calls.fetch_add(1, Ordering::SeqCst);
+            if sync.block_sync.load(Ordering::SeqCst) {
+                sync.sync_started.notify_one();
+                sync.sync_resume.notified().await;
+            }
+            sync.sync_results
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(Ok(()))
+        }
+
+        async fn check_remote_changed(&self) -> Result<bool, ProviderError> {
+            let Some(sync) = &self.sync else {
+                return Ok(true);
+            };
+            sync.check_calls.fetch_add(1, Ordering::SeqCst);
+            sync.check_results
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(Ok(true))
         }
 
         async fn list_items(&self) -> Result<Vec<ItemMeta>, ProviderError> {
@@ -2611,6 +3187,209 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sync_cooldown_is_shared_by_timer_and_nudges_but_manual_sync_can_recover() {
+        let (provider, control) = MockProvider::syncable("mock");
+        let (healthy, healthy_control) = MockProvider::syncable("healthy");
+        control
+            .sync_results
+            .lock()
+            .unwrap()
+            .push_back(Err(ProviderError::Unavailable("temporary outage".into())));
+        let state = state_with(vec![provider, healthy]).await;
+
+        assert!(state.try_sync_provider("mock").await.is_err());
+        for _ in 0..20 {
+            assert!(!state.check_and_sync_provider("mock").await.unwrap());
+            assert!(!state.try_sync_provider("mock").await.unwrap());
+        }
+        assert_eq!(control.sync_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(control.check_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(control.lock_calls.load(Ordering::SeqCst), 0);
+        assert!(state.check_and_sync_provider("healthy").await.unwrap());
+        assert_eq!(healthy_control.sync_calls.load(Ordering::SeqCst), 1);
+
+        // An explicit request bypasses the delay and success clears it for
+        // subsequent automatic work, including the remote-change check.
+        state.sync_provider("mock").await.unwrap();
+        assert!(state.check_and_sync_provider("mock").await.unwrap());
+        assert_eq!(control.sync_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(control.check_calls.load(Ordering::SeqCst), 1);
+        assert!(!state.sync_mutex_for("mock").lock().await.has_failures());
+    }
+
+    #[tokio::test]
+    async fn sync_cooldown_covers_failed_remote_checks_and_unlock_resets_it() {
+        let (provider, control) = MockProvider::syncable("mock");
+        control
+            .check_results
+            .lock()
+            .unwrap()
+            .push_back(Err(ProviderError::Unavailable("check outage".into())));
+        let state = state_with(vec![provider]).await;
+        assert!(state.check_and_sync_provider("mock").await.is_err());
+        assert!(!state.check_and_sync_provider("mock").await.unwrap());
+        assert!(!state.try_sync_provider("mock").await.unwrap());
+        assert_eq!(control.check_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(control.sync_calls.load(Ordering::SeqCst), 0);
+
+        state
+            .auth_provider(
+                "mock",
+                HashMap::from([("password".into(), Zeroizing::new("fixture-password".into()))]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(control.sync_calls.load(Ordering::SeqCst), 1);
+        assert!(state.check_and_sync_provider("mock").await.unwrap());
+        assert_eq!(control.check_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn sync_retries_after_cooldown_even_if_remote_reports_unchanged() {
+        let (provider, control) = MockProvider::syncable("mock");
+        control
+            .check_results
+            .lock()
+            .unwrap()
+            .extend([Ok(false), Ok(false)]);
+        let state = state_with(vec![provider]).await;
+        assert!(!state.check_and_sync_provider("mock").await.unwrap());
+        assert_eq!(control.sync_calls.load(Ordering::SeqCst), 0);
+
+        // Seed a completed failure whose cooldown has already elapsed.
+        state
+            .sync_mutex_for("mock")
+            .lock()
+            .await
+            .failed(Instant::now() - Duration::from_secs(31), false);
+        assert!(state.check_and_sync_provider("mock").await.unwrap());
+        assert_eq!(control.sync_calls.load(Ordering::SeqCst), 1);
+        assert!(!state.sync_mutex_for("mock").lock().await.has_failures());
+    }
+
+    #[tokio::test]
+    async fn sync_auth_failure_stops_all_automatic_paths_even_if_lock_fails() {
+        for check_failure in [false, true] {
+            for lock_fails in [false, true] {
+                let (provider, control) = MockProvider::syncable("mock");
+                control.lock_fails.store(lock_fails, Ordering::SeqCst);
+                if check_failure {
+                    control
+                        .check_results
+                        .lock()
+                        .unwrap()
+                        .push_back(Err(ProviderError::AuthFailed));
+                } else {
+                    control
+                        .sync_results
+                        .lock()
+                        .unwrap()
+                        .push_back(Err(ProviderError::AuthFailed));
+                }
+                let state = state_with(vec![provider]).await;
+                state.mark_provider_unlocked("mock");
+                let result = if check_failure {
+                    state.check_and_sync_provider("mock").await
+                } else {
+                    state.try_sync_provider("mock").await
+                };
+                assert!(result.unwrap_err().to_string().contains("auth_failed"));
+                for _ in 0..3 {
+                    assert!(!state.check_and_sync_provider("mock").await.unwrap());
+                    assert!(!state.try_sync_provider("mock").await.unwrap());
+                }
+                assert_eq!(control.lock_calls.load(Ordering::SeqCst), 1);
+                assert_eq!(control.locked.load(Ordering::SeqCst), !lock_fails);
+                assert_eq!(
+                    control.check_calls.load(Ordering::SeqCst),
+                    usize::from(check_failure)
+                );
+                let syncs = usize::from(!check_failure);
+                assert_eq!(control.sync_calls.load(Ordering::SeqCst), syncs);
+                assert!(
+                    !state
+                        .sync_mutex_for("mock")
+                        .lock()
+                        .await
+                        .ready(Instant::now() + Duration::from_secs(86_400),)
+                );
+
+                state
+                    .auth_provider(
+                        "mock",
+                        HashMap::from([(
+                            "password".into(),
+                            Zeroizing::new("fixture-password".into()),
+                        )]),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(control.sync_calls.load(Ordering::SeqCst), syncs + 1);
+                assert!(!control.locked.load(Ordering::SeqCst));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn sync_coalesces_checks_and_nudges_until_failure_sets_cooldown() {
+        let (provider, control) = MockProvider::syncable("mock");
+        control.block_sync.store(true, Ordering::SeqCst);
+        control
+            .sync_results
+            .lock()
+            .unwrap()
+            .push_back(Err(ProviderError::Unavailable("delayed failure".into())));
+        let state = state_with(vec![provider]).await;
+        let background_state = Arc::clone(&state);
+        let first = tokio::spawn(async move { background_state.try_sync_provider("mock").await });
+        tokio::time::timeout(Duration::from_secs(5), control.sync_started.notified())
+            .await
+            .unwrap();
+        assert!(!state.check_and_sync_provider("mock").await.unwrap());
+        assert!(!state.try_sync_provider("mock").await.unwrap());
+        assert_eq!(control.check_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(control.sync_calls.load(Ordering::SeqCst), 1);
+
+        control.sync_resume.notify_one();
+        assert!(first.await.unwrap().is_err());
+        assert!(!state.check_and_sync_provider("mock").await.unwrap());
+        assert!(!state.try_sync_provider("mock").await.unwrap());
+        assert_eq!(control.check_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(control.sync_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn standard_error_mapping_preserves_extension_sentinels() {
+        use zbus::DBusError;
+        assert_eq!(
+            map_provider_error_ss(ProviderError::NotFound)
+                .name()
+                .as_str(),
+            "org.freedesktop.Secret.Error.NoSuchObject"
+        );
+        assert_eq!(
+            map_provider_error_ss(ProviderError::InvalidInput("fixture".into()))
+                .name()
+                .as_str(),
+            "org.freedesktop.DBus.Error.InvalidArgs"
+        );
+        for (error, sentinel) in [
+            (ProviderError::Locked, "locked"),
+            (ProviderError::NotFound, "not found"),
+            (ProviderError::AuthFailed, "auth_failed"),
+            (ProviderError::RegistrationRequired, "registration_required"),
+            (
+                ProviderError::TwoFactorRequired { methods: vec![] },
+                "two_factor_required",
+            ),
+        ] {
+            let mapped = map_provider_error(error);
+            assert_eq!(mapped.name().as_str(), "org.freedesktop.DBus.Error.Failed");
+            assert_eq!(mapped.description(), Some(sentinel));
+        }
+    }
+
+    #[tokio::test]
     async fn capability_set_selection_routes_by_full_set() {
         use rosec_core::Capability::{Fido2, Ssh, Write};
         // Three providers: write-only, write+fido2, fido2-only (read).
@@ -2655,6 +3434,34 @@ mod tests {
             locked,
             attribute_hashes: None,
         }
+    }
+
+    #[tokio::test]
+    async fn committed_changes_replay_without_dbus_types() {
+        use rosec_core::changes::ChangesSince;
+        let state = new_state(vec![meta("item-1", "one", false)]).await;
+        state.rebuild_cache().await.unwrap();
+        let mut receiver = state.subscribe_changes();
+        let before = *receiver.borrow_and_update();
+        state.patch_cached_item(
+            &state.item_path("mock", "item-1"),
+            Some("renamed"),
+            None,
+            None,
+        );
+        receiver.changed().await.unwrap();
+        match state.changes_since(before) {
+            ChangesSince::Batches(batches) => {
+                assert_eq!(batches.len(), 1);
+                assert_eq!(batches[0].changed[0].item_id, "item-1");
+            }
+            _ => panic!("unexpected lag"),
+        }
+        let before_lock = *receiver.borrow_and_update();
+        state.mark_provider_locked_in_cache("mock");
+        assert!(
+            matches!(state.changes_since(before_lock), ChangesSince::Batches(b) if b.len() == 2)
+        );
     }
 
     #[tokio::test]
@@ -2791,44 +3598,35 @@ mod tests {
         assert!(locked.is_empty(), "locked={locked:?}");
     }
 
-    /// Regression for issue #23: creating, updating, or deleting an item must
-    /// fire the items-changed callback so rosecd rebuilds the SSH/TOTP key
-    /// stores immediately, rather than only on the next lock/unlock or sync.
+    /// Item writes publish revisions without a daemon-specific callback.
     #[tokio::test]
-    async fn items_changed_callback_fires_on_create_update_delete() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
+    async fn item_writes_publish_committed_changes() {
         let state = new_state(vec![]).await;
-        let count = Arc::new(AtomicUsize::new(0));
-        let cb_count = Arc::clone(&count);
-        state.set_items_changed_callback(Arc::new(move || {
-            cb_count.fetch_add(1, Ordering::SeqCst);
-        }));
-
-        let path = "/org/freedesktop/secrets/collection/default/item_create".to_string();
+        let mut revisions = state.events.subscribe();
+        let path = "/org/freedesktop/secrets/collection/default/item_create";
         state
-            .insert_created_item(&path, meta("new-item", "New", false))
+            .insert_created_item(path, meta("new-item", "New", false))
             .await
-            .expect("insert_created_item");
-        assert_eq!(
-            count.load(Ordering::SeqCst),
-            1,
-            "create should fire the callback"
-        );
+            .unwrap();
+        assert!(revisions.has_changed().unwrap());
+        revisions.borrow_and_update();
+        state.patch_cached_item(path, Some("Renamed"), None, None);
+        assert!(revisions.has_changed().unwrap());
+        revisions.borrow_and_update();
+        state.remove_deleted_item(path);
+        assert!(revisions.has_changed().unwrap());
+        assert!(state.change_snapshot().1.is_empty());
+    }
 
-        state.patch_cached_item(&path, Some("Renamed"), None, None);
-        assert_eq!(
-            count.load(Ordering::SeqCst),
-            2,
-            "update should fire the callback"
-        );
-
-        state.remove_deleted_item(&path);
-        assert_eq!(
-            count.load(Ordering::SeqCst),
-            3,
-            "delete should fire the callback"
-        );
+    #[tokio::test]
+    async fn replacing_secret_with_identical_metadata_still_publishes() {
+        let state = new_state(vec![]).await;
+        let path = "/org/freedesktop/secrets/collection/default/same";
+        let item = meta("same", "Same", false);
+        state.insert_created_item(path, item.clone()).await.unwrap();
+        let revision = state.change_snapshot().0;
+        state.insert_created_item(path, item).await.unwrap();
+        assert!(state.change_snapshot().0 > revision);
     }
 
     #[tokio::test]
@@ -2848,7 +3646,7 @@ mod tests {
         // Open session via SessionManager directly
         let session = match state
             .sessions
-            .open_session("plain", &zvariant::Value::from(""))
+            .open_session("plain", &zbus::Variant::from(""))
         {
             Ok((_, path)) => path,
             Err(err) => panic!("open_session failed: {err}"),
@@ -2867,8 +3665,12 @@ mod tests {
         let secret = rosec_core::primary_secret(&*provider, &item_meta.id)
             .await
             .expect("primary_secret");
-        let value = crate::service::build_secret_value(&session, &secret, aes_key.as_deref())
-            .expect("build_secret_value");
+        let value = crate::service::build_secret_value(
+            &session,
+            &rosec_core::SecretValue::text(secret),
+            aes_key.as_deref(),
+        )
+        .expect("build_secret_value");
 
         // Verify we got a valid secret tuple (session, params, value, content_type)
         let _path_str = path; // just ensure the path was resolved

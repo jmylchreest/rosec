@@ -19,7 +19,7 @@ use zeroize::Zeroizing;
 use std::collections::HashMap;
 
 use crate::service::to_object_path;
-use crate::state::{CallerInfo, ServiceState, make_item_path};
+use crate::state::{CallerInfo, ServiceState};
 
 /// A deferred operation to execute after a successful unlock prompt.
 ///
@@ -31,6 +31,9 @@ use crate::state::{CallerInfo, ServiceState, make_item_path};
 pub enum PendingOperation {
     /// Standard unlock-only prompt (no deferred operation).
     Unlock,
+
+    /// Requested objects still awaiting a provider unlock.
+    UnlockTargets(Vec<crate::unlock_plan::UnlockTarget>),
 
     /// Deferred `CreateItem`: execute `provider.create_item()` after unlock.
     CreateItem {
@@ -86,6 +89,14 @@ impl SecretPrompt {
         #[zbus(header)] header: zbus::message::Header<'_>,
         #[zbus(connection)] conn: &Connection,
     ) -> zbus::fdo::Result<()> {
+        let owner = crate::session::SessionOwner::from_request(conn, &header)
+            .map_err(|e| zbus::fdo::Error::AccessDenied(e.to_string()))?;
+        self.state.prompts.authorize(&self.path, &owner)?;
+        let Some(cancelled) = self.state.prompts.start(&self.path) else {
+            return Err(zbus::fdo::Error::Failed(
+                "prompt already started or completed".into(),
+            ));
+        };
         tracing::debug!(
             prompt_path = %self.path,
             provider = %self.provider_id,
@@ -107,16 +118,22 @@ impl SecretPrompt {
         // background task.  The method returns immediately; the client waits
         // for the Completed signal.  This also means that if the client
         // disconnects (Ctrl+C, SIGKILL, normal exit) the spawn_blocking task
-        // is still running — but cancel_prompt() sends SIGTERM to the child
-        // so the window disappears when the client calls CancelPrompt or
-        // when the Prompt object is dropped (via Dismiss).
-        let ctxt_owned = ctxt.to_owned();
+        // is still running, but the bus owner watcher cancels the prompt and
+        // terminates its tracked child on disconnect.
+        let destination = owner
+            .name
+            .try_into()
+            .map_err(|e: zbus::Error| zbus::fdo::Error::Failed(e.to_string()))?;
+        let ctxt_owned = ctxt.to_owned().set_destination(destination);
         let state2 = Arc::clone(&state);
         state
             .run_on_tokio(async move {
                 tokio::spawn(async move {
-                    run_prompt_task(state2, prompt_path, provider_id, label, ctxt_owned, caller)
-                        .await;
+                    tokio::select! {
+                        biased;
+                        _ = cancelled.notified() => {},
+                        _ = run_prompt_task(state2, prompt_path, provider_id, label, ctxt_owned, caller) => {},
+                    }
                 });
             })
             .await?;
@@ -127,13 +144,13 @@ impl SecretPrompt {
     /// Dismiss the prompt (cancel).  Kills the child subprocess if still running.
     async fn dismiss(
         &self,
-        #[zbus(signal_emitter)] ctxt: SignalEmitter<'_>,
+        #[zbus(connection)] conn: &Connection,
+        #[zbus(header)] header: zbus::message::Header<'_>,
     ) -> zbus::fdo::Result<()> {
+        let owner = crate::session::SessionOwner::from_request(conn, &header)
+            .map_err(|e| zbus::fdo::Error::AccessDenied(e.to_string()))?;
+        self.state.prompts.authorize(&self.path, &owner)?;
         self.state.cancel_prompt(&self.path);
-        // Dismissed result is an empty string per the Secret Service spec.
-        Self::completed(&ctxt, true, &zvariant::Value::from(""))
-            .await
-            .map_err(|e| zbus::fdo::Error::Failed(format!("signal: {e}")))?;
         Ok(())
     }
 
@@ -144,7 +161,7 @@ impl SecretPrompt {
     pub async fn completed(
         ctxt: &SignalEmitter<'_>,
         dismissed: bool,
-        result: &zvariant::Value<'_>,
+        result: &zbus::Variant<'_>,
     ) -> zbus::Result<()>;
 }
 
@@ -158,18 +175,56 @@ async fn run_prompt_task(
     ctxt: SignalEmitter<'static>,
     caller: Option<crate::state::CallerInfo>,
 ) {
+    let mut provider_id = provider_id;
+    let mut label = label;
+    let mut visited = std::collections::HashSet::new();
+    loop {
+        if !visited.insert(provider_id.clone()) {
+            // A provider relocked during this request. Do not trap the client
+            // in an unbounded sequence of dialogs.
+            dismiss_and_finish(&state, &prompt_path, &ctxt).await;
+            return;
+        }
+        let next = run_provider_prompt(
+            Arc::clone(&state),
+            prompt_path.clone(),
+            provider_id,
+            label,
+            ctxt.clone(),
+            caller.clone(),
+        )
+        .await;
+        let Some(next) = next else {
+            return;
+        };
+        label = state
+            .provider_by_id(&next)
+            .map(|p| format!("Unlock {}", p.name()))
+            .unwrap_or_else(|| format!("Unlock {next}"));
+        provider_id = next;
+    }
+}
+
+async fn dismiss_and_finish(state: &ServiceState, prompt_path: &str, ctxt: &SignalEmitter<'_>) {
+    if !state.prompts.remove(prompt_path) {
+        return;
+    }
+    if let Err(e) = SecretPrompt::completed(ctxt, true, &zbus::Variant::from("")).await {
+        tracing::debug!(error = %e, "failed to emit Completed(dismissed)");
+    }
+    state.finish_prompt_on(ctxt.connection(), prompt_path);
+}
+
+async fn run_provider_prompt(
+    state: Arc<ServiceState>,
+    prompt_path: String,
+    provider_id: String,
+    label: String,
+    ctxt: SignalEmitter<'static>,
+    caller: Option<crate::state::CallerInfo>,
+) -> Option<String> {
     /// Maximum number of unlock attempts before giving up.
     const MAX_ATTEMPTS: u32 = 3;
-
-    // Inline helper: emit Completed(dismissed=true) and then clean up the
-    // prompt object.  The signal MUST be emitted before the object is
-    // deregistered so that D-Bus clients receive it.
-    async fn dismiss_and_finish(state: &ServiceState, prompt_path: &str, ctxt: &SignalEmitter<'_>) {
-        if let Err(e) = SecretPrompt::completed(ctxt, true, &zvariant::Value::from("")).await {
-            tracing::debug!(error = %e, "failed to emit Completed(dismissed)");
-        }
-        state.finish_prompt(prompt_path);
-    }
 
     // Prompt serialization mirrors gnome-keyring's unlock_prompt_queue:
     // acquire a per-provider mutex so that only one prompt GUI subprocess runs
@@ -195,7 +250,7 @@ async fn run_prompt_task(
         // the cache is synced, and the Completed signal is emitted.  The empty
         // password is harmless — opportunistic_sweep with an empty string
         // won't unlock anything.
-        on_unlock_success(
+        return on_unlock_success(
             &state,
             &prompt_path,
             &provider_id,
@@ -203,7 +258,6 @@ async fn run_prompt_task(
             &ctxt,
         )
         .await;
-        return;
     }
 
     let mut attempt = 0u32;
@@ -234,7 +288,7 @@ async fn run_prompt_task(
                 Err(e) => {
                     tracing::warn!(error = %e, "prompt task panicked");
                     dismiss_and_finish(&state, &prompt_path, &ctxt).await;
-                    return;
+                    return None;
                 }
             };
 
@@ -243,7 +297,7 @@ async fn run_prompt_task(
                 // User cancelled or prompt failed — stop immediately, no retry.
                 tracing::debug!(provider = %provider_id, error = %e, "prompt dismissed or failed");
                 dismiss_and_finish(&state, &prompt_path, &ctxt).await;
-                return;
+                return None;
             }
             Ok(pw) => pw,
         };
@@ -252,7 +306,7 @@ async fn run_prompt_task(
         let Some(provider) = state.provider_by_id(&provider_id) else {
             tracing::warn!(provider = %provider_id, "provider not found after prompt");
             dismiss_and_finish(&state, &prompt_path, &ctxt).await;
-            return;
+            return None;
         };
 
         // Clone the password before the unlock consumes it — we need it for
@@ -269,7 +323,7 @@ async fn run_prompt_task(
 
         match unlock_result {
             Ok(()) => {
-                on_unlock_success(
+                return on_unlock_success(
                     &state,
                     &prompt_path,
                     &provider_id,
@@ -277,7 +331,6 @@ async fn run_prompt_task(
                     &ctxt,
                 )
                 .await;
-                return;
             }
             Err(rosec_core::ProviderError::TwoFactorRequired { methods }) => {
                 tracing::debug!(
@@ -293,7 +346,7 @@ async fn run_prompt_task(
                         "2FA required but no supported text methods available"
                     );
                     dismiss_and_finish(&state, &prompt_path, &ctxt).await;
-                    return;
+                    return None;
                 }
 
                 let mut two_fa_fields: Vec<serde_json::Value> = Vec::new();
@@ -361,7 +414,7 @@ async fn run_prompt_task(
                         Err(e) => {
                             tracing::warn!(error = %e, "2FA prompt task panicked");
                             dismiss_and_finish(&state, &prompt_path, &ctxt).await;
-                            return;
+                            return None;
                         }
                     };
 
@@ -373,7 +426,7 @@ async fn run_prompt_task(
                             "2FA prompt dismissed or failed"
                         );
                         dismiss_and_finish(&state, &prompt_path, &ctxt).await;
-                        return;
+                        return None;
                     }
                     Ok(m) => m,
                 };
@@ -405,7 +458,7 @@ async fn run_prompt_task(
 
                 match state.try_auth_provider(&provider_id, cred_map).await {
                     Ok(()) => {
-                        on_unlock_success(
+                        return on_unlock_success(
                             &state,
                             &prompt_path,
                             &provider_id,
@@ -413,7 +466,6 @@ async fn run_prompt_task(
                             &ctxt,
                         )
                         .await;
-                        return;
                     }
                     Err(e) => {
                         tracing::warn!(
@@ -422,7 +474,7 @@ async fn run_prompt_task(
                             "2FA authentication failed"
                         );
                         dismiss_and_finish(&state, &prompt_path, &ctxt).await;
-                        return;
+                        return None;
                     }
                 }
             }
@@ -441,7 +493,7 @@ async fn run_prompt_task(
                         "max unlock attempts reached, giving up"
                     );
                     dismiss_and_finish(&state, &prompt_path, &ctxt).await;
-                    return;
+                    return None;
                 }
 
                 // Loop around and re-prompt with a "wrong password" hint.
@@ -461,7 +513,7 @@ async fn on_unlock_success(
     provider_id: &str,
     password_for_sweep: Zeroizing<String>,
     ctxt: &SignalEmitter<'_>,
-) {
+) -> Option<String> {
     state.mark_provider_unlocked(provider_id);
     state.touch_activity();
 
@@ -477,6 +529,36 @@ async fn on_unlock_success(
 
     tracing::debug!(provider = %provider_id, "provider unlocked via Prompt");
 
+    let mut unlocked_targets = None;
+    if let Some(paths) = state.prompts.unlock_targets(prompt_path) {
+        let mut plan = match crate::unlock_plan::resolve(state, &paths).await {
+            Ok(plan) => plan,
+            Err(_) => {
+                dismiss_and_finish(state, prompt_path, ctxt).await;
+                return None;
+            }
+        };
+        if plan.next_provider.is_some() {
+            // Reuse the existing password sweep before asking for another
+            // provider's credentials, then recheck actual lock state.
+            state
+                .opportunistic_sweep(&password_for_sweep, provider_id)
+                .await;
+            plan = match crate::unlock_plan::resolve(state, &paths).await {
+                Ok(plan) => plan,
+                Err(_) => {
+                    dismiss_and_finish(state, prompt_path, ctxt).await;
+                    return None;
+                }
+            };
+        }
+        if let Some(next) = plan.next_provider {
+            return Some(next);
+        }
+        unlocked_targets = Some(plan.unlocked);
+    }
+    let pending = state.prompts.claim_commit(prompt_path)?;
+
     // Opportunistic sweep: try the same password against all other locked
     // providers (detached — does not block the Completed signal).
     {
@@ -491,22 +573,28 @@ async fn on_unlock_success(
 
     // Execute any deferred operation that was stashed when the prompt was
     // created (e.g. CreateItem on a locked collection).
-    let pending = state.take_pending_operation(prompt_path);
     let result_value = match pending {
-        Some(PendingOperation::CreateItem {
+        PendingOperation::CreateItem {
             provider_id: pid,
             item,
             replace,
-        }) => execute_deferred_create(state, &pid, item, replace).await,
-        Some(PendingOperation::DeleteItem {
+        } => execute_deferred_create(state, &pid, item, replace).await,
+        PendingOperation::DeleteItem {
             provider_id: pid,
             item_id,
             item_path,
-        }) => execute_deferred_delete(state, &pid, &item_id, &item_path).await,
-        Some(PendingOperation::Unlock) | None => {
+        } => execute_deferred_delete(state, &pid, &item_id, &item_path).await,
+        PendingOperation::UnlockTargets(_) => Some(zbus::Variant::from(
+            unlocked_targets
+                .unwrap_or_default()
+                .iter()
+                .map(|path| to_object_path(path))
+                .collect::<Vec<_>>(),
+        )),
+        PendingOperation::Unlock => {
             // Plain unlock — return ao (array of object paths) of the
             // unlocked collection, per the Secret Service spec.
-            Some(zvariant::Value::from(vec![to_object_path(
+            Some(zbus::Variant::from(vec![to_object_path(
                 "/org/freedesktop/secrets/collection/default",
             )]))
         }
@@ -521,7 +609,7 @@ async fn on_unlock_success(
         }
         None => {
             // Deferred operation failed after unlock — dismiss.
-            if let Err(e) = SecretPrompt::completed(ctxt, true, &zvariant::Value::from("")).await {
+            if let Err(e) = SecretPrompt::completed(ctxt, true, &zbus::Variant::from("")).await {
                 tracing::debug!(error = %e, "failed to emit Completed(dismissed)");
             }
         }
@@ -529,7 +617,8 @@ async fn on_unlock_success(
 
     // Now that the signal has been sent, clean up the prompt object from the
     // D-Bus object server and internal registry.
-    state.finish_prompt(prompt_path);
+    state.finish_prompt_on(ctxt.connection(), prompt_path);
+    None
 }
 
 /// Execute a deferred `CreateItem` after successful unlock.
@@ -542,7 +631,7 @@ async fn execute_deferred_create(
     provider_id: &str,
     item: NewItem,
     replace: bool,
-) -> Option<zvariant::Value<'static>> {
+) -> Option<zbus::Variant<'static>> {
     let provider = state.provider_by_id(provider_id)?;
     let provider_for_spawn = Arc::clone(&provider);
     let item_clone = item.clone();
@@ -565,7 +654,7 @@ async fn execute_deferred_create(
     tracing::info!(item_id = %id, provider = %provider_id,
         "created item via deferred Prompt");
 
-    let item_path = make_item_path(provider_id, &id);
+    let item_path = state.item_path(provider_id, &id);
 
     let meta = ItemMeta::from_new_item(id, provider_id.to_string(), &item);
 
@@ -573,7 +662,7 @@ async fn execute_deferred_create(
         tracing::warn!(error = %e, "failed to register deferred item in cache");
     }
 
-    Some(zvariant::Value::from(to_object_path(&item_path)))
+    Some(zbus::Variant::from(to_object_path(&item_path)))
 }
 
 /// Execute a deferred `DeleteItem` after successful unlock.
@@ -584,7 +673,7 @@ async fn execute_deferred_delete(
     provider_id: &str,
     item_id: &str,
     item_path: &str,
-) -> Option<zvariant::Value<'static>> {
+) -> Option<zbus::Variant<'static>> {
     let provider = state.provider_by_id(provider_id)?;
     let id = item_id.to_string();
     let provider_for_spawn = Arc::clone(&provider);
@@ -609,7 +698,7 @@ async fn execute_deferred_delete(
 
     state.remove_deleted_item(item_path);
 
-    Some(zvariant::Value::from(to_object_path("/")))
+    Some(zbus::Variant::from(to_object_path("/")))
 }
 
 /// Resolve the calling process from the D-Bus message header.

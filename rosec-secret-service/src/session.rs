@@ -3,13 +3,54 @@ use std::sync::Mutex;
 
 use rosec_core::ProviderError;
 use uuid::Uuid;
+use zbus::Variant as Value;
 use zeroize::Zeroizing;
-use zvariant::Value;
+
+use crate::error::SecretServiceError;
 
 use crate::crypto::{SessionAlgorithm, derive_session_key, generate_dh_keypair};
 
+/// A validated snapshot of the negotiated encoding. Closing the session cannot
+/// turn an in-flight encrypted transfer into a plaintext transfer.
+pub enum SessionEncoding {
+    Plain,
+    Dh(Zeroizing<[u8; 16]>),
+}
+
+impl SessionEncoding {
+    pub fn aes_key(&self) -> Option<&[u8; 16]> {
+        match self {
+            Self::Plain => None,
+            Self::Dh(key) => Some(key),
+        }
+    }
+}
+
+/// Unique names are scoped to a bus, not to the daemon process.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionOwner {
+    pub bus: String,
+    pub name: String,
+}
+
+impl SessionOwner {
+    pub fn from_request(
+        conn: &zbus::Connection,
+        header: &zbus::message::Header<'_>,
+    ) -> Result<Self, SecretServiceError> {
+        let name = header
+            .sender()
+            .ok_or_else(|| SecretServiceError::NoSession("missing caller".into()))?;
+        Ok(Self {
+            bus: conn.server_guid().to_string(),
+            name: name.to_string(),
+        })
+    }
+}
+
 /// Information stored per open session.
 struct SessionInfo {
+    owner: Option<SessionOwner>,
     /// The negotiated algorithm for this session.
     /// Retained for debug output and future per-algorithm policy decisions.
     #[allow(dead_code)]
@@ -52,12 +93,31 @@ impl SessionManager {
     ///
     /// * For `"plain"` sessions: `input` is ignored; returns `("", path)`.
     /// * For `"dh-ietf1024-sha256-aes128-cbc-pkcs7"` sessions: `input` must be
-    ///   a `Vec<u8>` (the client DH public key, 128 bytes big-endian).  The
+    ///   a `Vec<u8>` (the client DH public key, unsigned big-endian).  The
     ///   server performs DH and returns `(server_pubkey_bytes, path)`.
+    #[cfg(test)]
     pub fn open_session(
         &self,
         algorithm: &str,
         input: &Value<'_>,
+    ) -> Result<(Value<'static>, String), ProviderError> {
+        self.open_session_inner(algorithm, input, None)
+    }
+
+    pub fn open_session_for(
+        &self,
+        algorithm: &str,
+        input: &Value<'_>,
+        owner: SessionOwner,
+    ) -> Result<(Value<'static>, String), ProviderError> {
+        self.open_session_inner(algorithm, input, Some(owner))
+    }
+
+    fn open_session_inner(
+        &self,
+        algorithm: &str,
+        input: &Value<'_>,
+        owner: Option<SessionOwner>,
     ) -> Result<(Value<'static>, String), ProviderError> {
         let algo = SessionAlgorithm::parse(algorithm)?;
 
@@ -67,6 +127,7 @@ impl SessionManager {
         match algo {
             SessionAlgorithm::Plain => {
                 let info = SessionInfo {
+                    owner,
                     algorithm: algo,
                     aes_key: None,
                 };
@@ -80,14 +141,14 @@ impl SessionManager {
                         .iter()
                         .map(|v| match v {
                             Value::U8(b) => Ok(*b),
-                            _ => Err(ProviderError::Unavailable(
-                                "DH input must be Array<Byte>".to_string(),
+                            _ => Err(ProviderError::InvalidInput(
+                                "DH input must be Array<Byte>".into(),
                             )),
                         })
                         .collect::<Result<Vec<u8>, _>>()?,
                     _ => {
-                        return Err(ProviderError::Unavailable(
-                            "DH session requires Array<Byte> input (client public key)".to_string(),
+                        return Err(ProviderError::InvalidInput(
+                            "DH session requires Array<Byte> input (client public key)".into(),
                         ));
                     }
                 };
@@ -97,6 +158,7 @@ impl SessionManager {
 
                 let server_pubkey = server_kp.public_bytes.clone();
                 let info = SessionInfo {
+                    owner,
                     algorithm: algo,
                     aes_key: Some(aes_key),
                 };
@@ -151,22 +213,81 @@ impl SessionManager {
         }
     }
 
-    /// Return a copy of the AES-128 session key for a DH-encrypted session.
-    ///
-    /// Returns `None` for plain sessions or unknown session paths.
-    pub fn get_session_key(
+    /// Resolve the session and its encoding under one lock. Missing sessions
+    /// are errors, never an instruction to send or accept plaintext.
+    #[cfg(test)]
+    pub fn lookup(&self, path: &str) -> Result<SessionEncoding, SecretServiceError> {
+        self.lookup_inner(path, None)
+    }
+
+    pub fn lookup_for(
         &self,
         path: &str,
-    ) -> Result<Option<Zeroizing<[u8; 16]>>, ProviderError> {
+        owner: &SessionOwner,
+    ) -> Result<SessionEncoding, SecretServiceError> {
+        self.lookup_inner(path, Some(owner))
+    }
+
+    fn lookup_inner(
+        &self,
+        path: &str,
+        owner: Option<&SessionOwner>,
+    ) -> Result<SessionEncoding, SecretServiceError> {
         let sessions = self
             .sessions
             .lock()
-            .map_err(|_| ProviderError::Unavailable("session lock poisoned".to_string()))?;
-        let info = match sessions.get(path) {
-            Some(i) => i,
-            None => return Ok(None),
+            .map_err(|_| SecretServiceError::Failed("session lock poisoned".to_string()))?;
+        let info = sessions
+            .get(path)
+            .ok_or_else(|| SecretServiceError::NoSession("invalid session".to_string()))?;
+        if info.owner.as_ref() != owner {
+            return Err(SecretServiceError::NoSession("invalid session".into()));
+        }
+        Ok(match &info.aes_key {
+            Some(key) => SessionEncoding::Dh(Zeroizing::new(**key)),
+            None => SessionEncoding::Plain,
+        })
+    }
+
+    /// Return the negotiated key; only a valid plain session returns `None`.
+    #[cfg(test)]
+    pub fn get_session_key(
+        &self,
+        path: &str,
+    ) -> Result<Option<Zeroizing<[u8; 16]>>, SecretServiceError> {
+        Ok(match self.lookup(path)? {
+            SessionEncoding::Plain => None,
+            SessionEncoding::Dh(key) => Some(key),
+        })
+    }
+
+    pub fn close_for(&self, path: &str, owner: &SessionOwner) -> Result<(), SecretServiceError> {
+        let mut sessions = self
+            .sessions
+            .lock()
+            .map_err(|_| SecretServiceError::Failed("session lock poisoned".into()))?;
+        if sessions.get(path).and_then(|info| info.owner.as_ref()) != Some(owner) {
+            return Err(SecretServiceError::NoSession("invalid session".into()));
+        }
+        sessions.remove(path);
+        Ok(())
+    }
+
+    pub fn remove_owner(&self, bus: &str, name: Option<&str>) -> Vec<String> {
+        let Ok(mut sessions) = self.sessions.lock() else {
+            return Vec::new();
         };
-        Ok(info.aes_key.as_ref().map(|k| Zeroizing::new(**k)))
+        let mut removed = Vec::new();
+        sessions.retain(|path, info| {
+            let matches = info.owner.as_ref().is_some_and(|owner| {
+                owner.bus == bus && name.is_none_or(|name| name == owner.name)
+            });
+            if matches {
+                removed.push(path.clone());
+            }
+            !matches
+        });
+        removed
     }
 
     pub fn count(&self) -> Result<usize, ProviderError> {
@@ -247,10 +368,12 @@ mod tests {
     }
 
     #[test]
-    fn dh_session_key_matches_client_derived_key() {
+    fn dh_session_zero_prefixed_key_matches_client_derived_key() {
         let mgr = SessionManager::new();
         let client_kp = generate_dh_keypair().unwrap();
-        let input = dh_input(&client_kp.public_bytes);
+        let mut client_pubkey = vec![0];
+        client_pubkey.extend_from_slice(&client_kp.public_bytes);
+        let input = dh_input(&client_pubkey);
 
         let (output, path) = mgr
             .open_session("dh-ietf1024-sha256-aes128-cbc-pkcs7", &input)
@@ -282,7 +405,7 @@ mod tests {
     #[test]
     fn dh_session_invalid_pubkey_rejected() {
         let mgr = SessionManager::new();
-        // Wrong-length public key (64 bytes instead of 128)
+        // Zero is outside the valid public-key range, regardless of width.
         let input = dh_input(&[0u8; 64]);
         assert!(
             mgr.open_session("dh-ietf1024-sha256-aes128-cbc-pkcs7", &input)
@@ -393,10 +516,31 @@ mod tests {
     }
 
     #[test]
-    fn get_session_key_unknown_path_returns_none() {
+    fn get_session_key_unknown_path_is_rejected() {
         let mgr = SessionManager::new();
-        let key = mgr.get_session_key("/nonexistent").unwrap();
-        assert!(key.is_none());
+        assert!(matches!(
+            mgr.get_session_key("/nonexistent"),
+            Err(SecretServiceError::NoSession(_))
+        ));
+    }
+
+    #[test]
+    fn closing_session_does_not_downgrade_an_acquired_encoding() {
+        let mgr = SessionManager::new();
+        let client = generate_dh_keypair().unwrap();
+        let (_, path) = mgr
+            .open_session(
+                "dh-ietf1024-sha256-aes128-cbc-pkcs7",
+                &dh_input(&client.public_bytes),
+            )
+            .unwrap();
+        let encoding = mgr.lookup(&path).unwrap();
+        mgr.close_session(&path).unwrap();
+        assert!(encoding.aes_key().is_some());
+        assert!(matches!(
+            mgr.lookup(&path),
+            Err(SecretServiceError::NoSession(_))
+        ));
     }
 
     #[test]

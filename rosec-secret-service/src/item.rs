@@ -2,16 +2,16 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use rosec_core::{Capability, ItemMeta, Provider, ProviderError};
+use rosec_core::{Capability, ItemMeta, Provider};
 use tracing::info;
 use zbus::fdo::Error as FdoError;
 use zbus::interface;
-use zvariant::{ObjectPath, OwnedObjectPath};
+use zbus::{ObjectPath, OwnedObjectPath};
 
 use crate::error::SecretServiceError;
 use crate::service::{SecretStruct, build_secret_value, to_object_path};
 use crate::session::SessionManager;
-use crate::state::{map_provider_error, map_provider_error_ss};
+use crate::state::map_provider_error_ss;
 
 #[derive(Clone)]
 pub struct ItemState {
@@ -63,23 +63,23 @@ impl SecretItem {
 
 #[interface(name = "org.freedesktop.Secret.Item")]
 impl SecretItem {
-    #[zbus(property)]
+    #[zbus(property(emits_changed_signal = "invalidates"))]
     fn label(&self) -> String {
         self.current_meta().label
     }
 
-    #[zbus(property)]
+    #[zbus(property(emits_changed_signal = "invalidates"))]
     fn attributes(&self) -> HashMap<String, String> {
         self.current_meta().attributes
     }
 
-    #[zbus(property)]
+    #[zbus(property(emits_changed_signal = "invalidates"))]
     fn locked(&self) -> bool {
         self.is_locked()
     }
 
     /// Unix timestamp when the item was created (0 if unknown).
-    #[zbus(property)]
+    #[zbus(property(emits_changed_signal = "invalidates"))]
     fn created(&self) -> u64 {
         self.current_meta()
             .created
@@ -89,7 +89,7 @@ impl SecretItem {
     }
 
     /// Unix timestamp when the item was last modified (0 if unknown).
-    #[zbus(property)]
+    #[zbus(property(emits_changed_signal = "invalidates"))]
     fn modified(&self) -> u64 {
         self.current_meta()
             .modified
@@ -101,63 +101,19 @@ impl SecretItem {
     async fn get_secret(
         &self,
         session: ObjectPath<'_>,
+        #[zbus(connection)] conn: &zbus::Connection,
+        #[zbus(header)] header: zbus::message::Header<'_>,
     ) -> Result<(SecretStruct,), SecretServiceError> {
-        use wildmatch::WildMatch;
-
-        let session = session.as_str();
-        ensure_session(&self.state.sessions, session)?;
-        if self.is_locked() {
-            return Err(SecretServiceError::IsLocked("item is locked".to_string()));
-        }
-        let aes_key = self
-            .state
-            .sessions
-            .get_session_key(session)
-            .map_err(map_provider_error)?;
-
-        let provider = Arc::clone(&self.state.provider);
-        let item_id = self.state.meta.id.clone();
-        let patterns = self.state.return_attr_patterns.clone();
-
-        let secret = self
-            .state
-            .tokio_handle
-            .spawn(async move {
-                match provider.get_item_attributes(&item_id).await {
-                    Ok(ia) => {
-                        for pattern in &patterns {
-                            let wm = WildMatch::new(pattern);
-                            if let Some(matched) = ia.secret_names.iter().find(|n| wm.matches(n)) {
-                                match provider.get_secret_attr(&item_id, matched).await {
-                                    Ok(s) => return Ok(s),
-                                    Err(ProviderError::NotFound) => continue,
-                                    Err(e) => return Err(e),
-                                }
-                            }
-                        }
-                        // No pattern matched — fall back to primary_secret.
-                        rosec_core::primary_secret(&*provider, &item_id).await
-                    }
-                    Err(e) => Err(e),
-                }
-            })
-            .await
-            .map_err(|e| FdoError::Failed(format!("tokio task panicked: {e}")))?
-            .map_err(map_provider_error_ss)?;
-
-        Ok((build_secret_value(session, &secret, aes_key.as_deref())?,))
+        let owner = crate::session::SessionOwner::from_request(conn, &header)?;
+        let encoding = self.state.sessions.lookup_for(session.as_str(), &owner)?;
+        self.read_secret(session.as_str(), encoding).await
     }
 
-    fn set_secret(&self, _secret: SecretStruct) -> Result<(), SecretServiceError> {
-        if self.is_locked() {
-            return Err(SecretServiceError::IsLocked("item is locked".to_string()));
-        }
-        Err(SecretServiceError::NotSupported(
-            "use CreateItem with replace=true".to_string(),
-        ))
-    }
-
-    async fn delete(&self) -> Result<OwnedObjectPath, SecretServiceError> {
+    async fn delete(
+        &self,
+        #[zbus(connection)] conn: &zbus::Connection,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+    ) -> Result<OwnedObjectPath, SecretServiceError> {
         rosec_core::require(self.state.provider.as_ref(), Capability::Write).map_err(|_| {
             SecretServiceError::NotSupported(
                 "provider does not support write operations".to_string(),
@@ -171,25 +127,17 @@ impl SecretItem {
             let item_id = self.state.meta.id.clone();
             let item_path = self.state.path.clone();
 
-            let prompt_path = self.state.service_state.allocate_prompt_with_operation(
-                &provider_id,
-                crate::prompt::PendingOperation::DeleteItem {
-                    provider_id: provider_id.clone(),
-                    item_id,
-                    item_path,
-                },
-            );
-            let prompt_obj = crate::prompt::SecretPrompt::new(
-                prompt_path.clone(),
-                provider_id,
-                Arc::clone(&self.state.service_state),
-            );
-            let conn = self.state.service_state.conn();
-            let _: bool = conn
-                .object_server()
-                .at(prompt_path.clone(), prompt_obj)
-                .await
-                .map_err(crate::state::map_zbus_error)?;
+            let owner = crate::session::SessionOwner::from_request(conn, &header)?;
+            let op = crate::prompt::PendingOperation::DeleteItem {
+                provider_id: provider_id.clone(),
+                item_id,
+                item_path,
+            };
+            let prompt_path = self
+                .state
+                .service_state
+                .register_prompt(conn, owner, provider_id, op)
+                .await?;
             return Ok(to_object_path(&prompt_path));
         }
 
@@ -213,10 +161,61 @@ impl SecretItem {
         // No prompt needed — return "/" per the spec.
         Ok(to_object_path("/"))
     }
+
+    fn set_secret(&self, _secret: SecretStruct) -> Result<(), SecretServiceError> {
+        if !self
+            .state
+            .provider
+            .capabilities()
+            .contains(&Capability::Write)
+        {
+            return Err(SecretServiceError::NotSupported(
+                "provider is read-only".into(),
+            ));
+        }
+        if self.is_locked() {
+            return Err(SecretServiceError::IsLocked("item is locked".to_string()));
+        }
+        Err(SecretServiceError::NotSupported(
+            "use CreateItem with replace=true".to_string(),
+        ))
+    }
 }
 
-fn ensure_session(sessions: &SessionManager, session: &str) -> Result<(), FdoError> {
-    sessions.validate(session).map_err(map_provider_error)
+impl SecretItem {
+    #[cfg(test)]
+    async fn get_secret_for_test(
+        &self,
+        session: ObjectPath<'_>,
+    ) -> Result<(SecretStruct,), SecretServiceError> {
+        let encoding = self.state.sessions.lookup(session.as_str())?;
+        self.read_secret(session.as_str(), encoding).await
+    }
+
+    async fn read_secret(
+        &self,
+        session: &str,
+        encoding: crate::session::SessionEncoding,
+    ) -> Result<(SecretStruct,), SecretServiceError> {
+        if self.is_locked() {
+            return Err(SecretServiceError::IsLocked("item is locked".to_string()));
+        }
+        let provider = Arc::clone(&self.state.provider);
+        let item_id = self.state.meta.id.clone();
+        let patterns = self.state.return_attr_patterns.clone();
+
+        let secret = self
+            .state
+            .tokio_handle
+            .spawn(async move {
+                rosec_core::selected_secret_value(&*provider, &item_id, &patterns).await
+            })
+            .await
+            .map_err(|e| FdoError::Failed(format!("tokio task panicked: {e}")))?
+            .map_err(map_provider_error_ss)?;
+
+        Ok((build_secret_value(session, &secret, encoding.aes_key())?,))
+    }
 }
 
 #[cfg(test)]
@@ -346,16 +345,16 @@ mod tests {
         let item = SecretItem::new(state);
 
         let invalid = item
-            .get_secret(ObjectPath::try_from("/invalid").unwrap())
+            .get_secret_for_test(ObjectPath::try_from("/invalid").unwrap())
             .await;
         assert!(invalid.is_err());
 
-        let session = match sessions.open_session("plain", &zvariant::Value::from("")) {
+        let session = match sessions.open_session("plain", &zbus::Variant::from("")) {
             Ok((_, path)) => path,
             Err(err) => panic!("open_session failed: {err}"),
         };
         let valid = item
-            .get_secret(ObjectPath::try_from(session.as_str()).unwrap())
+            .get_secret_for_test(ObjectPath::try_from(session.as_str()).unwrap())
             .await;
         assert!(valid.is_ok());
     }
@@ -378,12 +377,12 @@ mod tests {
         };
         let item = SecretItem::new(state);
 
-        let session = match sessions.open_session("plain", &zvariant::Value::from("")) {
+        let session = match sessions.open_session("plain", &zbus::Variant::from("")) {
             Ok((_, path)) => path,
             Err(err) => panic!("open_session failed: {err}"),
         };
         let result = item
-            .get_secret(ObjectPath::try_from(session.as_str()).unwrap())
+            .get_secret_for_test(ObjectPath::try_from(session.as_str()).unwrap())
             .await;
         assert!(result.is_err());
     }
@@ -419,12 +418,12 @@ mod tests {
 
         assert!(!item.locked());
 
-        let session = match sessions.open_session("plain", &zvariant::Value::from("")) {
+        let session = match sessions.open_session("plain", &zbus::Variant::from("")) {
             Ok((_, path)) => path,
             Err(err) => panic!("open_session failed: {err}"),
         };
         let result = item
-            .get_secret(ObjectPath::try_from(session.as_str()).unwrap())
+            .get_secret_for_test(ObjectPath::try_from(session.as_str()).unwrap())
             .await;
         assert!(result.is_ok());
     }

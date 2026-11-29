@@ -138,8 +138,7 @@ re-register with a valid PAT.
 
 ## Current limits and failure behavior
 
-Group shares, non-vault shares and content formats other than version 7
-are rejected. The guest accepts at most 32 shares, 10,000 active items and 32 MiB
+The provider supports direct vault shares and item content formats 1 through 8. The guest accepts at most 32 shares, 10,000 active items and 32 MiB
 of decrypted content per sync. Individual item content is capped at 1 MiB; API
 responses are capped at 8 MiB in the guest. Duplicate IDs, malformed responses,
 authentication failures and exceeded limits clear the snapshot and lock it.
@@ -163,11 +162,14 @@ network request fails. Cancellation/traps may prevent remote logout; lock does n
 revoke the registered PAT. Worker cancellation, timeout and malformed responses
 invalidate the guest before later requests can access its state.
 
-The host now uses Extism 1.41.0 / Wasmtime 49.0.2 and requires Rust 1.96 or newer.
+The host uses Extism 1.41.0 with Wasmtime 49.0.7 and requires Rust 1.96 or newer.
 Both host and guest cap Proton responses at 8 MiB. Guest execution is capped at
 60 seconds, caller waits at 65 seconds, and individual HTTP operations at 10 seconds.
 Secret cleanup covers owned guest allocations and rosec transport buffers, but
 complete erasure of upstream library and compiler copies is not proven.
+
+The provider tries to decode items in unknown content formats. After each sync it logs a count for each unknown format with a link to report it. An unreadable item is logged and
+skipped so other items in the vault can still sync.
 
 Passkeys with unknown encodings, unsupported curves or nonzero stored counters
 are rejected rather than silently misused. Canonical identity fields include

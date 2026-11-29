@@ -136,10 +136,21 @@ async fn run() -> Result<()> {
     )
     .await?;
 
+    state.set_config_path(config_path.clone());
+    let state_dir = std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state")));
+    if let Some(state_dir) = state_dir {
+        state.set_collection_metadata_path(
+            rosec_secret_service::ServiceState::collection_metadata_path(&state_dir, &config_path)?,
+        );
+    }
+    state.reload_collections(&config).await?;
+
     // Populate the cache before claiming the bus name so the first
     // SearchItems sees sidecar entries — otherwise Chromium-based clients
     // race in, read empty, and overwrite their libsecret entries.
-    if let Err(e) = state.rebuild_cache().await {
+    if let Err(e) = state.refresh_cache().await {
         tracing::warn!(error = %e, "initial cache rebuild failed");
     }
 
@@ -148,10 +159,7 @@ async fn run() -> Result<()> {
     // waiting in the D-Bus name queue until the first instance exits.
     // If another process already owns it, report who it is before exiting.
     if let Err(e) = conn
-        .request_name_with_flags(
-            "org.freedesktop.secrets",
-            RequestNameFlags::DoNotQueue.into(),
-        )
+        .request_name_with_flags("org.freedesktop.secrets", RequestNameFlags::DO_NOT_QUEUE)
         .await
     {
         let owner_info = bus_name_owner_info(&conn, "org.freedesktop.secrets").await;
@@ -164,7 +172,7 @@ async fn run() -> Result<()> {
     if let Err(e) = conn
         .request_name_with_flags(
             "org.freedesktop.impl.portal.desktop.rosec",
-            RequestNameFlags::DoNotQueue.into(),
+            RequestNameFlags::DO_NOT_QUEUE,
         )
         .await
     {
@@ -221,7 +229,6 @@ async fn run() -> Result<()> {
     }
 
     wire_provider_callbacks(&state, &ssh_manager, &totp_manager, &fido2_registry);
-    wire_items_changed_callback(&state, &ssh_manager, &totp_manager, &fido2_registry);
 
     // Mount the FUSE filesystems and load any provider already unlocked at
     // startup (e.g. PAM auto-unlock that raced ahead of the callbacks above);
@@ -239,6 +246,54 @@ async fn run() -> Result<()> {
         }
     }
 
+    if let Some(manager) = &ssh_manager {
+        let state = Arc::downgrade(&state);
+        let manager = Arc::clone(manager);
+        let revisions = state.upgrade().map(|s| s.events.subscribe());
+        if let Some(revisions) = revisions {
+            tokio::spawn(rosec_events::run_consumer(revisions, move || {
+                let state = state.clone();
+                let manager = Arc::clone(&manager);
+                async move {
+                    let state = state.upgrade()?;
+                    Some(manager.rebuild(&state.providers_ordered()).await)
+                }
+            }));
+        }
+    }
+
+    if let Some(manager) = &totp_manager {
+        let state = Arc::downgrade(&state);
+        let manager = Arc::clone(manager);
+        let revisions = state.upgrade().map(|s| s.events.subscribe());
+        if let Some(revisions) = revisions {
+            tokio::spawn(rosec_events::run_consumer(revisions, move || {
+                let state = state.clone();
+                let manager = Arc::clone(&manager);
+                async move {
+                    let state = state.upgrade()?;
+                    Some(manager.rebuild(&state.providers_ordered()).await)
+                }
+            }));
+        }
+    }
+
+    if let Some(manager) = &fido2_registry {
+        let state = Arc::downgrade(&state);
+        let manager = Arc::clone(manager);
+        let revisions = state.upgrade().map(|s| s.events.subscribe());
+        if let Some(revisions) = revisions {
+            tokio::spawn(rosec_events::run_consumer(revisions, move || {
+                let state = state.clone();
+                let manager = Arc::clone(&manager);
+                async move {
+                    let state = state.upgrade()?;
+                    Some(manager.rebuild(&state.fido2_providers()).await)
+                }
+            }));
+        }
+    }
+
     // FIDO2 virtual authenticator: connect to the broker, take the device, and
     // serve CTAP2 ceremonies. Retries the broker handshake so the daemon
     // survives the broker being (re)started; each loop returns when the device
@@ -247,9 +302,14 @@ async fn run() -> Result<()> {
         let loop_state = Arc::clone(&state);
         let loop_registry = Arc::clone(fr);
         tokio::spawn(async move {
+            let mut warned_legacy_broker = false;
             loop {
-                fido2_ceremony::run_event_loop(Arc::clone(&loop_state), Arc::clone(&loop_registry))
-                    .await;
+                fido2_ceremony::run_event_loop(
+                    Arc::clone(&loop_state),
+                    Arc::clone(&loop_registry),
+                    &mut warned_legacy_broker,
+                )
+                .await;
                 tokio::time::sleep(std::time::Duration::from_secs(5)).await;
             }
         });
@@ -309,8 +369,9 @@ async fn run() -> Result<()> {
         });
     }
 
-    let cache_rebuild_state = Arc::clone(&state);
-    tokio::spawn(background_sync_loop(cache_rebuild_state));
+    tokio::spawn(background_sync_loop(Arc::clone(&state)));
+    let revisions = state.subscribe_changes();
+    tokio::spawn(inventory_refresh_loop(Arc::clone(&state), revisions));
 
     // Auto-lock policy background task.
     // Reads autolock settings from live_config on every tick so changes to the
@@ -341,7 +402,7 @@ async fn run() -> Result<()> {
 }
 
 /// Background sync loop: periodically checks each unlocked provider for remote
-/// changes, syncs when needed, and rebuilds the item cache as a safety net.
+/// changes and syncs when needed. Inventory reconciliation runs separately.
 ///
 /// **Per-provider scheduling:** Each provider tracks its own last-checked
 /// timestamp.  The loop ticks every [`SYNC_TICK_SECS`] seconds and only
@@ -351,7 +412,9 @@ async fn run() -> Result<()> {
 /// (operating from its offline cache), the effective interval is
 /// `refresh_interval_secs × cache_sync_modifier` (default 0.2, i.e. 5×
 /// more frequent).  Once a sync succeeds and clears the `cached` flag, the
-/// provider reverts to its normal interval on the next tick.
+/// provider reverts to its normal interval on the next tick. Failures also
+/// enforce a shared retry cooldown (30 seconds, doubling to 5 minutes),
+/// including for remote notification nudges.
 ///
 /// Both `refresh_interval_secs` and `cache_sync_modifier` are read from
 /// live config on every tick, so config changes take effect without a restart.
@@ -361,7 +424,6 @@ async fn background_sync_loop(state: Arc<rosec_secret_service::ServiceState>) {
     use std::collections::HashMap;
     use std::time::Instant;
 
-    let mut consecutive_failures = 0u32;
     // Per-provider tracking: last time we checked, and per-provider failure
     // counter for log suppression.
     let mut last_checked: HashMap<String, Instant> = HashMap::new();
@@ -373,8 +435,6 @@ async fn background_sync_loop(state: Arc<rosec_secret_service::ServiceState>) {
         let config = state.live_config();
         let base_interval_secs = config.service.refresh_interval_secs.unwrap_or(60);
         let now = Instant::now();
-
-        let mut did_any_work = false;
 
         for provider in state.providers_ordered() {
             let provider_id = provider.id().to_string();
@@ -433,140 +493,62 @@ async fn background_sync_loop(state: Arc<rosec_secret_service::ServiceState>) {
                 );
             }
 
-            match provider.check_remote_changed().await {
+            // Remote checks and sync share a retry gate with notification
+            // nudges, so neither path can bypass a failed attempt's cooldown.
+            match state.check_and_sync_provider(&provider_id).await {
                 Ok(true) => {
-                    tracing::debug!(provider = %provider_id, "background: remote changed, syncing");
-                    match state.try_sync_provider(&provider_id).await {
-                        Ok(true) => {
-                            tracing::debug!(provider = %provider_id, "background: sync ok");
-                            did_any_work = true;
-                            provider_failures.remove(&provider_id);
-
-                            if status.cached {
-                                tracing::info!(
-                                    provider = %provider_id,
-                                    "provider recovered from cached mode after successful sync"
-                                );
-                            }
-                        }
-                        Ok(false) => {
-                            tracing::debug!(provider = %provider_id, "background: sync skipped (already in progress)");
-                        }
-                        Err(e) => {
-                            if handle_sync_auth_failure(&e, &provider, &provider_id).await {
-                                last_checked.remove(&provider_id);
-                                provider_failures.remove(&provider_id);
-                            } else {
-                                let pf = provider_failures.entry(provider_id.clone()).or_insert(0);
-                                log_background_failure(pf, Some(&provider_id), "sync", &e);
-                            }
-                        }
+                    tracing::debug!(provider = %provider_id, "background: sync ok");
+                    provider_failures.remove(&provider_id);
+                    if status.cached {
+                        tracing::info!(provider = %provider_id,
+                            "provider recovered from cached mode after successful sync");
                     }
                 }
                 Ok(false) => {
-                    tracing::debug!(provider = %provider_id, "background: no remote changes");
-                    provider_failures.remove(&provider_id);
-
-                    // If the provider is cached but probes passed (no remote
-                    // changes is still a successful probe), try syncing anyway
-                    // to refresh from the server and clear cached state.
-                    if status.cached {
-                        tracing::info!(
-                            provider = %provider_id,
-                            "background: provider cached but probes passed, forcing sync to recover"
-                        );
-                        match state.try_sync_provider(&provider_id).await {
-                            Ok(true) => {
-                                tracing::info!(
-                                    provider = %provider_id,
-                                    "provider recovered from cached mode after forced sync"
-                                );
-                                did_any_work = true;
-                                provider_failures.remove(&provider_id);
-                            }
-                            Ok(false) => {
-                                tracing::debug!(
-                                    provider = %provider_id,
-                                    "background: forced sync skipped (already in progress)"
-                                );
-                            }
-                            Err(e) => {
-                                if handle_sync_auth_failure(&e, &provider, &provider_id).await {
-                                    last_checked.remove(&provider_id);
-                                    provider_failures.remove(&provider_id);
-                                } else {
-                                    let pf =
-                                        provider_failures.entry(provider_id.clone()).or_insert(0);
-                                    log_background_failure(
-                                        pf,
-                                        Some(&provider_id),
-                                        "forced sync (cached recovery)",
-                                        &e,
-                                    );
-                                }
-                            }
-                        }
-                    }
+                    tracing::debug!(provider = %provider_id,
+                        "background: sync skipped (unchanged, busy, locked, or retry delayed)");
                 }
                 Err(e) => {
-                    tracing::debug!(provider = %provider_id, error = %e,
-                        "background: remote-changed check failed, skipping sync");
+                    let pf = provider_failures.entry(provider_id.clone()).or_insert(0);
+                    log_background_failure(pf, Some(&provider_id), "check/sync", &e);
                 }
             }
-        }
-
-        // Safety-net rebuild: keep the in-process item cache consistent
-        // even if no per-provider sync ran.
-        if !did_any_work {
-            match state.rebuild_cache().await {
-                Ok(entries) => {
-                    tracing::debug!("background cache rebuild: {} items", entries.len());
-                    consecutive_failures = 0;
-                }
-                Err(err) => {
-                    log_background_failure(&mut consecutive_failures, None, "cache rebuild", &err);
-                }
-            }
-        } else {
-            consecutive_failures = 0;
         }
     }
 }
 
-/// Handle `auth_failed` errors from background sync.
-///
-/// When a sync attempt fails with `auth_failed`, the provider's session is
-/// unrecoverable in the background (the refresh token has expired or been
-/// revoked).  Lock the provider so the next user interaction triggers a
-/// normal unlock prompt — exactly as if it were a fresh start.
-///
-/// Returns `true` if the error was `auth_failed` and the provider was
-/// locked, `false` for all other errors (caller should handle normally).
-async fn handle_sync_auth_failure(
-    error: &zbus::fdo::Error,
-    provider: &Arc<dyn Provider>,
-    provider_id: &str,
+/// Confirmed changes wake reconciliation immediately. Periodic reconciliation
+/// still discovers changes from providers without notifications. Consume wakeups
+/// before refreshing: a concurrent mutation must remain pending for another pass.
+const INVENTORY_RECONCILE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+
+async fn inventory_refresh_loop(
+    state: Arc<rosec_secret_service::ServiceState>,
+    mut revisions: tokio::sync::watch::Receiver<u64>,
+) {
+    let mut failures = 0;
+    loop {
+        if !wait_for_inventory_refresh(&mut revisions, INVENTORY_RECONCILE_INTERVAL).await {
+            return;
+        }
+        match state.refresh_cache().await {
+            Ok(count) => {
+                tracing::debug!("background cache rebuild: {count} items");
+                failures = 0;
+            }
+            Err(err) => log_background_failure(&mut failures, None, "cache rebuild", &err),
+        }
+    }
+}
+
+async fn wait_for_inventory_refresh(
+    revisions: &mut tokio::sync::watch::Receiver<u64>,
+    fallback: std::time::Duration,
 ) -> bool {
-    let err_str = error.to_string();
-    if !err_str.contains("auth_failed") {
-        return false;
+    tokio::select! {
+        result = revisions.changed() => result.is_ok(),
+        () = tokio::time::sleep(fallback) => true,
     }
-
-    tracing::warn!(
-        provider = %provider_id,
-        "background sync failed with auth_failed — session is unrecoverable, \
-         locking provider to trigger re-unlock on next access"
-    );
-
-    if let Err(lock_err) = provider.lock().await {
-        tracing::error!(
-            provider = %provider_id,
-            error = %lock_err,
-            "failed to lock provider after auth_failed"
-        );
-    }
-
-    true
 }
 
 /// Auto-lock policy loop: evaluates idle-timeout and max-unlocked policies for
@@ -750,8 +732,7 @@ async fn find_session_by_pid(system_bus: &zbus::Connection) -> Option<String> {
 
     // GetSessionByPID returns the object path of the session, e.g.
     // /org/freedesktop/login1/session/_33  (where _33 is the encoded session ID)
-    let session_path: zbus::zvariant::OwnedObjectPath =
-        proxy.call("GetSessionByPID", &(pid,)).await.ok()?;
+    let session_path: zbus::OwnedObjectPath = proxy.call("GetSessionByPID", &(pid,)).await.ok()?;
 
     // The session ID is the last path component, with systemd D-Bus encoding
     // reversed (_XX → char).  For the common numeric case this is a no-op.
@@ -784,7 +765,7 @@ async fn find_graphical_sessions(system_bus: &zbus::Connection) -> Vec<(String, 
     };
 
     // ListSessions returns a(susso): (session_id, uid, user_name, seat, object_path)
-    let sessions: Vec<(String, u32, String, String, zbus::zvariant::OwnedObjectPath)> =
+    let sessions: Vec<(String, u32, String, String, zbus::OwnedObjectPath)> =
         match proxy.call("ListSessions", &()).await {
             Ok(s) => s,
             Err(_) => return Vec::new(),
@@ -843,7 +824,7 @@ async fn is_graphical_session(system_bus: &zbus::Connection, obj_path: &str) -> 
     };
     // The User property is (uid, object_path).  We only need the uid.
     let sess_uid: u32 = match proxy
-        .get_property::<(u32, zbus::zvariant::OwnedObjectPath)>("User")
+        .get_property::<(u32, zbus::OwnedObjectPath)>("User")
         .await
     {
         Ok((u, _)) => u,
@@ -946,30 +927,30 @@ async fn logind_watcher(
     // PrepareForSleep — fires before suspend/hibernate (always honoured).
     let sleep_rule = zbus::MatchRule::builder()
         .msg_type(zbus::message::Type::Signal)
-        .interface("org.freedesktop.login1.Manager")?
-        .member("PrepareForSleep")?
-        .path("/org/freedesktop/login1")?
-        .build();
+        .interface("org.freedesktop.login1.Manager")
+        .member("PrepareForSleep")
+        .path("/org/freedesktop/login1")
+        .build()?;
     let mut sleep_stream =
         zbus::MessageStream::for_match_rule(sleep_rule, &system_bus, None).await?;
 
     // SessionRemoved — fires when any session ends (on_logout policy).
     let session_removed_rule = zbus::MatchRule::builder()
         .msg_type(zbus::message::Type::Signal)
-        .interface("org.freedesktop.login1.Manager")?
-        .member("SessionRemoved")?
-        .path("/org/freedesktop/login1")?
-        .build();
+        .interface("org.freedesktop.login1.Manager")
+        .member("SessionRemoved")
+        .path("/org/freedesktop/login1")
+        .build()?;
     let mut session_removed_stream =
         zbus::MessageStream::for_match_rule(session_removed_rule, &system_bus, None).await?;
 
     // SessionNew — fires when a session is created (dynamic tracking).
     let session_new_rule = zbus::MatchRule::builder()
         .msg_type(zbus::message::Type::Signal)
-        .interface("org.freedesktop.login1.Manager")?
-        .member("SessionNew")?
-        .path("/org/freedesktop/login1")?
-        .build();
+        .interface("org.freedesktop.login1.Manager")
+        .member("SessionNew")
+        .path("/org/freedesktop/login1")
+        .build()?;
     let mut session_new_stream =
         zbus::MessageStream::for_match_rule(session_new_rule, &system_bus, None).await?;
 
@@ -978,16 +959,16 @@ async fn logind_watcher(
     // number of per-session streams.
     let lock_rule = zbus::MatchRule::builder()
         .msg_type(zbus::message::Type::Signal)
-        .interface("org.freedesktop.login1.Session")?
-        .member("Lock")?
-        .build();
+        .interface("org.freedesktop.login1.Session")
+        .member("Lock")
+        .build()?;
     let mut lock_stream = zbus::MessageStream::for_match_rule(lock_rule, &system_bus, None).await?;
 
     let unlock_rule = zbus::MatchRule::builder()
         .msg_type(zbus::message::Type::Signal)
-        .interface("org.freedesktop.login1.Session")?
-        .member("Unlock")?
-        .build();
+        .interface("org.freedesktop.login1.Session")
+        .member("Unlock")
+        .build()?;
     let mut unlock_stream =
         zbus::MessageStream::for_match_rule(unlock_rule, &system_bus, None).await?;
 
@@ -1035,7 +1016,7 @@ async fn logind_watcher(
             msg = session_removed_stream.try_next() => {
                 match msg {
                     Ok(Some(msg)) => {
-                        if let Ok(body) = msg.body().deserialize::<(String, zbus::zvariant::OwnedObjectPath)>() {
+                        if let Ok(body) = msg.body().deserialize::<(String, zbus::OwnedObjectPath)>() {
                             let removed_id = &body.0;
                             let removed_path = body.1.to_string();
 
@@ -1091,7 +1072,7 @@ async fn logind_watcher(
                 match msg {
                     Ok(Some(msg)) => {
                         // SessionNew(id: &str, path: OwnedObjectPath)
-                        if let Ok(body) = msg.body().deserialize::<(String, zbus::zvariant::OwnedObjectPath)>() {
+                        if let Ok(body) = msg.body().deserialize::<(String, zbus::OwnedObjectPath)>() {
                             let new_id = &body.0;
                             let new_path = body.1.to_string();
                             if !session_locks.contains_key(&new_path)
@@ -1181,49 +1162,6 @@ async fn logind_watcher(
     }
 }
 
-/// Rebuild the SSH and TOTP key stores on item create/update/delete.
-///
-/// Provider lifecycle callbacks only rebuild on unlock/lock/sync, so without
-/// this an item added while already unlocked stays invisible to `ssh-agent`
-/// until the next lock/unlock or sync. Wired once — the callback reads
-/// `providers_ordered()` at fire time, so it needs no re-wiring on hot-reload.
-fn wire_items_changed_callback(
-    state: &Arc<rosec_secret_service::ServiceState>,
-    ssh_manager: &Option<Arc<ssh::SshManager>>,
-    totp_manager: &Option<Arc<totp::TotpManager>>,
-    fido2_registry: &Option<Arc<fido2::Fido2Registry>>,
-) {
-    let ssh = ssh_manager.clone();
-    let totp = totp_manager.clone();
-    let fido2 = fido2_registry.clone();
-    if ssh.is_none() && totp.is_none() && fido2.is_none() {
-        return;
-    }
-    let cb_state = Arc::clone(state);
-    // The callback fires on zbus's async-io executor; hop onto Tokio to rebuild.
-    let handle = tokio::runtime::Handle::current();
-    state.set_items_changed_callback(Arc::new(move || {
-        let sm = ssh.clone();
-        let tm = totp.clone();
-        let fr = fido2.clone();
-        let s = Arc::clone(&cb_state);
-        handle.spawn(async move {
-            let providers = s.providers_ordered();
-            if let Some(ref sm) = sm {
-                sm.rebuild(&providers).await;
-            }
-            if let Some(ref tm) = tm {
-                tm.rebuild(&providers).await;
-            }
-            // A passkey written while already unlocked (e.g. makeCredential)
-            // must appear immediately, not wait for the next lock/unlock/sync.
-            if let Some(ref fr) = fr {
-                fr.rebuild(&s.fido2_providers()).await;
-            }
-        });
-    }));
-}
-
 /// Register lifecycle and nudge event callbacks on every provider.
 ///
 /// Remote nudge callbacks (sync / lock) are set as fields on
@@ -1243,25 +1181,28 @@ fn wire_provider_callbacks(
 
     for provider in state.providers_ordered() {
         let provider_id = provider.id().to_string();
+        if let Some(sm) = ssh_manager {
+            sm.register_provider(&provider);
+        }
+        if let Some(tm) = totp_manager {
+            tm.register_provider(&provider);
+        }
+        if let Some(fr) = fido2_registry {
+            fr.register_provider(&provider);
+        }
+        let unlocked_provider = Arc::downgrade(&provider);
+        let locked_provider = Arc::downgrade(&provider);
+        let synced_provider = Arc::downgrade(&provider);
+        let providers_for_lock = Arc::clone(state);
 
         let ssh_unlocked = ssh_manager.clone();
-        let ssh_synced = ssh_manager.clone();
         let ssh_locked = ssh_manager.clone();
         let totp_unlocked = totp_manager.clone();
-        let totp_synced = totp_manager.clone();
         let totp_locked = totp_manager.clone();
         let fido2_unlocked = fido2_registry.clone();
-        let fido2_synced = fido2_registry.clone();
         let fido2_locked = fido2_registry.clone();
         let providers_for_unlock = Arc::clone(state);
         let providers_for_sync = Arc::clone(state);
-        let totp_providers_for_unlock = Arc::clone(state);
-        let totp_providers_for_lock = Arc::clone(state);
-        let totp_providers_for_sync = Arc::clone(state);
-        let fido2_providers_for_unlock = Arc::clone(state);
-        let fido2_providers_for_lock = Arc::clone(state);
-        let fido2_providers_for_sync = Arc::clone(state);
-        let locked_id = provider_id.clone();
         let synced_id = provider_id.clone();
         let failed_id = provider_id.clone();
 
@@ -1272,75 +1213,85 @@ fn wire_provider_callbacks(
 
         let callbacks = ProviderCallbacks {
             on_unlocked: Some(Arc::new(move || {
-                let sm = ssh_unlocked.clone();
-                let s = Arc::clone(&providers_for_unlock);
-                let tm = totp_unlocked.clone();
-                let ts = Arc::clone(&totp_providers_for_unlock);
-                let fr = fido2_unlocked.clone();
-                let fs = Arc::clone(&fido2_providers_for_unlock);
-                tokio::spawn(async move {
-                    if let Some(ref sm) = sm {
-                        let providers = s.providers_ordered();
-                        sm.rebuild(&providers).await;
-                    }
-                    if let Some(ref tm) = tm {
-                        let providers = ts.providers_ordered();
-                        tm.rebuild(&providers).await;
-                    }
-                    if let Some(ref fr) = fr {
-                        // Live read of the fido2-capable providers — never a
-                        // snapshot captured at an earlier point.
-                        fr.rebuild(&fs.fido2_providers()).await;
-                    }
-                });
+                let Some(provider) = unlocked_provider.upgrade() else {
+                    return;
+                };
+                if !providers_for_unlock
+                    .provider_by_id(provider.id())
+                    .is_some_and(|current| Arc::ptr_eq(&current, &provider))
+                {
+                    return;
+                }
+                if let Some(sm) = &ssh_unlocked {
+                    sm.activate_provider(&provider);
+                }
+                if let Some(tm) = &totp_unlocked {
+                    tm.activate_provider(&provider);
+                }
+                if let Some(fr) = &fido2_unlocked {
+                    fr.activate_provider(&provider);
+                }
+                providers_for_unlock.events.set_locked_if(
+                    Some(provider.id()),
+                    false,
+                    &[provider.id().to_owned()],
+                    || {
+                        providers_for_unlock
+                            .provider_by_id(provider.id())
+                            .is_some_and(|current| Arc::ptr_eq(&current, &provider))
+                    },
+                );
             })),
             on_locked: Some(Arc::new(move || {
+                let Some(provider) = locked_provider.upgrade() else {
+                    return;
+                };
+                if !providers_for_lock
+                    .provider_by_id(provider.id())
+                    .is_some_and(|current| Arc::ptr_eq(&current, &provider))
+                {
+                    return;
+                }
                 if let Some(ref sm) = ssh_locked {
-                    sm.remove_provider(&locked_id);
+                    sm.remove_provider_instance(&provider);
                 }
                 if let Some(ref tm) = totp_locked {
-                    let tm = tm.clone();
-                    let providers = totp_providers_for_lock.providers_ordered();
-                    tokio::spawn(async move {
-                        tm.rebuild(&providers).await;
-                    });
+                    tm.remove_provider_instance(&provider);
                 }
                 if let Some(ref fr) = fido2_locked {
-                    // Rebuild from live providers; the now-locked one is
-                    // skipped (locked providers contribute nothing), so its
-                    // credentials drop out of the index.
-                    let fr = fr.clone();
-                    let providers = fido2_providers_for_lock.fido2_providers();
-                    tokio::spawn(async move {
-                        fr.rebuild(&providers).await;
-                    });
+                    fr.remove_provider_instance(&provider);
                 }
+                providers_for_lock.events.set_locked_if(
+                    Some(provider.id()),
+                    true,
+                    &[provider.id().to_owned()],
+                    || {
+                        providers_for_lock
+                            .provider_by_id(provider.id())
+                            .is_some_and(|current| Arc::ptr_eq(&current, &provider))
+                    },
+                );
             })),
             on_sync_succeeded: Some(Arc::new(move |changed| {
+                let Some(provider) = synced_provider.upgrade() else {
+                    return;
+                };
+                if !providers_for_sync
+                    .provider_by_id(provider.id())
+                    .is_some_and(|current| Arc::ptr_eq(&current, &provider))
+                {
+                    return;
+                }
                 if !changed {
                     return;
                 }
-                let sm = ssh_synced.clone();
-                let s = Arc::clone(&providers_for_sync);
-                let tm = totp_synced.clone();
-                let ts = Arc::clone(&totp_providers_for_sync);
-                let fr = fido2_synced.clone();
-                let fs = Arc::clone(&fido2_providers_for_sync);
-                let id = synced_id.clone();
-                tokio::spawn(async move {
-                    if let Some(ref sm) = sm {
-                        let providers = s.providers_ordered();
-                        tracing::debug!(provider = %id, "sync changed vault — rebuilding SSH keys");
-                        sm.rebuild(&providers).await;
-                    }
-                    if let Some(ref tm) = tm {
-                        let providers = ts.providers_ordered();
-                        tm.rebuild(&providers).await;
-                    }
-                    if let Some(ref fr) = fr {
-                        fr.rebuild(&fs.fido2_providers()).await;
-                    }
-                });
+                providers_for_sync
+                    .events
+                    .confirm_content_changed_if(&synced_id, || {
+                        providers_for_sync
+                            .provider_by_id(provider.id())
+                            .is_some_and(|current| Arc::ptr_eq(&current, &provider))
+                    });
             })),
             on_sync_failed: Some(Arc::new(move || {
                 tracing::debug!(provider = %failed_id, "sync failed (SSH keys unchanged)");
@@ -1352,7 +1303,7 @@ fn wire_provider_callbacks(
                     match s.try_sync_provider(&id).await {
                         Ok(true) => tracing::debug!(provider = %id, "remote nudge: sync triggered"),
                         Ok(false) => {
-                            tracing::debug!(provider = %id, "remote nudge: sync already in progress")
+                            tracing::debug!(provider = %id, "remote nudge: sync skipped (busy, locked, or retry delayed)")
                         }
                         Err(e) => {
                             tracing::debug!(provider = %id, error = %e, "remote nudge: sync trigger failed")
@@ -1375,6 +1326,7 @@ fn wire_provider_callbacks(
             tracing::warn!(provider = %provider.id(), error = %e, "failed to set event callbacks (lock poisoned)");
         }
     }
+    state.events.wake();
 }
 
 /// Build all configured providers, in order.
@@ -1583,6 +1535,7 @@ async fn config_watcher(
             continue;
         }
 
+        let _reload = state.config_reload.lock().await;
         let new_config = match load_config(&config_path) {
             Ok(c) => c,
             Err(e) => {
@@ -1623,7 +1576,7 @@ async fn config_watcher(
         let new_fingerprints = fingerprint_providers(&new_config);
 
         let config_value = serde_json::to_value(&new_config)?;
-        if config_value == known_config {
+        if config_value == known_config && new_fingerprints == known {
             tracing::debug!("config unchanged, no reload needed");
             continue;
         }
@@ -1641,6 +1594,12 @@ async fn config_watcher(
             &mut plugin_registry,
         )
         .await;
+
+        if let Err(error) = state.reload_collections(&new_config).await {
+            tracing::warn!(%error, "could not reload Secret Service collections; keeping the current collection layout");
+            known = new_fingerprints;
+            continue;
+        }
 
         log_non_provider_section_changes(&state, &new_config).await;
 
@@ -1703,6 +1662,18 @@ async fn reconcile_providers(
         let changed = new_map
             .get(id)
             .is_none_or(|new_fp| known_map.get(id) != Some(new_fp));
+        if changed {
+            // Revoke derived material before awaiting the old instance's lock.
+            if let Some(sm) = ssh_manager {
+                sm.remove_provider(id);
+            }
+            if let Some(tm) = totp_manager {
+                tm.remove_provider(id);
+            }
+            if let Some(fr) = fido2_registry {
+                fr.remove_provider(id);
+            }
+        }
         if changed && state.hotreload_remove_provider(id).await {
             tracing::info!(provider_id = id, "hot-reload: removed provider");
             if let Some(sm) = ssh_manager {
@@ -1810,7 +1781,7 @@ async fn log_non_provider_section_changes(
     if dedup_changed {
         tracing::info!("hot-reload: rebuilding cache for new dedup/ordering config");
         let state2 = Arc::clone(state);
-        if let Err(e) = state2.rebuild_cache().await {
+        if let Err(e) = state2.refresh_cache().await {
             tracing::warn!(error = %e, "hot-reload: cache rebuild failed after dedup config change");
         }
     }
@@ -2186,6 +2157,40 @@ fn load_or_create_device_id() -> String {
 mod tests {
     use rosec_wasm::policy::extract_host_from_url;
 
+    #[tokio::test(start_paused = true)]
+    async fn inventory_refresh_waits_for_change_or_sixty_second_fallback() {
+        let (tx, mut rx) = tokio::sync::watch::channel(0u64);
+        let start = tokio::time::Instant::now();
+        {
+            let wait =
+                super::wait_for_inventory_refresh(&mut rx, super::INVENTORY_RECONCILE_INTERVAL);
+            tokio::pin!(wait);
+            tokio::select! {
+                _ = &mut wait => panic!("unchanged inventory refreshed on the old five-second cadence"),
+                () = tokio::time::sleep(std::time::Duration::from_secs(59)) => {}
+            }
+            assert!(wait.await);
+            assert_eq!(start.elapsed(), std::time::Duration::from_secs(60));
+        }
+        tx.send_replace(1);
+        let start = tokio::time::Instant::now();
+        assert!(
+            super::wait_for_inventory_refresh(&mut rx, super::INVENTORY_RECONCILE_INTERVAL).await
+        );
+        assert!(start.elapsed().is_zero());
+        // A change arriving during a refresh remains pending, even if watch coalesces it.
+        tx.send_replace(2);
+        tx.send_replace(3);
+        assert!(
+            super::wait_for_inventory_refresh(&mut rx, super::INVENTORY_RECONCILE_INTERVAL).await
+        );
+        assert_eq!(*rx.borrow(), 3);
+        drop(tx);
+        assert!(
+            !super::wait_for_inventory_refresh(&mut rx, super::INVENTORY_RECONCILE_INTERVAL).await
+        );
+    }
+
     #[test]
     fn extract_host_from_base_url() {
         assert_eq!(
@@ -2242,5 +2247,68 @@ mod tests {
             }
         }
         assert!(super::load_config(&main).unwrap().service.ssh_fuse);
+    }
+}
+
+#[cfg(test)]
+mod consumer_wiring_tests {
+    use super::*;
+    #[tokio::test]
+    async fn callbacks_publish_confirmed_results_and_revoke_without_waiting_for_worker() {
+        let provider = Arc::new(fido2::tests::DelayedProvider {
+            locked: false.into(),
+            callbacks: Default::default(),
+            entered: Default::default(),
+            release: Default::default(),
+        });
+        let source: Arc<dyn Provider> = provider.clone();
+        let state = Arc::new(rosec_secret_service::ServiceState::new(
+            vec![source.clone()],
+            Arc::new(rosec_core::router::Router::new(
+                rosec_core::router::RouterConfig {
+                    dedup_strategy: rosec_core::DedupStrategy::Newest,
+                    dedup_time_fallback: rosec_core::DedupTimeFallback::Created,
+                },
+            )),
+            Arc::new(rosec_secret_service::session::SessionManager::new()),
+            zbus::Connection::session().await.unwrap(),
+            tokio::runtime::Handle::current(),
+        ));
+        let registry = Arc::new(fido2::Fido2Registry::new());
+        wire_provider_callbacks(&state, &None, &None, &Some(registry.clone()));
+        let sync = provider
+            .callbacks
+            .lock()
+            .unwrap()
+            .on_sync_succeeded
+            .clone()
+            .unwrap();
+        let before = state.change_snapshot().0;
+        sync(false);
+        assert_eq!(state.change_snapshot().0, before);
+        sync(true);
+        assert!(state.change_snapshot().0 > before);
+        let task = {
+            let state = state.clone();
+            let registry = registry.clone();
+            tokio::spawn(async move {
+                registry.rebuild(&state.fido2_providers()).await;
+            })
+        };
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            provider.entered.notified(),
+        )
+        .await
+        .unwrap();
+        source.lock().await.unwrap();
+        assert!(registry.find("example.com", &[]).is_empty());
+        provider.release.notify_one();
+        task.await.unwrap();
+        assert!(registry.find("example.com", &[]).is_empty());
+        state.hotreload_remove_provider("local").await;
+        let before = state.change_snapshot().0;
+        sync(true); // A retired provider callback cannot publish new state.
+        assert_eq!(state.change_snapshot().0, before);
     }
 }

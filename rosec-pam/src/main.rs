@@ -32,7 +32,12 @@ use std::os::unix::io::FromRawFd as _;
 use anyhow::{Context as _, Result, anyhow, bail};
 use zeroize::Zeroizing;
 
+mod daemon_identity;
+mod identity_service;
+mod pam_verifier;
 mod sandbox;
+
+use daemon_identity::daemon_proxy;
 
 /// Exit codes for pam_exec. PAM_SUCCESS = 0, PAM_IGNORE = 25.
 /// We use PAM_SUCCESS on success and PAM_IGNORE on any failure so that
@@ -104,6 +109,14 @@ fn main() -> ! {
     // under inherited PAM-context RLIMIT_MEMLOCK. See harden_no_memlock docs.
     rosec_core::sandbox::harden_no_memlock();
 
+    if std::env::args().nth(1).as_deref() == Some("--identity-service") {
+        if let Err(error) = identity_service::run() {
+            eprintln!("rosec PAM identity service: {error:#}");
+            std::process::exit(1);
+        }
+        std::process::exit(0);
+    }
+
     if std::env::args().any(|a| a == "--version" || a == "-V") {
         eprintln!(
             "rosec-pam-unlock {} ({})",
@@ -139,6 +152,12 @@ fn main() -> ! {
             // debugging a 3 AM incident has the actual root cause and not
             // a stripped Result<_, ()>. PAM_IGNORE keeps the optional
             // module non-blocking — login is never gated on this helper.
+            if e.is::<identity_service::VerificationFailure>() {
+                syslog_log(
+                    libc::LOG_WARNING,
+                    "Could not verify rosecd for PAM credential delivery. Check the daemon installation and PAM verifier.",
+                );
+            }
             debug_log(&format!("{label} exiting PAM_IGNORE: {e:#}"));
             PAM_IGNORE
         }
@@ -293,11 +312,11 @@ fn read_password_from_stdin() -> Result<Zeroizing<Vec<u8>>> {
 }
 
 /// Create a pipe, write `data` to the write end, close it, and return the
-/// read end as a `zvariant::OwnedFd` suitable for D-Bus fd-passing.
+/// read end as a `zbus::OwnedFd` suitable for D-Bus fd-passing.
 ///
 /// The password travels through kernel pipe buffers only — never through
 /// the D-Bus message payload.
-fn make_password_pipe(data: &[u8]) -> Result<zvariant::OwnedFd> {
+fn make_password_pipe(data: &[u8]) -> Result<zbus::OwnedFd> {
     let mut fds = [0_i32; 2];
 
     // SAFETY: pipe() writes exactly two fds into the array.
@@ -325,7 +344,7 @@ fn make_password_pipe(data: &[u8]) -> Result<zvariant::OwnedFd> {
     // Wrap the read end in OwnedFd for D-Bus fd-passing.
     // SAFETY: read_fd is a valid fd from pipe(); OwnedFd takes ownership.
     let owned: std::os::fd::OwnedFd = unsafe { std::os::fd::OwnedFd::from_raw_fd(read_fd) };
-    Ok(zvariant::OwnedFd::from(owned))
+    Ok(zbus::OwnedFd::from(owned))
 }
 
 /// Connect to the D-Bus session bus and attempt to unlock all locked vaults.
@@ -354,8 +373,7 @@ async fn pam_connect() -> Result<zbus::Connection> {
         if std::path::Path::new(&socket).exists() {
             let addr = format!("unix:path={socket}");
             debug_log(&format!("trying private bus at {addr}"));
-            let builder = zbus::connection::Builder::address(&*addr)
-                .with_context(|| format!("parse private bus address {addr}"))?;
+            let builder = zbus::connection::Builder::address(&*addr);
             return builder
                 .build()
                 .await
@@ -373,7 +391,7 @@ const CONNECT_RETRY_DELAYS_MS: &[u64] = &[
     250, 1000, 1000, 1000, 1000, 1000,
 ];
 
-async fn connect_and_wait_for_daemon() -> Result<zbus::Connection> {
+async fn connect_and_wait_for_daemon() -> Result<zbus::Proxy<'static>> {
     let mut attempt: usize = 0;
     loop {
         attempt += 1;
@@ -402,34 +420,19 @@ async fn connect_and_wait_for_daemon() -> Result<zbus::Connection> {
     }
 }
 
-async fn probe_once() -> Result<zbus::Connection> {
-    let conn = pam_connect().await?;
-    let proxy = zbus::Proxy::new(
-        &conn,
-        "org.freedesktop.secrets",
-        "/org/rosec/Daemon",
-        "org.rosec.Daemon",
-    )
-    .await
-    .context("create org.rosec.Daemon proxy")?;
+async fn probe_once() -> Result<zbus::Proxy<'static>> {
+    let proxy = daemon_proxy(pam_connect().await?)
+        .await
+        .context(identity_service::VerificationFailure)?;
     let _: Vec<ProviderEntry> = proxy
         .call("ProviderList", &())
         .await
         .context("ProviderList probe")?;
-    Ok(conn)
+    Ok(proxy)
 }
 
 async fn unlock_vaults_async(password: &[u8]) -> Result<()> {
-    let conn = connect_and_wait_for_daemon().await?;
-
-    let proxy = zbus::Proxy::new(
-        &conn,
-        "org.freedesktop.secrets",
-        "/org/rosec/Daemon",
-        "org.rosec.Daemon",
-    )
-    .await
-    .context("create org.rosec.Daemon proxy")?;
+    let proxy = connect_and_wait_for_daemon().await?;
 
     debug_log("calling ProviderList");
     let providers: Vec<ProviderEntry> = proxy
@@ -572,16 +575,9 @@ fn change_vault_passwords(old_password: &[u8], new_password: &[u8]) -> Result<()
 }
 
 async fn change_vault_passwords_async(old_password: &[u8], new_password: &[u8]) -> Result<()> {
-    let conn = pam_connect().await?;
-
-    let proxy = zbus::Proxy::new(
-        &conn,
-        "org.freedesktop.secrets",
-        "/org/rosec/Daemon",
-        "org.rosec.Daemon",
-    )
-    .await
-    .context("create org.rosec.Daemon proxy")?;
+    let proxy = daemon_proxy(pam_connect().await?)
+        .await
+        .context(identity_service::VerificationFailure)?;
 
     debug_log("calling ProviderList");
     let providers: Vec<ProviderEntry> = proxy

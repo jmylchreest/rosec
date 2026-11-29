@@ -95,6 +95,7 @@ impl ApiClient {
             .map_err(|e| BitwardenError::Http(format!("prelogin request: {e}")))?;
 
         let status = resp.status_code();
+        check_http_status(status)?;
         if !(200..300).contains(&status) {
             let text = resp.body();
             let text_str = String::from_utf8_lossy(&text);
@@ -153,12 +154,15 @@ impl ApiClient {
         params.push(("password", password_hash_b64.to_string()));
 
         if let Some(tf) = two_factor {
-            params.push(("twoFactorToken", tf.token));
+            params.push(("twoFactorToken", tf.token.to_string()));
             params.push(("twoFactorProvider", tf.provider.to_string()));
-            params.push(("twoFactorRemember", "0".to_string()));
+            params.push((
+                "twoFactorRemember",
+                if tf.remember { "1" } else { "0" }.to_string(),
+            ));
         }
 
-        let mut form_body = url_encode_form(&params);
+        let mut form_body = Zeroizing::new(url_encode_form(&params));
         // Zeroize sensitive params before proceeding.
         for (_, v) in &mut params {
             v.zeroize();
@@ -178,11 +182,13 @@ impl ApiClient {
         form_body.zeroize();
 
         let status = resp.status_code();
-        let body = resp.body();
-        let body_str = String::from_utf8_lossy(&body);
+        check_http_status(status)?;
+        let body = Zeroizing::new(resp.body());
+        let body_str = std::str::from_utf8(&body)
+            .map_err(|_| BitwardenError::Api("invalid login response encoding".into()))?;
 
         if !(200..300).contains(&status) {
-            if let Ok(err_resp) = serde_json::from_str::<LoginErrorResponse>(&body_str) {
+            if let Ok(err_resp) = serde_json::from_str::<LoginErrorResponse>(body_str) {
                 // Device not registered
                 if err_resp.error.as_deref() == Some("device_error") {
                     return Err(BitwardenError::DeviceVerificationRequired);
@@ -210,12 +216,10 @@ impl ApiClient {
                     });
                 }
             }
-            return Err(BitwardenError::Auth(format!(
-                "login failed ({status}): {body_str}"
-            )));
+            return Err(BitwardenError::Auth(format!("login failed ({status})")));
         }
 
-        let login: LoginResponse = serde_json::from_str(&body_str)
+        let login: LoginResponse = serde_json::from_str(body_str)
             .map_err(|e| BitwardenError::Api(format!("login response parse: {e}")))?;
 
         extism_pdk::debug!("login successful");
@@ -267,6 +271,7 @@ impl ApiClient {
         form_body.zeroize();
 
         let status = resp.status_code();
+        check_http_status(status)?;
         if !(200..300).contains(&status) {
             let body = resp.body();
             let body_str = String::from_utf8_lossy(&body);
@@ -309,12 +314,9 @@ impl ApiClient {
         form_body.zeroize();
 
         let status = resp.status_code();
+        check_http_status(status)?;
         if !(200..300).contains(&status) {
-            let body = resp.body();
-            let body_str = String::from_utf8_lossy(&body);
-            return Err(BitwardenError::Auth(format!(
-                "token refresh failed ({status}): {body_str}"
-            )));
+            return Err(refresh_error(status, &resp.body()));
         }
 
         let refresh: RefreshResponse = serde_json::from_slice(&resp.body())
@@ -342,6 +344,7 @@ impl ApiClient {
             .map_err(|e| BitwardenError::Http(format!("sync request: {e}")))?;
 
         let status = resp.status_code();
+        check_http_status(status)?;
         if status == 401 {
             return Err(BitwardenError::Auth("access token expired".to_string()));
         }
@@ -367,6 +370,32 @@ impl ApiClient {
         );
 
         Ok(sync)
+    }
+}
+
+// The host uses status zero when no complete response was received. Temporary
+// HTTP failures must not be mistaken for rejected credentials during login or
+// refresh, since AuthFailed causes the daemon to lock the provider.
+fn check_http_status(status: u16) -> Result<(), BitwardenError> {
+    match status {
+        0 | 408 | 429 | 500..=599 => Err(BitwardenError::Http(format!(
+            "server unavailable (status {status})"
+        ))),
+        _ => Ok(()),
+    }
+}
+
+fn refresh_error(status: u16, body: &[u8]) -> BitwardenError {
+    // Only a structured rejection of this grant establishes that the refresh
+    // credential is unusable. Proxy errors and unexpected responses do not.
+    let rejected = matches!(status, 400 | 401 | 403)
+        && serde_json::from_slice::<LoginErrorResponse>(body)
+            .is_ok_and(|error| error.error.as_deref() == Some("invalid_grant"));
+    let message = format!("token refresh failed ({status})");
+    if rejected {
+        BitwardenError::Auth(message)
+    } else {
+        BitwardenError::Api(message)
     }
 }
 
@@ -420,8 +449,9 @@ struct PreloginResponse {
 /// Two-factor authentication submission.
 #[derive(Clone)]
 pub struct TwoFactorSubmission {
-    pub token: String,
+    pub token: Zeroizing<String>,
     pub provider: u8,
+    pub remember: bool,
 }
 
 impl std::fmt::Debug for TwoFactorSubmission {
@@ -454,6 +484,13 @@ where
 /// Login response — tokens and the protected vault key are all sensitive.
 #[derive(Deserialize)]
 pub struct LoginResponse {
+    #[serde(
+        default,
+        rename = "TwoFactorToken",
+        alias = "twoFactorToken",
+        deserialize_with = "deser_opt_zeroizing_string"
+    )]
+    pub two_factor_token: Option<Zeroizing<String>>,
     #[serde(deserialize_with = "deser_zeroizing_string")]
     pub access_token: Zeroizing<String>,
     #[serde(default, deserialize_with = "deser_opt_zeroizing_string")]
@@ -765,7 +802,40 @@ pub struct SyncField {
 
 #[cfg(test)]
 mod tests {
-    use super::LoginErrorResponse;
+    use super::{LoginErrorResponse, LoginResponse, check_http_status, refresh_error};
+
+    #[test]
+    fn temporary_http_failures_are_unavailable() {
+        for status in [0, 408, 429, 500, 502, 503, 504] {
+            let error = check_http_status(status).unwrap_err();
+            assert!(matches!(
+                error.to_error_kind(),
+                crate::protocol::ErrorKind::Unavailable
+            ));
+        }
+    }
+
+    #[test]
+    fn refresh_requires_confirmed_grant_rejection_to_fail_authentication() {
+        let error = refresh_error(400, br#"{"error":"invalid_grant"}"#);
+        assert!(matches!(
+            error.to_error_kind(),
+            crate::protocol::ErrorKind::AuthFailed
+        ));
+        for (status, body) in [
+            (400, "not JSON"),
+            (400, r#"{"error":"invalid_client"}"#),
+            (403, "proxy rejection"),
+            (404, r#"{"error":"invalid_grant"}"#),
+        ] {
+            let error = refresh_error(status, body.as_bytes());
+            assert!(matches!(
+                error.to_error_kind(),
+                crate::protocol::ErrorKind::Other
+            ));
+            assert!(!error.to_string().contains(body));
+        }
+    }
 
     /// Bitwarden SaaS returns provider codes as JSON strings: `["0","7","3"]`.
     #[test]
@@ -941,5 +1011,22 @@ mod tests {
             .and_then(|v| v.get("Email"))
             .and_then(|v| v.as_str());
         assert_eq!(email, None);
+    }
+    #[test]
+    fn remember_response_accepts_server_casing_and_redacts_secrets() {
+        for field in ["TwoFactorToken", "twoFactorToken"] {
+            let payload =
+                format!(r#"{{"access_token":"access-secret","{field}":"remember-secret"}}"#);
+            let response: LoginResponse = serde_json::from_str(&payload).unwrap();
+            assert_eq!(
+                response.two_factor_token.as_ref().unwrap().as_str(),
+                "remember-secret"
+            );
+            let debug = format!("{response:?}");
+            assert!(!debug.contains("remember-secret"));
+            assert!(!debug.contains("access-secret"));
+        }
+        let response: LoginResponse = serde_json::from_str(r#"{"access_token":"access"}"#).unwrap();
+        assert!(response.two_factor_token.is_none());
     }
 }
