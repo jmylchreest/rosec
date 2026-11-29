@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::os::fd::AsRawFd as _;
 use std::os::unix::process::CommandExt as _;
 use std::process::{Child, ExitStatus};
 use std::sync::{Arc, RwLock};
@@ -52,6 +53,23 @@ fn wait_with_timeout(child: &mut Child) -> std::io::Result<ExitStatus> {
             ))
         }
     }
+}
+
+#[cfg(unix)]
+fn start_response_readers(
+    child: &mut Child,
+    private_reader: std::os::unix::net::UnixStream,
+) -> std::io::Result<rosec_core::prompt::PromptResponseReaders> {
+    let stdout = child.stdout.take().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "prompt stdout pipe is required for transport compatibility",
+        )
+    })?;
+    Ok(rosec_core::prompt::read_response_channels(
+        private_reader,
+        stdout,
+    ))
 }
 
 use rosec_core::changes::{ChangesSince, Inventory, RefreshOutcome};
@@ -1186,6 +1204,18 @@ impl ServiceState {
             );
 
             let mut cmd = std::process::Command::new(&program);
+            let builtin_prompt = matches!(prompt_cfg.backend.as_str(), "builtin" | "");
+            let mut response_channel =
+                if builtin_prompt {
+                    Some(rosec_core::prompt::response_socket_pair().map_err(|e| {
+                        FdoError::Failed(format!("private prompt channel failed: {e}"))
+                    })?)
+                } else {
+                    None
+                };
+            if let Some((_, child_response)) = &response_channel {
+                rosec_core::prompt::attach_response_fd(&mut cmd, child_response.as_raw_fd());
+            }
             // SAFETY: pre_exec runs after fork() in the child process.
             // setsid() is async-signal-safe and has no preconditions.
             // Detach from the calling terminal so Ctrl+C in the user's
@@ -1221,6 +1251,15 @@ impl ServiceState {
 
             match cmd.spawn() {
                 Ok(mut child) => {
+                    let response_readers =
+                        if let Some((reader, child_response)) = response_channel.take() {
+                            drop(child_response);
+                            Some(start_response_readers(&mut child, reader).map_err(|e| {
+                                FdoError::Failed(format!("prompt response readers failed: {e}"))
+                            })?)
+                        } else {
+                            None
+                        };
                     let pid = child.id();
                     if !self.set_prompt_pid(&prompt_path, pid) {
                         let _ = child.kill();
@@ -1236,18 +1275,21 @@ impl ServiceState {
                         // stdin dropped here → EOF sent to child
                     }
 
-                    // Read one line of JSON from stdout ({"field_id": "value"}).
-                    let response_line = {
+                    // Drain built-in transport versions concurrently. An old
+                    // helper ignores the descriptor and replies on stdout.
+                    let response_line = if response_readers.is_none() {
                         let stdout = child.stdout.take().ok_or_else(|| {
-                            FdoError::Failed("rosec-prompt: no stdout pipe".to_string())
+                            FdoError::Failed("prompt backend: no stdout pipe".to_string())
                         })?;
                         let mut reader = std::io::BufReader::new(stdout);
                         let mut line = Zeroizing::new(String::new());
                         reader.read_line(&mut line).map_err(|e| {
-                            FdoError::Failed(format!("rosec-prompt read error: {e}"))
+                            FdoError::Failed(format!("prompt response read error: {e}"))
                         })?;
                         drop(reader);
-                        line
+                        Some(line)
+                    } else {
+                        None
                     };
 
                     let status = wait_with_timeout(&mut child);
@@ -1259,10 +1301,25 @@ impl ServiceState {
                         return Err(FdoError::Failed("prompt cancelled".to_string()));
                     }
 
-                    let mut map: HashMap<String, String> =
-                        serde_json::from_str(response_line.trim()).map_err(|e| {
-                            FdoError::Failed(format!("rosec-prompt JSON parse: {e}"))
+                    let mut map: HashMap<String, Zeroizing<String>> = if let Some(readers) =
+                        response_readers
+                    {
+                        let response = readers.read().map_err(|e| {
+                            FdoError::Failed(format!("rosec-prompt response read: {e}"))
                         })?;
+                        serde_json::from_slice(&response).map_err(|e| {
+                            FdoError::Failed(format!("rosec-prompt JSON parse: {e}"))
+                        })?
+                    } else {
+                        serde_json::from_str(
+                            response_line
+                                .as_ref()
+                                .map(|line| line.as_str())
+                                .unwrap_or_default()
+                                .trim(),
+                        )
+                        .map_err(|e| FdoError::Failed(format!("rosec-prompt JSON parse: {e}")))?
+                    };
 
                     // Each provider declares its own password field id; look
                     // it up on the provider so we know which key to extract.
@@ -1271,19 +1328,12 @@ impl ServiceState {
                     })?;
                     let pw_id = provider.password_field().id.to_string();
 
-                    // Move the password out (avoiding a clone) then immediately
-                    // zeroize all remaining map values so no plain-String secrets
-                    // linger.
+                    // Move the password out (avoiding a clone); every parsed
+                    // field value is zeroizing from the moment it is decoded.
                     let raw_pw = map.remove(&pw_id);
-                    for v in map.values_mut() {
-                        zeroize::Zeroize::zeroize(v);
-                    }
-                    let password = raw_pw
-                        .filter(|v| !v.is_empty())
-                        .map(Zeroizing::new)
-                        .ok_or_else(|| {
-                            FdoError::Failed("password field empty or missing".to_string())
-                        })?;
+                    let password = raw_pw.filter(|v| !v.is_empty()).ok_or_else(|| {
+                        FdoError::Failed("password field empty or missing".to_string())
+                    })?;
 
                     return Ok(password);
                 }
@@ -1383,6 +1433,18 @@ impl ServiceState {
         let json = build_prompt_fields_json(title, message, fields_json, &prompt_cfg, caller);
 
         let mut cmd = std::process::Command::new(&program);
+        let builtin_prompt = matches!(prompt_cfg.backend.as_str(), "builtin" | "");
+        let mut response_channel = if builtin_prompt {
+            Some(
+                rosec_core::prompt::response_socket_pair()
+                    .map_err(|e| FdoError::Failed(format!("private prompt channel failed: {e}")))?,
+            )
+        } else {
+            None
+        };
+        if let Some((_, child_response)) = &response_channel {
+            rosec_core::prompt::attach_response_fd(&mut cmd, child_response.as_raw_fd());
+        }
         // SAFETY: pre_exec runs after fork() in the child process.
         // setsid() is async-signal-safe and has no preconditions.
         unsafe {
@@ -1414,6 +1476,15 @@ impl ServiceState {
         let mut child = cmd
             .spawn()
             .map_err(|e| FdoError::Failed(format!("rosec-prompt failed to launch: {e}")))?;
+        let response_readers =
+            if let Some((reader, child_response)) = response_channel.take() {
+                drop(child_response);
+                Some(start_response_readers(&mut child, reader).map_err(|e| {
+                    FdoError::Failed(format!("prompt response readers failed: {e}"))
+                })?)
+            } else {
+                None
+            };
 
         let pid = child.id();
         let prompt_path_owned = prompt_path.to_string();
@@ -1431,18 +1502,20 @@ impl ServiceState {
                 .map_err(|e| FdoError::Failed(format!("rosec-prompt stdin write: {e}")))?;
         }
 
-        let response_line = {
+        let response_line = if response_readers.is_none() {
             let stdout = child
                 .stdout
                 .take()
-                .ok_or_else(|| FdoError::Failed("rosec-prompt: no stdout pipe".to_string()))?;
+                .ok_or_else(|| FdoError::Failed("prompt backend: no stdout pipe".to_string()))?;
             let mut reader = std::io::BufReader::new(stdout);
             let mut line = Zeroizing::new(String::new());
             reader
                 .read_line(&mut line)
                 .map_err(|e| FdoError::Failed(format!("rosec-prompt read error: {e}")))?;
             drop(reader);
-            line
+            Some(line)
+        } else {
+            None
         };
 
         let status = wait_with_timeout(&mut child);
@@ -1453,13 +1526,22 @@ impl ServiceState {
             return Err(FdoError::Failed("prompt cancelled".to_string()));
         }
 
-        let raw_map: HashMap<String, String> = serde_json::from_str(response_line.trim())
-            .map_err(|e| FdoError::Failed(format!("rosec-prompt JSON parse: {e}")))?;
-
-        let mut result = HashMap::with_capacity(raw_map.len());
-        for (k, v) in raw_map {
-            result.insert(k, Zeroizing::new(v));
-        }
+        let result: HashMap<String, Zeroizing<String>> = if let Some(readers) = response_readers {
+            let response = readers
+                .read()
+                .map_err(|e| FdoError::Failed(format!("rosec-prompt response read: {e}")))?;
+            serde_json::from_slice(&response)
+                .map_err(|e| FdoError::Failed(format!("rosec-prompt JSON parse: {e}")))?
+        } else {
+            serde_json::from_str(
+                response_line
+                    .as_ref()
+                    .map(|line| line.as_str())
+                    .unwrap_or_default()
+                    .trim(),
+            )
+            .map_err(|e| FdoError::Failed(format!("rosec-prompt JSON parse: {e}")))?
+        };
 
         Ok(result)
     }

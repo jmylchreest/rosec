@@ -20,6 +20,7 @@ rosec-wasm = { path = "../rosec-wasm" }
 zeroize = { workspace = true }
 sha2 = { workspace = true }
 serde_json = { workspace = true }
+serde = { workspace = true }
 toml = { workspace = true }
 tempfile = { workspace = true }
 ssh-key = { workspace = true }

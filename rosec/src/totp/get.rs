@@ -2,6 +2,7 @@
 
 use anyhow::{Result, bail};
 use zbus::Connection;
+use zeroize::Zeroizing;
 
 use crate::cli::TotpGetArgs;
 use crate::{conn, preemptive_sync, resolve_item_path, trigger_unlock, try_lazy_unlock};
@@ -12,7 +13,6 @@ pub async fn run(args: TotpGetArgs) -> Result<()> {
     if args.sync && args.no_unlock {
         bail!("--sync and --no-unlock are mutually exclusive");
     }
-
     let conn = conn().await?;
 
     if args.sync {
@@ -73,9 +73,10 @@ async fn totp_inner(conn: &Connection, path: &str, use_stdout: bool) -> Result<(
     let (code, remaining): (String, u32) = secrets_proxy
         .call("GetTotpCode", &(&item_obj_path,))
         .await?;
+    let code = Zeroizing::new(code);
 
     if use_stdout || !has_display() {
-        use std::io::Write;
+        use std::io::Write as _;
         let stdout = std::io::stdout();
         let mut out = stdout.lock();
         out.write_all(code.as_bytes())?;
@@ -101,39 +102,58 @@ async fn totp_inner(conn: &Connection, path: &str, use_stdout: bool) -> Result<(
         .unwrap_or_else(|_| "TOTP".to_string());
 
     // Fetch the raw TOTP seed so the prompter can regenerate codes on expiry.
-    let seed: Option<zeroize::Zeroizing<String>> = secrets_proxy
+    let seed: Option<Zeroizing<String>> = secrets_proxy
         .call("GetSecretAttribute", &(&item_obj_path, "totp"))
         .await
         .ok()
         .map(|bytes: Vec<u8>| {
-            zeroize::Zeroizing::new(String::from_utf8_lossy(&bytes).into_owned())
+            let bytes = Zeroizing::new(bytes);
+            Zeroizing::new(String::from_utf8_lossy(&bytes).into_owned())
         });
 
-    let json = serde_json::json!({
-        "title": format!("TOTP — {label}"),
-        "totp_display": {
-            "code": code,
-            "remaining": remaining,
-            "period": seed.as_deref()
+    #[derive(serde::Serialize)]
+    struct TotpDisplay<'a> {
+        code: &'a str,
+        remaining: u32,
+        period: u64,
+        seed: Option<&'a str>,
+    }
+    #[derive(serde::Serialize)]
+    struct TotpRequest<'a> {
+        title: String,
+        totp_display: TotpDisplay<'a>,
+    }
+    let request = TotpRequest {
+        title: format!("TOTP — {label}"),
+        totp_display: TotpDisplay {
+            code: &code,
+            remaining,
+            period: seed
+                .as_deref()
                 .and_then(|s| rosec_core::totp::parse_totp_input(s.as_bytes()).ok())
                 .map(|p| p.period)
                 .unwrap_or(30),
-            "seed": seed.as_deref(),
-        }
-    });
+            seed: seed.as_deref().map(|value| value.as_str()),
+        },
+    };
+    let json = Zeroizing::new(serde_json::to_string(&request)?);
 
+    use std::os::fd::AsRawFd as _;
+    let (_response_reader, child_response) = rosec_core::prompt::response_socket_pair()?;
     let mut cmd = std::process::Command::new(&prompt_bin);
+    rosec_core::prompt::attach_response_fd(&mut cmd, child_response.as_raw_fd());
     cmd.stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::inherit());
 
     let mut child = cmd
         .spawn()
         .map_err(|e| anyhow::anyhow!("failed to launch rosec-prompt: {e}"))?;
+    drop(child_response);
 
     if let Some(mut stdin) = child.stdin.take() {
         use std::io::Write;
-        let _ = stdin.write_all(json.to_string().as_bytes());
+        let _ = stdin.write_all(json.as_bytes());
     }
 
     let _ = child.wait();

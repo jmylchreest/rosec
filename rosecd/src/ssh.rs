@@ -458,7 +458,26 @@ pub fn build_confirm_callback(
                 "theme": theme_json,
             });
 
+            let builtin_prompt = matches!(cfg.backend.as_str(), "builtin" | "");
+            let mut response_channel = if builtin_prompt {
+                match rosec_core::prompt::response_socket_pair() {
+                    Ok(channel) => Some(channel),
+                    Err(e) => {
+                        warn!(error = %e, "private prompt response channel failed, denying sign");
+                        return false;
+                    }
+                }
+            } else {
+                None
+            };
             let mut cmd = tokio::process::Command::new(&program);
+            if let Some((_, child_response)) = &response_channel {
+                use std::os::fd::AsRawFd as _;
+                rosec_core::prompt::attach_response_fd(
+                    cmd.as_std_mut(),
+                    child_response.as_raw_fd(),
+                );
+            }
             // SAFETY: pre_exec runs after fork() in the child process.
             // setsid() is async-signal-safe and has no preconditions.
             unsafe {
@@ -468,7 +487,11 @@ pub fn build_confirm_callback(
                 });
             }
             cmd.stdin(std::process::Stdio::piped())
-                .stdout(std::process::Stdio::piped())
+                .stdout(if builtin_prompt {
+                    std::process::Stdio::null()
+                } else {
+                    std::process::Stdio::piped()
+                })
                 .stderr(std::process::Stdio::inherit())
                 .kill_on_drop(true);
 
@@ -493,6 +516,10 @@ pub fn build_confirm_callback(
                     return false;
                 }
             };
+            let _response_reader = response_channel.take().map(|(reader, child_response)| {
+                drop(child_response);
+                reader
+            });
 
             if let Some(mut stdin) = child.stdin.take() {
                 use tokio::io::AsyncWriteExt as _;

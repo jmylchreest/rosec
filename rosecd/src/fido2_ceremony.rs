@@ -141,6 +141,7 @@ fn random_credential_id() -> Vec<u8> {
 /// the selection list for several. Both count as user presence + verification.
 pub struct PromptGesture {
     prompt: String,
+    private_response: bool,
     sandbox: SandboxConfig,
     theme: serde_json::Value,
 }
@@ -153,14 +154,15 @@ impl PromptGesture {
         let prompt = crate::ssh::resolve_prompt_binary_for(cfg)?;
         Some(Self {
             prompt,
+            private_response: matches!(cfg.backend.as_str(), "builtin" | ""),
             sandbox,
             theme: serde_json::to_value(&cfg.theme).unwrap_or_default(),
         })
     }
 
-    /// Spawn rosec-prompt with `request` JSON, returning its stdout on a
-    /// success exit (`0`), or `None` on denial / failure / timeout.
-    async fn run(&self, request: serde_json::Value) -> Option<String> {
+    /// Spawn rosec-prompt with `request` JSON, returning its private response
+    /// on a success exit (`0`), or `None` on denial / failure / timeout.
+    async fn run(&self, request: serde_json::Value) -> Option<zeroize::Zeroizing<String>> {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
         let has_display =
@@ -171,7 +173,18 @@ impl PromptGesture {
             return None;
         }
 
+        use std::io::Read as _;
+        use std::os::fd::AsRawFd as _;
+
+        let mut response_channel = if self.private_response {
+            Some(rosec_core::prompt::response_socket_pair().ok()?)
+        } else {
+            None
+        };
         let mut cmd = tokio::process::Command::new(&self.prompt);
+        if let Some((_, child_response)) = &response_channel {
+            rosec_core::prompt::attach_response_fd(cmd.as_std_mut(), child_response.as_raw_fd());
+        }
         // SAFETY: setsid() is async-signal-safe and runs post-fork in the child.
         unsafe {
             cmd.pre_exec(|| {
@@ -197,10 +210,25 @@ impl PromptGesture {
                 return None;
             }
         };
+        let private_reader = response_channel.take().map(|(reader, child_response)| {
+            drop(child_response);
+            tokio::task::spawn_blocking(move || {
+                let mut response = zeroize::Zeroizing::new(Vec::new());
+                let mut reader = reader;
+                reader.read_to_end(&mut response).map(|_| response)
+            })
+        });
+        let mut child_stdout = child.stdout.take()?;
+        let stdout_reader = tokio::spawn(async move {
+            let mut response = zeroize::Zeroizing::new(Vec::new());
+            child_stdout
+                .read_to_end(&mut response)
+                .await
+                .map(|_| response)
+        });
         if let Some(mut stdin) = child.stdin.take() {
             let _ = stdin.write_all(request.to_string().as_bytes()).await;
         }
-        let mut stdout = child.stdout.take();
 
         const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
         let status = match tokio::time::timeout(TIMEOUT, child.wait()).await {
@@ -213,11 +241,18 @@ impl PromptGesture {
         if !status.success() {
             return None;
         }
-        let mut out = String::new();
-        if let Some(ref mut s) = stdout {
-            let _ = s.read_to_string(&mut out).await;
+        let private = if let Some(reader) = private_reader {
+            reader.await.ok()?.ok()?
+        } else {
+            zeroize::Zeroizing::new(Vec::new())
+        };
+        let stdout = stdout_reader.await.ok()?.ok()?;
+        let mut response = if private.is_empty() { stdout } else { private };
+        if response.is_empty() {
+            return None;
         }
-        Some(out)
+        let response = String::from_utf8(std::mem::take(&mut *response)).ok()?;
+        Some(zeroize::Zeroizing::new(response))
     }
 }
 
