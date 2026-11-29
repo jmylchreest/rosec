@@ -1,16 +1,8 @@
 # PAM Auto-Unlock
 
-When an earlier PAM module such as `pam_unix` supplies a password, `pam_rosec.so`
-starts `rosec-pam-unlock` during authentication. This lets a screen locker such
-as swaylock unlock the vault without opening a login session. At initial login,
-the module also saves the password for a second attempt when PAM opens the
-session, in case `rosecd` was still starting.
+When an earlier PAM module such as `pam_unix` supplies a password, `pam_rosec.so` starts `rosec-pam-unlock` during authentication. This lets a screen locker such as swaylock unlock the vault without opening a login session. At initial login, the module also saves the password for a second attempt when PAM opens the session, in case `rosecd` was still starting.
 
-The helper connects to the user session bus or, if that bus is unavailable,
-to rosec’s embedded bus at `$XDG_RUNTIME_DIR/rosec/bus`. It verifies the
-recipient before handing over the password. During a PAM password change,
-it uses the same check before sending the old and new passwords to update
-unlocked local vaults.
+The helper connects to the user session bus or, if that bus is unavailable, to rosec’s embedded bus at `$XDG_RUNTIME_DIR/rosec/bus`. It verifies the recipient before handing over the password. During a PAM password change, it uses the same check before sending the old and new passwords to update unlocked local vaults.
 
 ## Setup
 
@@ -85,8 +77,7 @@ auth      include   rosec
 session   include   rosec
 ```
 
-For swaylock, the `auth` hook alone is enough. If its stack does not already
-include rosec, place this line after the password authentication rule in
+For swaylock, the `auth` hook alone is enough. If its stack does not already include rosec, place this line after the password authentication rule in
 `/etc/pam.d/swaylock`.
 
 ```text
@@ -107,16 +98,9 @@ auth  optional  pam_exec.so  expose_authtok quiet /usr/lib/rosec/rosec-pam-unloc
 
 ## Daemon identity
 
-The helper resolves the unique D-Bus connection that owns the Secret Service
-name and checks that it belongs to the login user. It then compares the
-running executable with a trusted, root-owned installation of `rosecd`. Only
-that same verified connection receives the password pipe.
+The helper resolves the unique D-Bus connection that owns the Secret Service name and checks that it belongs to the login user. It then compares the running executable with a trusted, root-owned installation of `rosecd`. Only that same verified connection receives the password pipe.
 
-When Linux lets the helper inspect the executable directly, it completes the
-check itself. A hardened `rosecd` is non-dumpable, so Linux normally denies
-that lookup to an ordinary user. In that case the session or embedded broker
-must provide a process file descriptor (`ProcessFD`). The way the helper was
-started determines who can inspect that process.
+When Linux lets the helper inspect the executable directly, it completes the check itself. A hardened `rosecd` is non-dumpable, so Linux normally denies that lookup to an ordinary user. In that case the session or embedded broker must provide a process file descriptor (`ProcessFD`). The way the helper was started determines who can inspect that process.
 
 | How auto-unlock starts | Who verifies a hardened `rosecd`? |
 | --- | --- |
@@ -124,39 +108,21 @@ started determines who can inspect that process.
 | Screen unlock through a user-run locker such as swaylock | The locker runs its PAM stack as the desktop user. The helper asks `org.rosec.PamIdentity1` on the system bus to verify the process. If verification fails, a correct password still unlocks the screen and the vault stays locked. |
 | A user unit launches `rosec-pam-unlock` directly after auto-login | The helper has no privileged PAM parent and uses the same system-bus verifier as swaylock. |
 
-Both verifiers check the process owner and return the executable’s device and
-inode. The password travels separately to the verified daemon. If verification
-fails, the helper withholds the password. For example, a standalone user helper
-can reach the embedded bus with no system bus present, but cannot verify a
-hardened daemon in that setup. You can still unlock the vault manually.
+Both verifiers check the process owner and return the executable’s device and inode. The password travels separately to the verified daemon. If verification fails, the helper withholds the password. For example, a standalone user helper can reach the embedded bus with no system bus present, but cannot verify a hardened daemon in that setup. You can still unlock the vault manually.
 
 ### On-demand activation of the system verifier
 
-The AUR packages ship the D-Bus activation file, system-bus policy, and
-`rosec-pam-identity.service`. For a source install that needs the user-run
-paths above, run this from the repository root.
+The AUR packages ship the D-Bus activation file, system-bus policy, and `rosec-pam-identity.service`. For a source install that needs the user-run paths above, run this from the repository root.
 
 ```sh
 sudo make -C contrib/pam install-identity
 ```
 
-Installing the activation file registers the name `org.rosec.PamIdentity1`.
-On the first request, D-Bus launches `rosec-pam-unlock --identity-service`
-directly or asks systemd to start `rosec-pam-identity.service`. There is no
-`systemctl enable` or manual start step. On Arch, package hooks reload the
-system bus and systemd after installation. For a manual install into a running
-system, reload the system-bus configuration and, if using systemd activation,
-run `sudo systemctl daemon-reload`. The verifier exits after 30 seconds idle.
-Configuring the locker’s PAM stack is a separate [setup step](#setup).
+Installing the activation file registers the name `org.rosec.PamIdentity1`. On the first request, D-Bus launches `rosec-pam-unlock --identity-service` directly or asks systemd to start `rosec-pam-identity.service`. There is no `systemctl enable` or manual start step. On Arch, package hooks reload the system bus and systemd after installation. For a manual install into a running system, reload the system-bus configuration and, if using systemd activation, run `sudo systemctl daemon-reload`. The verifier exits after 30 seconds idle. Configuring the locker’s PAM stack is a separate [setup step](#setup).
 
 ### Trusted daemon paths
 
-The helper looks for `bin/rosecd` in its own installation, including when the
-helper lives under `lib/rosec` or `libexec/rosec`. It also checks
-`/usr/bin/rosecd`. A user profile can point into a system-managed package
-store. For split packages or custom layouts, set `ROSEC_PAM_DAEMON_PATH` at
-build time to a comma-separated list of absolute or helper-relative daemon
-paths. This replaces the default list.
+The helper looks for `bin/rosecd` in its own installation, including when the helper lives under `lib/rosec` or `libexec/rosec`. It also checks `/usr/bin/rosecd`. A user profile can point into a system-managed package store. For split packages or custom layouts, set `ROSEC_PAM_DAEMON_PATH` at build time to a comma-separated list of absolute or helper-relative daemon paths. This replaces the default list.
 
 ## Security
 
