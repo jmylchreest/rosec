@@ -54,7 +54,7 @@ jobs:
       # Root workspace (rosecd, rosec CLI, libraries). Ignore-list and
       # rationale live in .cargo/audit.toml.
       - name: Audit workspace
-        run: cargo audit
+        run: ./contrib/audit-ssh-lockfile.sh workspace
 
       # Excluded WASM provider crates carry their own lockfiles. cargo-audit
       # only reads a cwd-local .cargo/audit.toml, so the accepted advisories
@@ -67,11 +67,11 @@ jobs:
             # Only KeePassXC retains crypto-bigint 0.5 through ssh-key 0.6.
             # Temporary maintainer-approved exception; rationale and removal
             # criteria are recorded in .cargo/audit.toml and PR #69.
-            extra_ignores=()
             if [[ "$crate" == rosec-keepassxc-file ]]; then
-              extra_ignores+=(--ignore RUSTSEC-2026-0387 --ignore RUSTSEC-2023-0071)
+              ./contrib/audit-ssh-lockfile.sh keepassxc --ignore RUSTSEC-2026-0387 --ignore RUSTSEC-2023-0071
+            else
+              (cd "${crate}" && cargo audit)
             fi
-            (cd "${crate}" && cargo audit "${extra_ignores[@]}")
             echo "::endgroup::"
           done
 
