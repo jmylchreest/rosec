@@ -11,6 +11,7 @@ if [[ ${1:-} != --inside ]]; then
         --cap-add ALL --ro-bind /usr /usr --symlink usr/lib /lib \
         --symlink usr/lib64 /lib64 --symlink usr/bin /bin --symlink usr/sbin /sbin \
         --dev /dev --proc /proc --tmpfs /tmp --tmpfs /run --dir /etc --dir /opt \
+        --ro-bind-try /etc/alternatives /etc/alternatives \
         --ro-bind "$repo/contrib/pam" /src/pam \
         --ro-bind "$repo/tests/pam_handoff.sh" /src/test.sh \
         --ro-bind "$binaries/rosecd" /build/rosecd --ro-bind "$binaries/rosec" /build/rosec \
