@@ -26,10 +26,13 @@
 //!
 //! ## Confirmation mode
 //!
-//! Set `"confirm_mode": true` for a zero-field confirmation dialog.  Stdout is
-//! `{}` on confirmation.
+//! Set `"confirm_mode": true` for a zero-field confirmation dialog. The
+//! private response socket receives `{}` on confirmation.
 //!
-//! **stdout**: a single JSON object mapping field IDs to values:
+//! **Response transport**: current callers pass a private Unix socket on fd 3
+//! and capture stdout as a compatibility fallback for older prompt binaries.
+//! When no private transport is requested, stdout is used only if it is piped;
+//! direct terminal output is rejected before credentials are collected.
 //! ```json
 //! {"password": "hunter2"}
 //! ```
@@ -39,8 +42,9 @@
 //! # Display mode
 //!
 //! If `WAYLAND_DISPLAY` or `DISPLAY` is set, the iced Wayland GUI is used.
-//! Otherwise (SSH session, TTY, headless) credentials are collected via
-//! `rpassword` (hidden) or plain readline (visible text).
+//! Otherwise credentials are collected via `rpassword` (hidden) or plain
+//! readline (visible text). A private response socket is mandatory in both
+//! modes, so direct invocation fails closed before accepting credentials.
 
 mod gui;
 mod helpers;
@@ -49,9 +53,10 @@ mod request;
 mod sandbox;
 mod tty;
 
-use std::io::{self, Read};
+use std::io::{self, IsTerminal as _, Read};
 
 use anyhow::Result;
+use zeroize::Zeroizing;
 
 use crate::request::PromptRequest;
 
@@ -78,10 +83,22 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
+    output::set_stdout_cloexec()?;
     init_tracing();
 
+    if output::private_transport_requested() {
+        if !output::response_channel_available() {
+            eprintln!("private prompt response channel requested but unavailable");
+            std::process::exit(2);
+        }
+        output::set_response_fd_cloexec()?;
+    } else if std::io::stdout().is_terminal() {
+        eprintln!("rosec-prompt requires a RoSec caller or a stdout pipe");
+        std::process::exit(2);
+    }
+
     use rosec_core::limits::MAX_PROMPT_REQUEST_BYTES;
-    let mut raw = String::new();
+    let mut raw = Zeroizing::new(String::new());
     io::stdin()
         .lock()
         .take(MAX_PROMPT_REQUEST_BYTES + 1)
@@ -123,7 +140,7 @@ fn main() -> Result<()> {
     }
 }
 
-// Stdout is the JSON response channel consumed by the daemon.
+// Diagnostics stay on stderr; prompt responses use the inherited private socket.
 fn init_tracing() {
     tracing_subscriber::fmt()
         .with_env_filter("warn")
@@ -134,19 +151,18 @@ fn init_tracing() {
 #[cfg(test)]
 mod logging_tests {
     #[test]
-    fn warnings_do_not_contaminate_json_stdout() {
+    fn warnings_do_not_enter_stdout() {
         const MARKER: &str = "rosec-fixture-display-warning";
         const CHILD: &str = "ROSEC_PROMPT_LOGGING_TEST_CHILD";
         if std::env::var_os(CHILD).is_some() {
             super::init_tracing();
             tracing::warn!("{MARKER}");
-            println!("{{\"password\":\"fixture\"}}");
             return;
         }
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "logging_tests::warnings_do_not_contaminate_json_stdout",
+                "logging_tests::warnings_do_not_enter_stdout",
                 "--nocapture",
             ])
             .env(CHILD, "1")
@@ -155,15 +171,7 @@ mod logging_tests {
         assert!(output.status.success());
         let stdout = String::from_utf8(output.stdout).unwrap();
         let stderr = String::from_utf8(output.stderr).unwrap();
-        assert!(
-            !stdout.contains(MARKER),
-            "diagnostic entered the JSON response channel"
-        );
+        assert!(!stdout.contains(MARKER), "diagnostic entered stdout");
         assert!(stderr.contains(MARKER), "diagnostic was lost");
-        assert!(
-            stdout
-                .lines()
-                .any(|line| line == r#"{"password":"fixture"}"#)
-        );
     }
 }

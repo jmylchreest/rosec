@@ -2,6 +2,7 @@
 
 use rosec_core::config::PromptTheme;
 use serde::Deserialize;
+use zeroize::Zeroizing;
 
 /// The kind of a prompt field — mirrors `rosec_core::AuthFieldKind`.
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
@@ -29,10 +30,10 @@ pub(crate) struct FieldSpec {
 
 /// When present in a `PromptRequest`, the prompt shows a TOTP code display
 /// instead of the normal input fields.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub(crate) struct TotpDisplayRequest {
     /// The current TOTP code to display.
-    pub(crate) code: String,
+    pub(crate) code: Zeroizing<String>,
     /// Seconds remaining before the code expires.
     pub(crate) remaining: u32,
     /// TOTP period in seconds (kept for protocol compat, not used internally).
@@ -46,7 +47,7 @@ pub(crate) struct TotpDisplayRequest {
     /// Raw TOTP seed (otpauth URI or base32). When present, the prompter
     /// regenerates codes locally when the period expires.
     #[serde(default)]
-    pub(crate) seed: Option<String>,
+    pub(crate) seed: Option<Zeroizing<String>>,
 }
 
 /// One selectable row in a selection prompt.
@@ -69,7 +70,7 @@ pub(crate) struct SelectRequest {
     pub(crate) options: Vec<SelectOption>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 pub(crate) struct PromptRequest {
     #[serde(alias = "t", default)]
     pub(crate) title: String,

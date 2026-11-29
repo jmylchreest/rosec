@@ -3,7 +3,6 @@ use zeroize::Zeroizing;
 
 pub(super) const DIGITS: usize = 6;
 
-#[derive(Debug)]
 pub(super) struct CodeEntry {
     pub digits: [Zeroizing<String>; DIGITS],
     revealed: Option<usize>,

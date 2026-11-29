@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::sync::LazyLock;
 
 use anyhow::Result;
+use zeroize::Zeroize as _;
 use zeroize::Zeroizing;
 
 use super::otp::{CodeEntry, DIGITS};
@@ -30,7 +31,6 @@ pub(super) enum Message {
     KeyPressed(iced::keyboard::Key, iced::keyboard::Modifiers),
 }
 
-#[derive(Debug)]
 struct FieldState {
     spec: FieldSpec,
     /// `Zeroizing` so the value is scrubbed when overwritten or dropped.
@@ -38,7 +38,6 @@ struct FieldState {
     otp: Option<CodeEntry>,
 }
 
-#[derive(Debug)]
 pub(super) struct GuiApp {
     title: String,
     message: String,
@@ -243,16 +242,38 @@ impl GuiApp {
     }
 }
 
-fn confirm_and_exit(state: &GuiApp) -> ! {
+fn confirm_and_exit(state: &mut GuiApp) -> ! {
     let out: HashMap<&str, &str> = state
         .fields
         .iter()
         .map(|f| (f.spec.id.as_str(), f.value.as_str()))
         .collect();
-    if let Err(e) = emit_secret_json(&out) {
+    let result = emit_secret_json(&out);
+    for field in &mut state.fields {
+        field.value.zeroize();
+        if let Some(code) = &mut field.otp {
+            for digit in &mut code.digits {
+                digit.zeroize();
+            }
+        }
+    }
+    if let Err(e) = result {
         eprintln!("output emit error: {e}");
+        std::process::exit(2);
     }
     std::process::exit(0);
+}
+
+fn cancel_and_exit(state: &mut GuiApp, status: i32) -> ! {
+    for field in &mut state.fields {
+        field.value.zeroize();
+        if let Some(code) = &mut field.otp {
+            for digit in &mut code.digits {
+                digit.zeroize();
+            }
+        }
+    }
+    std::process::exit(status);
 }
 
 fn otp_id(field: usize, digit: usize) -> iced::advanced::widget::Id {
@@ -342,7 +363,7 @@ fn update(state: &mut GuiApp, message: Message) -> iced::Task<Message> {
             }
             iced::Task::none()
         }
-        Message::Cancel => std::process::exit(1),
+        Message::Cancel => cancel_and_exit(state, 1),
         Message::KeyPressed(key, modifiers) => {
             use iced::keyboard::Key;
             use iced::keyboard::key::Named;
@@ -359,7 +380,7 @@ fn update(state: &mut GuiApp, message: Message) -> iced::Task<Message> {
                     )
                     .map(move |id| Message::OtpNavigate(id, key.clone()))
                 }
-                Key::Named(Named::Escape) => std::process::exit(1),
+                Key::Named(Named::Escape) => cancel_and_exit(state, 1),
                 // iced 0.14 no longer traverses focus on Tab automatically, so
                 // dispatch the focus operation ourselves (Shift+Tab = previous).
                 Key::Named(Named::Tab) => {

@@ -2,6 +2,8 @@
 //! decodes any `otpauth://` QR code found.
 
 use std::time::Duration;
+use zeroize::Zeroize as _;
+use zeroize::Zeroizing;
 
 use anyhow::Result;
 
@@ -17,7 +19,7 @@ pub(super) enum QrMessage {
     Scan,
     Cancel,
     WindowHidden,
-    ScanResult(Result<String, String>),
+    ScanResult(Result<Zeroizing<String>, String>),
     KeyPressed(iced::keyboard::Key),
 }
 
@@ -142,10 +144,17 @@ impl QrApp {
 
 /// The decoded `otpauth://` URI carries the TOTP seed, so route it through
 /// `emit_secret_json` to keep the serialised bytes in a `Zeroizing` buffer.
-fn emit_and_exit(uri: &str) -> ! {
-    let out = serde_json::json!({ "otpauth_uri": uri });
-    if let Err(e) = emit_secret_json(&out) {
+fn emit_and_exit(uri: &mut Zeroizing<String>) -> ! {
+    #[derive(serde::Serialize)]
+    struct QrResponse<'a> {
+        otpauth_uri: &'a str,
+    }
+    let out = QrResponse { otpauth_uri: uri };
+    let result = emit_secret_json(&out);
+    uri.zeroize();
+    if let Err(e) = result {
         eprintln!("output emit error: {e}");
+        std::process::exit(2);
     }
     std::process::exit(0);
 }
@@ -155,25 +164,43 @@ fn emit_and_exit(uri: &str) -> ! {
 /// which causes the second in-process call to hang on some portal implementations
 /// (e.g. xdg-desktop-portal-hyprland).
 ///
-/// The child re-invokes the current binary with `--screenshot-helper` and pipes
-/// PNG bytes back through stdout — no parent-controlled filesystem path crosses
-/// the boundary.
-fn capture_screenshot() -> Result<Vec<u8>, String> {
+/// The child re-invokes the current binary with `--screenshot-helper` and sends
+/// PNG bytes over a private response socket; no parent-controlled filesystem
+/// path crosses the boundary.
+fn capture_screenshot() -> Result<Zeroizing<Vec<u8>>, String> {
+    use std::io::Read as _;
+    use std::os::fd::AsRawFd as _;
+
     let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
-    let output = std::process::Command::new(exe)
+    let (mut response, child_response) = rosec_core::prompt::response_socket_pair()
+        .map_err(|e| format!("create private screenshot channel: {e}"))?;
+    let mut command = std::process::Command::new(exe);
+    command
         .arg("--screenshot-helper")
         .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::inherit())
-        .output()
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::inherit());
+    rosec_core::prompt::attach_response_fd(&mut command, child_response.as_raw_fd());
+    let mut child = command
+        .spawn()
         .map_err(|e| format!("spawn screenshot helper: {e}"))?;
-    if !output.status.success() {
+    drop(child_response);
+
+    let mut bytes = Zeroizing::new(Vec::new());
+    response
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("read private screenshot channel: {e}"))?;
+    if !child
+        .wait()
+        .map_err(|e| format!("wait for screenshot helper: {e}"))?
+        .success()
+    {
         return Err("screenshot helper exited non-zero".to_string());
     }
-    if output.stdout.is_empty() {
+    if bytes.is_empty() {
         return Err("screenshot helper produced no output".to_string());
     }
-    Ok(output.stdout)
+    Ok(bytes)
 }
 
 /// Staged hardening: NO_NEW_PRIVS + mlockall up front, then the portal call
@@ -181,6 +208,14 @@ fn capture_screenshot() -> Result<Vec<u8>, String> {
 /// identification, so PR_SET_DUMPABLE=0 must be deferred). Once the portal
 /// returns, set PR_SET_DUMPABLE=0 before the PNG enters our memory.
 pub(crate) fn run_screenshot_helper() -> ! {
+    if !crate::output::response_channel_available() {
+        eprintln!("private prompt response channel is unavailable");
+        std::process::exit(2);
+    }
+    if crate::output::set_response_fd_cloexec().is_err() {
+        eprintln!("private prompt response channel is unavailable");
+        std::process::exit(2);
+    }
     rosec_core::sandbox::harden_introspectable();
     crate::sandbox::restrict(crate::sandbox::Mode::ScreenshotHelper);
 
@@ -210,12 +245,13 @@ pub(crate) fn run_screenshot_helper() -> ! {
     });
     match bytes {
         Ok(bytes) => {
-            use std::io::Write as _;
-            if let Err(e) = std::io::stdout().write_all(&bytes) {
-                eprintln!("screenshot-helper: stdout write failed: {e}");
+            let mut bytes = Zeroizing::new(bytes);
+            let result = crate::output::write_response_bytes(&bytes);
+            bytes.zeroize();
+            if let Err(e) = result {
+                eprintln!("screenshot-helper: private response failed: {e}");
                 std::process::exit(1);
             }
-            let _ = std::io::stdout().flush();
             std::process::exit(0);
         }
         Err(msg) => {
@@ -225,7 +261,7 @@ pub(crate) fn run_screenshot_helper() -> ! {
     }
 }
 
-fn decode_qr_from_bytes(bytes: &[u8]) -> Option<String> {
+fn decode_qr_from_bytes(bytes: &[u8]) -> Option<Zeroizing<String>> {
     let img = image::load_from_memory(bytes).ok()?;
     let gray = img.to_luma8();
     let mut prepared = rqrr::PreparedImage::prepare(gray);
@@ -234,7 +270,7 @@ fn decode_qr_from_bytes(bytes: &[u8]) -> Option<String> {
         if let Ok((_, content)) = grid.decode()
             && content.starts_with("otpauth://")
         {
-            return Some(content);
+            return Some(Zeroizing::new(content));
         }
     }
     None
@@ -258,7 +294,7 @@ fn update(state: &mut QrApp, message: QrMessage) -> iced::Task<QrMessage> {
                     tokio::task::spawn_blocking(capture_screenshot),
                 )
                 .await;
-                let bytes = match captured {
+                let mut bytes = match captured {
                     Ok(Ok(Ok(b))) => b,
                     Ok(Ok(Err(msg))) => {
                         return Err(format!(
@@ -272,14 +308,16 @@ fn update(state: &mut QrApp, message: QrMessage) -> iced::Task<QrMessage> {
                         return Err("Screenshot timed out. Portal may be unresponsive.".to_string());
                     }
                 };
-                match decode_qr_from_bytes(&bytes) {
+                let decoded = decode_qr_from_bytes(&bytes);
+                bytes.zeroize();
+                match decoded {
                     Some(uri) => Ok(uri),
                     None => Err("No otpauth:// QR code found on screen. Try again.".to_string()),
                 }
             },
             QrMessage::ScanResult,
         ),
-        QrMessage::ScanResult(Ok(uri)) => emit_and_exit(&uri),
+        QrMessage::ScanResult(Ok(mut uri)) => emit_and_exit(&mut uri),
         QrMessage::ScanResult(Err(msg)) => {
             state.scanning = false;
             state.status = msg;
