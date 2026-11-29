@@ -220,6 +220,7 @@ fn fetch_items(s: &mut State) -> Result<BTreeMap<String, Entry>, &'static str> {
         return Err("Too many shares");
     }
     let mut total_bytes = 0usize;
+    let mut unknown_formats = BTreeMap::<Option<u64>, usize>::new();
     for share in shares {
         if share["TargetType"].as_u64() != Some(1) || !share["GroupID"].is_null() {
             return Err("Only direct vault shares are supported");
@@ -282,11 +283,7 @@ fn fetch_items(s: &mut State) -> Result<BTreeMap<String, Entry>, &'static str> {
                 let version_label =
                     || version.map_or_else(|| "missing or invalid".into(), |v| v.to_string());
                 if !version.is_some_and(|v| (1..=crate::ITEM_CONTENT_FORMAT_VERSION).contains(&v)) {
-                    extism_pdk::warn!(
-                        "Unknown Proton Pass item content format {} for share {sid:?}, item {item_id:?}. Attempting to decode. Please report this at {}",
-                        version_label(),
-                        crate::ROSEC_ISSUE_REPORT_URL
-                    );
+                    *unknown_formats.entry(version).or_default() += 1;
                 }
                 let rotation = row["KeyRotation"].as_u64().ok_or("Missing key rotation")?;
                 if !row["FolderID"].is_null() && folders.is_none() {
@@ -378,6 +375,13 @@ fn fetch_items(s: &mut State) -> Result<BTreeMap<String, Entry>, &'static str> {
             }
             since = next.to_owned();
         }
+    }
+    for (version, count) in unknown_formats {
+        let label = version.map_or_else(|| "missing or invalid".into(), |v| v.to_string());
+        extism_pdk::warn!(
+            "Unknown Proton Pass item content format {label} encountered on {count} item(s) during sync. Please report this at {}",
+            crate::ROSEC_ISSUE_REPORT_URL
+        );
     }
     Ok(result)
 }

@@ -300,7 +300,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         ));
                         let mut future = item.clone();
                         future["ItemID"] = json!("future");
-                        future["ContentFormatVersion"] = json!(8);
+                        future["ContentFormatVersion"] = json!(9);
                         let mut unreadable = future.clone();
                         unreadable["ItemID"] = json!("unreadable");
                         unreadable["Content"] =
@@ -669,14 +669,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         {
             let logs = item_logs.lock().unwrap();
-            for id in ["future", "unreadable"] {
-                assert!(logs.iter().any(|line| {
-                    line.contains("Unknown Proton Pass item content format 8")
-                        && line.contains("share1")
-                        && line.contains(id)
-                        && line.contains(ROSEC_ISSUE_REPORT_URL)
-                }));
-            }
+            let unknown: Vec<_> = logs
+                .iter()
+                .filter(|line| line.contains("Unknown Proton Pass item content format"))
+                .collect();
+            assert_eq!(unknown.len(), 1);
+            assert!(unknown[0].contains("format 9 encountered on 2 item(s)"));
+            assert!(unknown[0].contains(ROSEC_ISSUE_REPORT_URL));
             assert!(logs.iter().any(|line| {
                 line.contains("Skipping Proton Pass item")
                     && line.contains("unreadable")

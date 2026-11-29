@@ -127,3 +127,29 @@ fn item_format_v7() {
     assert_eq!(entry.secrets["password"].as_str(), "synthetic password");
     assert_eq!(entry.secrets["custom.created"].as_str(), "1700000000");
 }
+
+#[test]
+fn item_format_v8_prefers_structured_login_urls_and_accepts_legacy_urls() {
+    let mut item =
+        Item::parse_from_bytes(include_bytes!("fixtures/item-formats/v5/item.bin")).unwrap();
+    for (structured, expected) in [
+        (true, "https://structured.example"),
+        (false, "https://fixture.example"),
+    ] {
+        let Some(Content::Login(login)) = item.content.as_mut().unwrap().content.as_mut() else {
+            panic!("expected a login")
+        };
+        login.autofill_urls.clear();
+        if structured {
+            login
+                .autofill_urls
+                .push(rosec_protonpass::upstream::item_v1::AutofillUrl {
+                    url: expected.into(),
+                    ..Default::default()
+                });
+        }
+        let mapped =
+            map_item_with_version("fixture/v8".into(), &item.write_to_bytes().unwrap(), 8).unwrap();
+        assert_eq!(mapped.public["uri"], expected);
+    }
+}
