@@ -36,9 +36,10 @@ fn keepassxc_totp_roundtrip() {
     save(include_bytes!("../tests/fixtures/totp.kdbx"), &path, 100);
 
     let allowed = [path.clone()];
-    let mut functions = crate::host_file::build_file_host_functions(&allowed);
-    let (watch_functions, _events) = crate::host_watch::build_watch_host_functions(&allowed);
-    functions.extend(watch_functions);
+    let (bindings, _watch_events) =
+        crate::host_state::HostBindings::new(&rosec_core::config::TlsMode::Bundled, &allowed);
+    let mut functions = crate::host_file::bind_file_host_functions(&bindings);
+    functions.extend(crate::host_watch::bind_watch_host_functions(&bindings));
     let mut plugin = Plugin::new(Manifest::new([Wasm::file(wasm)]), functions, true).unwrap();
     let caps = call(&mut plugin, "capabilities", json!(null));
     assert!(

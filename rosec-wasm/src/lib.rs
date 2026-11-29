@@ -39,6 +39,7 @@ pub mod cache;
 pub mod discovery;
 pub(crate) mod host_file;
 pub(crate) mod host_http;
+mod host_state;
 pub(crate) mod host_watch;
 pub mod keys;
 pub mod notifications;

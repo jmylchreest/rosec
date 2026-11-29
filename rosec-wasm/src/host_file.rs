@@ -21,9 +21,9 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
 
-use extism::{CurrentPlugin, Function, UserData, Val, ValType};
+use crate::host_state::HostBindings;
+use extism::{CurrentPlugin, Function, Val, ValType};
 use serde::Serialize;
 
 use crate::path_util::expand_tilde;
@@ -39,15 +39,11 @@ pub(crate) const HOST_USER_MODULE: &str = "extism:host/user";
 /// (e.g. the file doesn't exist yet at host startup) fall through to the
 /// raw path as a best-effort match — `file_read` will still re-canonicalise
 /// at call time.
-struct FileState {
+pub(crate) struct FileState {
     allowed: HashSet<PathBuf>,
 }
 
-/// Build the file host functions.
-///
-/// `allowed_files` is the list of host paths the guest is allowed to read.
-/// Empty list = no file access.
-pub(crate) fn build_file_host_functions(allowed_files: &[PathBuf]) -> Vec<Function> {
+pub(crate) fn new_file_state(allowed_files: &[PathBuf]) -> FileState {
     let allowed: HashSet<PathBuf> = allowed_files
         .iter()
         .map(|p| {
@@ -56,32 +52,28 @@ pub(crate) fn build_file_host_functions(allowed_files: &[PathBuf]) -> Vec<Functi
         })
         .collect();
 
-    let user_data: UserData<FileState> = UserData::new(FileState { allowed });
+    FileState { allowed }
+}
 
+pub(crate) fn bind_file_host_functions(bindings: &HostBindings) -> Vec<Function> {
     vec![
-        Function::new(
+        bindings.bind(
+            HOST_USER_MODULE,
             "file_read",
             [ValType::I64],
             [ValType::I64],
-            user_data.clone(),
+            |state| &mut state.file,
             file_read_impl,
-        )
-        .with_namespace(HOST_USER_MODULE),
-        Function::new(
+        ),
+        bindings.bind(
+            HOST_USER_MODULE,
             "file_stat",
             [ValType::I64],
             [ValType::I64],
-            user_data,
+            |state| &mut state.file,
             file_stat_impl,
-        )
-        .with_namespace(HOST_USER_MODULE),
+        ),
     ]
-}
-
-fn lock_state(user_data: &UserData<FileState>) -> Result<Arc<Mutex<FileState>>, extism::Error> {
-    user_data
-        .get()
-        .map_err(|e| extism::Error::msg(format!("file state error: {e}")))
 }
 
 /// Reads the string and frees the WASM memory handle (caller must not double-free).
@@ -125,18 +117,12 @@ fn file_read_impl(
     data: &mut CurrentPlugin,
     input: &[Val],
     output: &mut [Val],
-    user_data: UserData<FileState>,
+    state: &mut FileState,
 ) -> Result<(), extism::Error> {
     let path_offset = input[0].unwrap_i64() as u64;
     let raw_path = read_path_arg(data, path_offset)?;
 
-    let state_arc = lock_state(&user_data)?;
-    let state = state_arc
-        .lock()
-        .map_err(|e| extism::Error::msg(format!("file state lock poisoned: {e}")))?;
-
-    let canon = check_allowed(&state, Path::new(&raw_path))?;
-    drop(state);
+    let canon = check_allowed(state, Path::new(&raw_path))?;
 
     let bytes = crate::bounded_file::read(&canon, MAX_PROVIDER_FILE_BYTES)
         .map_err(|e| extism::Error::msg(format!("file_read: '{}': {e}", canon.display())))?;
@@ -158,18 +144,12 @@ fn file_stat_impl(
     data: &mut CurrentPlugin,
     input: &[Val],
     output: &mut [Val],
-    user_data: UserData<FileState>,
+    state: &mut FileState,
 ) -> Result<(), extism::Error> {
     let path_offset = input[0].unwrap_i64() as u64;
     let raw_path = read_path_arg(data, path_offset)?;
 
-    let state_arc = lock_state(&user_data)?;
-    let state = state_arc
-        .lock()
-        .map_err(|e| extism::Error::msg(format!("file state lock poisoned: {e}")))?;
-
-    let canon = check_allowed(&state, Path::new(&raw_path))?;
-    drop(state);
+    let canon = check_allowed(state, Path::new(&raw_path))?;
 
     let meta = std::fs::metadata(&canon)
         .map_err(|e| extism::Error::msg(format!("file_stat: '{}': {e}", canon.display())))?;
