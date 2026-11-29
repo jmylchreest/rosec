@@ -1607,7 +1607,11 @@ impl ServiceState {
                 // failure — otherwise SearchItems stays empty post-unlock and
                 // libsecret clients overwrite their entries.
                 if let Err(e) = this.try_sync_provider(&provider_id).await {
-                    warn!(provider = %provider_id, "post-auth sync failed: {e}");
+                    if matches!(e, FdoError::NotSupported(_)) {
+                        info!(provider = %provider_id, "post-auth sync skipped: provider does not support sync");
+                    } else {
+                        warn!(provider = %provider_id, "post-auth sync failed: {e}");
+                    }
                     if let Err(rebuild_err) = this.refresh_cache_inner().await {
                         warn!(
                             provider = %provider_id,
