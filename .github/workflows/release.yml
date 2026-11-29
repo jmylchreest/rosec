@@ -782,46 +782,6 @@ jobs:
           force_push: true
 
   # ---------------------------------------------------------------------------
-  # AUR rosec-git (VCS source package)
-  #
-  # Pushes the -git PKGBUILD on each release so the AUR package stays
-  # discoverable. Users build from source via makepkg; pkgver() derives the
-  # version from git describe at build time. All WASM providers are bundled
-  # in the single rosec-git package (no split packages).
-  # ---------------------------------------------------------------------------
-  aur-publish-git:
-    name: Publish rosec-git to AUR
-    runs-on: ubuntu-latest
-    needs:
-      - prepare
-      - release
-    if: needs.prepare.outputs.is_release == 'true'
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-
-      - name: Render PKGBUILD from template
-        run: |
-          VERSION="${{ needs.prepare.outputs.version }}"
-          sed \
-            -e "s|@VERSION@|${VERSION}|g" \
-            contrib/aur/PKGBUILD-git > "$GITHUB_WORKSPACE/PKGBUILD-git-rendered"
-
-      - name: Publish to AUR
-        uses: KSXGitHub/github-actions-deploy-aur@084b0d9b15415bf9cdb65d44dad1efe37a354050 # v4.2.0
-        with:
-          pkgname: rosec-git
-          pkgbuild: ${{ github.workspace }}/PKGBUILD-git-rendered
-          assets: contrib/aur/rosec.install
-          commit_username: ${{ secrets.AUR_USERNAME }}
-          commit_email: ${{ secrets.AUR_EMAIL }}
-          ssh_private_key: ${{ secrets.AUR_SSH_KEY }}
-          commit_message: "Update to ${{ needs.prepare.outputs.version }}"
-          force_push: true
-
-  # ---------------------------------------------------------------------------
   # AUR rosec-uhid-git (VCS source package for the FIDO2 broker)
   #
   # The -git counterpart to rosec-uhid-bin: builds the broker from source HEAD.

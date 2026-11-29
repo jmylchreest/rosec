@@ -7,7 +7,7 @@
 # Bitwarden (PM and SM), Proton Pass, KeePassXC, GNOME Keyring, and custom WASM plugins. It includes
 # an SSH agent with FUSE-mounted key files and PAM auto-unlock support.
 #
-# The release workflow renders this file by substituting @VERSION@.
+# The AUR publishing workflow renders this file by substituting @VERSION@.
 # At build time, pkgver() overrides the static version with the actual
 # git-derived version.
 
