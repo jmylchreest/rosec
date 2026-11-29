@@ -401,7 +401,7 @@ fn view(state: &QrApp) -> iced::Element<'_, QrMessage> {
             border: iced::Border {
                 color: state.border,
                 width: state.theme.border_width,
-                radius: 8.0.into(),
+                radius: state.theme.corner_radius().into(),
             },
             text_color: None,
             shadow: iced::Shadow::default(),

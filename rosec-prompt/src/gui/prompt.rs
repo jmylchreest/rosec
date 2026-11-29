@@ -406,7 +406,7 @@ fn view(state: &GuiApp) -> iced::Element<'_, Message> {
                     border: iced::Border {
                         color: state.border,
                         width: 1.0,
-                        radius: 6.0.into(),
+                        radius: state.theme.corner_radius().into(),
                     },
                     text_color: None,
                     shadow: iced::Shadow::default(),
@@ -458,7 +458,7 @@ fn view(state: &GuiApp) -> iced::Element<'_, Message> {
                                         state.border
                                     },
                                     width: 1.0,
-                                    radius: 6.0.into(),
+                                    radius: state.theme.corner_radius().into(),
                                 },
                                 icon: state.label_color,
                                 placeholder: state.label_color,
@@ -507,7 +507,7 @@ fn view(state: &GuiApp) -> iced::Element<'_, Message> {
                                 border
                             },
                             width: 1.0,
-                            radius: 6.0.into(),
+                            radius: state.theme.corner_radius().into(),
                         },
                         icon: lc,
                         placeholder: lc,
@@ -613,7 +613,7 @@ fn view(state: &GuiApp) -> iced::Element<'_, Message> {
             border: iced::Border {
                 color: state.border,
                 width: state.theme.border_width,
-                radius: 8.0.into(),
+                radius: state.theme.corner_radius().into(),
             },
             text_color: None,
             shadow: iced::Shadow::default(),

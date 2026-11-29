@@ -286,7 +286,7 @@ fn view(state: &SelectApp) -> iced::Element<'_, SelectMessage> {
                     st.border = iced::Border {
                         color: row_border,
                         width: 1.0,
-                        radius: 6.0.into(),
+                        radius: state.theme.corner_radius().into(),
                     };
                     st
                 }),
@@ -343,7 +343,7 @@ fn view(state: &SelectApp) -> iced::Element<'_, SelectMessage> {
             border: iced::Border {
                 color: state.border,
                 width: state.theme.border_width,
-                radius: 8.0.into(),
+                radius: state.theme.corner_radius().into(),
             },
             text_color: None,
             shadow: iced::Shadow::default(),

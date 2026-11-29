@@ -314,6 +314,7 @@ fn view(state: &TotpApp) -> iced::Element<'_, TotpMessage> {
         digit_color,
         state.input_bg,
         state.border,
+        state.theme.corner_radius(),
     ))
     .width(Length::Fill)
     .align_x(iced::alignment::Horizontal::Center)
@@ -406,7 +407,7 @@ fn view(state: &TotpApp) -> iced::Element<'_, TotpMessage> {
             border: iced::Border {
                 color: state.border,
                 width: state.theme.border_width,
-                radius: 8.0.into(),
+                radius: state.theme.corner_radius().into(),
             },
             text_color: None,
             shadow: iced::Shadow::default(),
