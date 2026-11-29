@@ -14,7 +14,8 @@ use std::collections::BTreeMap;
 use std::io::Read;
 use zeroize::{Zeroize, Zeroizing};
 
-use extism::{CurrentPlugin, EXTISM_ENV_MODULE, Function, UserData, Val, ValType};
+use crate::host_state::HostBindings;
+use extism::{CurrentPlugin, EXTISM_ENV_MODULE, Function, Val, ValType};
 use rosec_core::config::TlsMode;
 
 /// Shared state between the three HTTP host function overrides.
@@ -23,8 +24,8 @@ use rosec_core::config::TlsMode;
 /// `http_status_code` and `http_headers` to retrieve response metadata.
 /// This struct carries that state across the three calls.
 ///
-/// Wrapped by `UserData` which provides its own `Arc<Mutex<T>>`.
-struct HttpState {
+/// Owned by the current guest host state.
+pub(crate) struct HttpState {
     agent: ureq::Agent,
     status: u16,
     headers: BTreeMap<String, String>,
@@ -85,60 +86,45 @@ pub(crate) fn build_probe_agent(tls_mode: &TlsMode) -> ureq::Agent {
         .new_agent()
 }
 
-/// Build the three HTTP host functions that shadow extism's built-ins.
-pub(crate) fn build_http_host_functions(tls_mode: &TlsMode) -> Vec<Function> {
-    // UserData::new wraps in Arc<Mutex<T>>; cloning shares the same Arc.
-    let user_data: UserData<HttpState> = UserData::new(HttpState {
+pub(crate) fn new_http_state(tls_mode: &TlsMode) -> HttpState {
+    HttpState {
         agent: build_agent(tls_mode),
         status: 0,
         headers: BTreeMap::new(),
-    });
+    }
+}
 
+pub(crate) fn bind_http_host_functions(bindings: &HostBindings) -> Vec<Function> {
     vec![
-        Function::new(
+        bindings.bind(
+            EXTISM_ENV_MODULE,
             "http_request",
             [ValType::I64, ValType::I64],
             [ValType::I64],
-            user_data.clone(),
+            |state| &mut state.http,
             http_request_impl,
-        )
-        .with_namespace(EXTISM_ENV_MODULE),
-        Function::new(
+        ),
+        bindings.bind(
+            EXTISM_ENV_MODULE,
             "http_status_code",
             [],
             [ValType::I32],
-            user_data.clone(),
+            |state| &mut state.http,
             http_status_code_impl,
-        )
-        .with_namespace(EXTISM_ENV_MODULE),
-        Function::new(
+        ),
+        bindings.bind(
+            EXTISM_ENV_MODULE,
             "http_headers",
             [],
             [ValType::I64],
-            user_data,
+            |state| &mut state.http,
             http_headers_impl,
-        )
-        .with_namespace(EXTISM_ENV_MODULE),
+        ),
     ]
 }
 
 /// Default maximum HTTP response size (50 MiB), matching extism's default.
 const DEFAULT_MAX_HTTP_RESPONSE_BYTES: u64 = 1024 * 1024 * 50;
-
-fn get_state(
-    user_data: &UserData<HttpState>,
-) -> Result<std::sync::Arc<std::sync::Mutex<HttpState>>, extism::Error> {
-    user_data
-        .get()
-        .map_err(|e| extism::Error::msg(format!("http state error: {e}")))
-}
-
-fn lock_state(
-    arc: &std::sync::Arc<std::sync::Mutex<HttpState>>,
-) -> Result<std::sync::MutexGuard<'_, HttpState>, extism::Error> {
-    arc.lock()
-        .map_err(|e| extism::Error::msg(format!("http state lock poisoned: {e}")))
-}
 
 /// Override for `extism:host/env::http_request`.
 ///
@@ -150,7 +136,7 @@ fn http_request_impl(
     data: &mut CurrentPlugin,
     input: &[Val],
     output: &mut [Val],
-    user_data: UserData<HttpState>,
+    state: &mut HttpState,
 ) -> Result<(), extism::Error> {
     let handles: Vec<_> = input
         .iter()
@@ -163,7 +149,7 @@ fn http_request_impl(
             }
         })
         .collect();
-    let result = http_request_inner(data, input, output, user_data);
+    let result = http_request_inner(data, input, output, state);
     for handle in handles {
         data.memory_bytes_mut(handle)?.zeroize();
         data.memory_free(handle)?;
@@ -191,14 +177,10 @@ fn http_request_inner(
     data: &mut CurrentPlugin,
     input: &[Val],
     output: &mut [Val],
-    user_data: UserData<HttpState>,
+    state: &mut HttpState,
 ) -> Result<(), extism::Error> {
-    // Clone the agent before doing anything else so we don't hold the lock
-    // across WASM memory operations.
-    let state_arc = get_state(&user_data)?;
-    let agent = lock_state(&state_arc)?.agent.clone();
-
-    lock_state(&state_arc)?.clear_response();
+    state.clear_response();
+    let agent = &state.agent;
 
     let http_req_offset = input[0].unwrap_i64() as u64;
     let handle = match data.memory_handle(http_req_offset) {
@@ -278,7 +260,6 @@ fn http_request_inner(
 
     let reader = match res {
         Ok(res) => {
-            let mut state = lock_state(&state_arc)?;
             for (name, h) in res.headers() {
                 if let Ok(h) = h.to_str() {
                     state
@@ -289,7 +270,7 @@ fn http_request_inner(
             state.status = res.status().as_u16();
             res.into_body().into_reader()
         }
-        Err(_) => return transport_failure(data, output, &state_arc),
+        Err(_) => return transport_failure(data, output, state),
     };
 
     let mut buf = Zeroizing::new(Vec::new());
@@ -301,7 +282,7 @@ fn http_request_inner(
     if reader.take(max + 1).read_to_end(&mut buf).is_err() {
         // Headers may already report success, but an incomplete body must
         // never reach the guest as a successful response.
-        return transport_failure(data, output, &state_arc);
+        return transport_failure(data, output, state);
     }
 
     if buf.len() > max as usize {
@@ -320,9 +301,9 @@ fn http_request_inner(
 fn transport_failure(
     data: &mut CurrentPlugin,
     output: &mut [Val],
-    state: &std::sync::Arc<std::sync::Mutex<HttpState>>,
+    state: &mut HttpState,
 ) -> Result<(), extism::Error> {
-    lock_state(state)?.clear_response();
+    state.clear_response();
     if data.time_remaining().is_some_and(|d| d.is_zero()) {
         anyhow::bail!("timeout");
     }
@@ -335,10 +316,9 @@ fn http_status_code_impl(
     _data: &mut CurrentPlugin,
     _input: &[Val],
     output: &mut [Val],
-    user_data: UserData<HttpState>,
+    state: &mut HttpState,
 ) -> Result<(), extism::Error> {
-    let state_arc = get_state(&user_data)?;
-    output[0] = Val::I32(lock_state(&state_arc)?.status as i32);
+    output[0] = Val::I32(state.status as i32);
     Ok(())
 }
 
@@ -347,15 +327,12 @@ fn http_headers_impl(
     data: &mut CurrentPlugin,
     _input: &[Val],
     output: &mut [Val],
-    user_data: UserData<HttpState>,
+    state: &mut HttpState,
 ) -> Result<(), extism::Error> {
-    let state_arc = get_state(&user_data)?;
-    let state = lock_state(&state_arc)?;
     if state.headers.is_empty() {
         output[0] = Val::I64(0);
     } else {
         let headers = Zeroizing::new(serde_json::to_string(&state.headers)?);
-        drop(state);
         data.memory_set_val(&mut output[0], headers.as_str())?;
     }
     Ok(())
@@ -389,7 +366,8 @@ mod tests {
                 .with_allowed_host("127.0.0.1")
                 .with_timeout(timeout);
         manifest.memory.max_http_response_bytes = Some(max);
-        extism::Plugin::new(manifest, build_http_host_functions(&TlsMode::Bundled), true).unwrap()
+        let (bindings, _) = HostBindings::new(&TlsMode::Bundled, &[]);
+        extism::Plugin::new(manifest, bind_http_host_functions(&bindings), true).unwrap()
     }
     fn server(
         body: &'static str,
@@ -464,6 +442,31 @@ mod tests {
         assert_eq!(request(&mut p, &url).unwrap(), b"complete");
         assert_eq!(p.call::<_, Vec<u8>>("metadata", ()).unwrap(), [200, 0]);
         task.join().unwrap();
+    }
+
+    #[test]
+    fn compiled_guest_replacement_clears_previous_http_metadata() {
+        let manifest = extism::Manifest::new([extism::Wasm::data(HTTP_GUEST.as_bytes().to_vec())])
+            .with_allowed_host("127.0.0.1");
+        let (bindings, _) = HostBindings::new(&TlsMode::Bundled, &[]);
+        let compiled = extism::PluginBuilder::new(manifest)
+            .with_functions(bind_http_host_functions(&bindings))
+            .with_wasi(true)
+            .compile()
+            .unwrap();
+        let mut guest = extism::Plugin::new_from_compiled(&compiled).unwrap();
+        let (url, server) = server("complete", std::time::Duration::ZERO);
+        assert_eq!(request(&mut guest, &url).unwrap(), b"complete");
+        assert_eq!(guest.call::<_, Vec<u8>>("metadata", ()).unwrap(), [200, 0]);
+        server.join().unwrap();
+
+        drop(guest);
+        bindings.reset(&TlsMode::Bundled, &[]).unwrap();
+        let mut replacement = extism::Plugin::new_from_compiled(&compiled).unwrap();
+        assert_eq!(
+            replacement.call::<_, Vec<u8>>("metadata", ()).unwrap(),
+            [0, 1]
+        );
     }
 
     #[test]

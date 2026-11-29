@@ -410,11 +410,13 @@ impl WasmWorker {
     }
 }
 
-/// Build the Manifest + host functions + Plugin once. Returns the new
-/// Plugin and the receiver for filesystem watch events the worker drains.
-fn build_plugin(
-    config: &crate::WasmProviderConfig,
-) -> Result<(Plugin, cb::Receiver<WatchEvent>), ProviderError> {
+/// Compiled code and callback bindings belong exclusively to one worker.
+struct CompiledGuest {
+    compiled: extism::CompiledPlugin,
+    bindings: crate::host_state::HostBindings,
+}
+
+fn compile_guest(config: &crate::WasmProviderConfig) -> Result<CompiledGuest, ProviderError> {
     let wasm = Wasm::data((*config.wasm_bytes).clone());
     let mut manifest = Manifest::new([wasm])
         .with_allowed_hosts(config.allowed_hosts.iter().cloned())
@@ -428,21 +430,38 @@ fn build_plugin(
         manifest = manifest.with_allowed_path(src.clone(), dest);
     }
 
-    let mut host_fns = crate::host_http::build_http_host_functions(&config.tls_mode);
-    host_fns.extend(crate::host_file::build_file_host_functions(
-        &config.allowed_files,
-    ));
-    let (watch_fns, watch_rx) =
-        crate::host_watch::build_watch_host_functions(&config.allowed_files);
-    host_fns.extend(watch_fns);
+    let bindings = crate::host_state::HostBindings::unbound();
+    let mut host_fns = crate::host_http::bind_http_host_functions(&bindings);
+    host_fns.extend(crate::host_file::bind_file_host_functions(&bindings));
+    host_fns.extend(crate::host_watch::bind_watch_host_functions(&bindings));
 
-    let plugin = Plugin::new(&manifest, host_fns, true).map_err(|e| {
-        ProviderError::Other(anyhow!(
-            "failed to load WASM plugin '{}': {e}",
-            config.wasm_path
-        ))
-    })?;
-    Ok((plugin, watch_rx))
+    let compiled = extism::PluginBuilder::new(&manifest)
+        .with_functions(host_fns)
+        .with_wasi(true)
+        .compile()
+        .map_err(|e| {
+            ProviderError::Other(anyhow!(
+                "failed to compile WASM plugin '{}': {e}",
+                config.wasm_path
+            ))
+        })?;
+    Ok(CompiledGuest { compiled, bindings })
+}
+
+impl CompiledGuest {
+    fn instantiate(
+        &self,
+        config: &crate::WasmProviderConfig,
+    ) -> Result<(Plugin, cb::Receiver<WatchEvent>), ProviderError> {
+        // Assign the complete set of resources before any guest code can run.
+        let events = self
+            .bindings
+            .reset(&config.tls_mode, &config.allowed_files)
+            .map_err(ProviderError::Other)?;
+        let plugin = Plugin::new_from_compiled(&self.compiled)
+            .map_err(|e| ProviderError::Other(anyhow!("failed to instantiate WASM plugin: {e}")))?;
+        Ok((plugin, events))
+    }
 }
 
 /// Body of the worker thread. Owns the Plugin from construction through
@@ -463,10 +482,17 @@ fn worker_thread_main(
     }
 
     // 2. Build the Plugin and run guest init.
-    let (mut plugin, watch_rx) = match build_plugin(&config) {
+    let guest = match compile_guest(&config) {
         Ok(p) => p,
         Err(e) => {
             let _ = init_tx.send(Err(format!("plugin build: {e}")));
+            return;
+        }
+    };
+    let (mut plugin, watch_rx) = match guest.instantiate(&config) {
+        Ok(plugin) => plugin,
+        Err(e) => {
+            let _ = init_tx.send(Err(e.to_string()));
             return;
         }
     };
@@ -499,7 +525,13 @@ fn worker_thread_main(
 
     // 4. Service requests until the call channel closes (Drop of WasmWorker).
     main_loop(
-        plugin, watch_rx, &call_rx, &config, &label, &control, &wake_rx,
+        (plugin, watch_rx),
+        &guest,
+        &call_rx,
+        &config,
+        &label,
+        &control,
+        &wake_rx,
     );
 }
 
@@ -584,8 +616,8 @@ fn apply_landlock(config: &crate::WasmProviderConfig) -> Result<(), anyhow::Erro
 /// debounced and dispatched via `on_path_changed` to the same Plugin
 /// the caller closures see — no cross-thread synchronisation needed.
 fn main_loop(
-    mut plugin: Plugin,
-    mut watch_rx: cb::Receiver<WatchEvent>,
+    (mut plugin, mut watch_rx): (Plugin, cb::Receiver<WatchEvent>),
+    guest: &CompiledGuest,
     call_rx: &cb::Receiver<CallFn>,
     config: &crate::WasmProviderConfig,
     label: &str,
@@ -623,10 +655,15 @@ fn main_loop(
             (c.generation, preserve)
         };
         if current != generation {
-            if !preserve && recreate_in_place(&mut plugin, &mut watch_rx, config, label).is_err() {
+            if !preserve
+                && recreate_in_place(&mut plugin, &mut watch_rx, guest, config, label).is_err()
+            {
                 return;
             }
             generation = current;
+            if !preserve && matches!(action, Action::Watch(_)) {
+                continue;
+            }
         }
         match action {
             Action::Invalidate => {}
@@ -634,14 +671,14 @@ fn main_loop(
                 let mut needs_recreate = false;
                 run_call(&mut plugin, call, &mut needs_recreate, label);
                 if needs_recreate
-                    && recreate_in_place(&mut plugin, &mut watch_rx, config, label).is_err()
+                    && recreate_in_place(&mut plugin, &mut watch_rx, guest, config, label).is_err()
                 {
                     return;
                 }
             }
             Action::Watch(first) => {
                 if process_watch_burst(&mut plugin, first, &watch_rx, &config.id).is_err()
-                    && recreate_in_place(&mut plugin, &mut watch_rx, config, label).is_err()
+                    && recreate_in_place(&mut plugin, &mut watch_rx, guest, config, label).is_err()
                 {
                     return;
                 }
@@ -677,12 +714,13 @@ fn run_call(plugin: &mut Plugin, call: CallFn, needs_recreate: &mut bool, label:
 fn recreate_in_place(
     plugin: &mut Plugin,
     watch_rx: &mut cb::Receiver<WatchEvent>,
+    guest: &CompiledGuest,
     config: &crate::WasmProviderConfig,
     label: &str,
 ) -> Result<(), ()> {
     info!(worker = %label, "recreating plugin after invalidation");
-    let (mut new_plugin, new_watch_rx) = build_plugin(config).map_err(|_| {
-        warn!(worker = %label, "plugin recreate failed; stopping worker");
+    let (mut new_plugin, new_watch_rx) = guest.instantiate(config).map_err(|e| {
+        warn!(worker = %label, error = %e, "plugin recreate failed; stopping worker");
     })?;
     init_guest(&mut new_plugin, config, "re-init").map_err(|_| {
         warn!(worker = %label, "plugin re-init failed; stopping worker");

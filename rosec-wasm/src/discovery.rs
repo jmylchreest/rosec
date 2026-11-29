@@ -680,9 +680,10 @@ fn probe_plugin(wasm_path: &Path, wasm_bytes: &[u8]) -> Result<PluginManifest, a
     // the call and the probe fails cleanly.  The watch receiver is dropped
     // immediately, so any guest call to `register_watch` would push events
     // into a dead channel — also harmless.
-    let mut host_fns = crate::host_file::build_file_host_functions(&[]);
-    let (watch_fns, _watch_rx) = crate::host_watch::build_watch_host_functions(&[]);
-    host_fns.extend(watch_fns);
+    let (bindings, _watch_events) =
+        crate::host_state::HostBindings::new(&rosec_core::config::TlsMode::Bundled, &[]);
+    let mut host_fns = crate::host_file::bind_file_host_functions(&bindings);
+    host_fns.extend(crate::host_watch::bind_watch_host_functions(&bindings));
 
     let mut plugin = PluginBuilder::new(manifest)
         .with_wasi(true)

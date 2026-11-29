@@ -29,10 +29,10 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
 
+use crate::host_state::HostBindings;
 use crossbeam_channel as mpsc;
-use extism::{CurrentPlugin, Function, UserData, Val, ValType};
+use extism::{CurrentPlugin, Function, Val, ValType};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
@@ -51,10 +51,8 @@ pub struct WatchEvent {
 }
 
 /// Shared state between the `register_watch` host function and the watcher.
-struct WatchState {
-    /// Canonicalised paths the guest is allowed to watch (== the host_file
-    /// allow-list).  We don't share `host_file::FileState` directly because
-    /// it's a different `UserData` and Extism keeps them isolated.
+pub(crate) struct WatchState {
+    /// Canonicalised paths the guest is allowed to watch (the host file allow-list).
     allowed: HashSet<PathBuf>,
     /// Paths the guest has actually subscribed to.
     watched: HashSet<PathBuf>,
@@ -67,15 +65,9 @@ struct WatchState {
     tx: mpsc::Sender<WatchEvent>,
 }
 
-/// Build the watch host functions and return them alongside the receiver
-/// half of the event channel.  The caller (`WasmProvider::new`) spawns a
-/// task that drains the receiver and dispatches into the guest.
-///
-/// `allowed_files` is the same canonicalised allow-list used by
-/// `host_file::build_file_host_functions`.
-pub(crate) fn build_watch_host_functions(
+pub(crate) fn new_watch_state(
     allowed_files: &[PathBuf],
-) -> (Vec<Function>, mpsc::Receiver<WatchEvent>) {
+) -> (WatchState, mpsc::Receiver<WatchEvent>) {
     let allowed: HashSet<PathBuf> = allowed_files
         .iter()
         .map(|p| {
@@ -86,31 +78,26 @@ pub(crate) fn build_watch_host_functions(
 
     let (tx, rx) = mpsc::unbounded();
 
-    let user_data: UserData<WatchState> = UserData::new(WatchState {
-        allowed,
-        watched: HashSet::new(),
-        watcher: None,
-        tx,
-    });
-
-    let fns = vec![
-        Function::new(
-            "register_watch",
-            [ValType::I64],
-            [],
-            user_data,
-            register_watch_impl,
-        )
-        .with_namespace(HOST_USER_MODULE),
-    ];
-
-    (fns, rx)
+    (
+        WatchState {
+            allowed,
+            watched: HashSet::new(),
+            watcher: None,
+            tx,
+        },
+        rx,
+    )
 }
 
-fn lock_state(user_data: &UserData<WatchState>) -> Result<Arc<Mutex<WatchState>>, extism::Error> {
-    user_data
-        .get()
-        .map_err(|e| extism::Error::msg(format!("watch state error: {e}")))
+pub(crate) fn bind_watch_host_functions(bindings: &HostBindings) -> Vec<Function> {
+    vec![bindings.bind(
+        HOST_USER_MODULE,
+        "register_watch",
+        [ValType::I64],
+        [],
+        |state| &mut state.watch,
+        register_watch_impl,
+    )]
 }
 
 fn read_path_arg(data: &mut CurrentPlugin, offset: u64) -> Result<String, extism::Error> {
@@ -129,7 +116,7 @@ fn register_watch_impl(
     data: &mut CurrentPlugin,
     input: &[Val],
     _output: &mut [Val],
-    user_data: UserData<WatchState>,
+    state: &mut WatchState,
 ) -> Result<(), extism::Error> {
     let raw_path = read_path_arg(data, input[0].unwrap_i64() as u64)?;
     let expanded = expand_tilde(Path::new(&raw_path));
@@ -138,11 +125,6 @@ fn register_watch_impl(
             "register_watch: cannot canonicalise '{raw_path}': {e}"
         ))
     })?;
-
-    let state_arc = lock_state(&user_data)?;
-    let mut state = state_arc
-        .lock()
-        .map_err(|e| extism::Error::msg(format!("watch state lock poisoned: {e}")))?;
 
     if !state.allowed.contains(&canon) {
         return Err(extism::Error::msg(format!(
@@ -207,4 +189,46 @@ fn register_watch_impl(
     state.watched.insert(canon.clone());
     debug!(path = %canon.display(), "host_watch: registered");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn replacing_watch_state_disconnects_old_watcher_and_queue() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let path = file.path().canonicalize().unwrap();
+        let allowed = [path.clone()];
+        let (mut previous, old_events) = new_watch_state(&allowed);
+        let sender = previous.tx.clone();
+        let mut watcher = RecommendedWatcher::new(
+            move |_: notify::Result<Event>| {
+                let _ = &sender;
+            },
+            notify::Config::default(),
+        )
+        .unwrap();
+        watcher.watch(&path, RecursiveMode::NonRecursive).unwrap();
+        previous.watched.insert(path.clone());
+        previous.watcher = Some(watcher);
+        previous
+            .tx
+            .send(WatchEvent {
+                path: path.display().to_string(),
+                kind: "modify".into(),
+            })
+            .unwrap();
+        let (fresh, new_events) = new_watch_state(&allowed);
+        let old = std::mem::replace(&mut previous, fresh);
+        drop(old);
+        assert!(previous.watched.is_empty());
+        assert!(new_events.is_empty());
+        assert_eq!(old_events.try_recv().unwrap().kind, "modify");
+        assert!(matches!(
+            old_events.recv_timeout(Duration::from_secs(2)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        ));
+    }
 }
