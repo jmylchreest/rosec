@@ -67,6 +67,8 @@ let
       mkdir -p $out/libexec/rosec $out/lib/security $out/lib/rosec
       mv $out/bin/rosec-pam-unlock $out/libexec/rosec/
       cp contrib/pam/pam_rosec.so $out/lib/security/
+      make -C contrib/pam install-identity PREFIX="$out" \
+        ROSEC_PAM_UNLOCK_PATH="$out/libexec/rosec/rosec-pam-unlock"
       ln -s ${providers}/lib/rosec/providers $out/lib/rosec/providers
       XDG_CONFIG_HOME=$out/lib XDG_DATA_HOME=$out/share $out/bin/rosec enable
     '';

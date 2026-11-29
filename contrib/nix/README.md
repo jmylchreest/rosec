@@ -39,6 +39,10 @@ job tests current nixos-unstable without updating the committed lock. Initial
 builds are substantial (Wasmtime, native GUI dependencies, five WASM guests);
 subsequent local builds can reuse the Nix store. No signing secrets are needed.
 
+## PAM verifier activation
+
+For NixOS, use the package through `services.rosec.package` with `services.rosec.enable = true`. The module adds the package to `services.dbus.packages` and `systemd.packages`, which expose the system-bus policy, D-Bus activation file, and systemd unit. D-Bus starts `org.rosec.PamIdentity1` on demand for user-run PAM applications or standalone helpers. The activation file and unit use the helper’s exact Nix store path. Root-started PAM uses its private verifier and also works with only rosec’s embedded bus.
+
 ## Trust for source-built packages
 
 Nix-built WASM bytes are not authenticated by upstream's release signatures.
