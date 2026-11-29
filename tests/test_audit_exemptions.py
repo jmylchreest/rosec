@@ -88,5 +88,36 @@ class AuditExemptionTests(unittest.TestCase):
         self.assertNotIn("All audit exemptions still apply", result.stdout)
 
 
+class DalekExceptionTests(unittest.TestCase):
+    def test_exception_only_for_affected_4_1_3(self):
+        advisory = "RUSTSEC-2026-0620"
+        script = SCRIPT.with_name("audit-ssh-lockfile.sh")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            subprocess.run(["git", "init", "-q", directory], check=True)
+            cargo = root / "cargo"
+            cargo.write_text(
+                '#!/bin/sh\n'
+                'case " $* " in\n'
+                '  *" --json "*) echo "$REPORT"; exit 1 ;;\n'
+                '  *" --ignore RUSTSEC-2026-0620 "*) exit 0 ;;\n'
+                '  *) exit 1 ;;\n'
+                'esac\n'
+            )
+            cargo.chmod(0o755)
+            for versions, expected in [(["4.1.3"], 0), (["4.1.3", "5.0.0"], 1), ([], 1)]:
+                with self.subTest(versions=versions):
+                    findings = [{"advisory": {"id": advisory},
+                                 "package": {"name": "curve25519-dalek", "version": v}}
+                                for v in versions]
+                    env = dict(os.environ, PATH=f"{root}:{os.environ['PATH']}",
+                               REPORT=json.dumps({"vulnerabilities": {"list": findings}}))
+                    result = subprocess.run([script, "workspace"], cwd=root, env=env,
+                                            text=True, capture_output=True)
+                    self.assertEqual(result.returncode, expected, result.stderr)
+                    if not versions:
+                        self.assertIn("STALE:", result.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()
