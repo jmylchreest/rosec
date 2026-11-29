@@ -340,9 +340,8 @@ fn view(state: &TotpApp) -> iced::Element<'_, TotpMessage> {
     };
 
     let primary_label = match state.confirm_label.as_deref() {
-        None | Some("Copy") => crate::i18n::tr("action.copy"),
-        Some("Save") => crate::i18n::tr("action.save"),
         Some(label) => label.to_string(),
+        None => crate::i18n::tr("action.copy"),
     };
     let primary_btn = button(
         text(primary_label)

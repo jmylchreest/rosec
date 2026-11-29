@@ -16,13 +16,19 @@ static CATALOGS: LazyLock<HashMap<&'static str, HashMap<String, String>>> = Lazy
 });
 
 pub(crate) fn locale() -> String {
-    let selected = ["LC_ALL", "LC_MESSAGES", "LANG"]
+    let values = ["LC_ALL", "LC_MESSAGES", "LANG"]
         .into_iter()
         .filter_map(|key| std::env::var(key).ok())
-        .find(|value| !value.is_empty() && !value.starts_with('C') && !value.starts_with("POSIX"));
+        .collect::<Vec<_>>();
+    resolve_locale(values.iter().map(String::as_str))
+}
 
-    selected
-        .map(|value| language_tag(&value).to_ascii_lowercase())
+fn resolve_locale<'a>(values: impl IntoIterator<Item = &'a str>) -> String {
+    values
+        .into_iter()
+        .find(|value| !value.is_empty())
+        .map(language_tag)
+        .map(str::to_ascii_lowercase)
         .filter(|language| CATALOGS.contains_key(language.as_str()))
         .unwrap_or_else(|| "en".to_string())
 }
@@ -68,5 +74,12 @@ mod tests {
         assert_eq!(tr_for("en_US.UTF-8", "action.cancel"), "Cancel");
         assert_eq!(tr_for("unsupported", "action.cancel"), "Cancel");
         assert_eq!(tr_for("unsupported", "missing.key"), "missing.key");
+    }
+
+    #[test]
+    fn locale_precedence_uses_the_first_nonempty_environment_value() {
+        assert_eq!(resolve_locale(["C", "fr_FR.UTF-8"]), "en");
+        assert_eq!(resolve_locale(["", "de_DE.UTF-8", "fr_FR.UTF-8"]), "de");
+        assert_eq!(resolve_locale(["", "unsupported"]), "en");
     }
 }
