@@ -353,3 +353,27 @@ pub(super) async fn wait_for_daemon_reload(id: &str) -> Option<zbus::Proxy<'stat
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     }
 }
+
+pub(super) enum PasswordManagement {
+    Native,
+    LoginPassword {
+        entries: Vec<(String, String)>,
+        snapshot_present: bool,
+    },
+}
+
+pub(super) async fn password_management(
+    proxy: &zbus::Proxy<'_>,
+    id: &str,
+) -> anyhow::Result<PasswordManagement> {
+    let (route, entries, snapshot_present): rosec_core::PasswordManagementStatus =
+        proxy.call("PasswordManagement", &(id,)).await?;
+    match route.as_str() {
+        "native" => Ok(PasswordManagement::Native),
+        "login-password" => Ok(PasswordManagement::LoginPassword {
+            entries,
+            snapshot_present,
+        }),
+        _ => anyhow::bail!("provider '{id}' does not support password slots"),
+    }
+}

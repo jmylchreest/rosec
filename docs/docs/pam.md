@@ -2,7 +2,7 @@
 
 When an earlier PAM module such as `pam_unix` supplies a password, `pam_rosec.so` starts `rosec-pam-unlock` during authentication. This lets a screen locker such as swaylock unlock the vault without opening a login session. At initial login, the module also saves the password for a second attempt when PAM opens the session, in case `rosecd` was still starting.
 
-The helper connects to the user session bus or, if that bus is unavailable, to rosec’s embedded bus at `$XDG_RUNTIME_DIR/rosec/bus`. It verifies the recipient before handing over the password. During a PAM password change, it uses the same check before sending the old and new passwords to update unlocked local vaults.
+The helper connects to the user session bus or, if that bus is unavailable, to rosec’s embedded bus at `$XDG_RUNTIME_DIR/rosec/bus`. It verifies the recipient before handing over the password. During a PAM password change, it uses the same check before sending the old and new passwords to update unlocked local vaults and enrolled Bitwarden login passwords.
 
 ## Setup
 
@@ -20,15 +20,30 @@ make -C contrib/pam
 sudo make -C contrib/pam install
 ```
 
-**2.** If your login password differs from your vault master password, add it
-as a wrapping entry:
+**2.** Enroll the Linux login password for each Bitwarden Password Manager
+account you want PAM to unlock. For a native rosec vault, add a wrapping entry
+when its existing vault password differs from your Linux login password.
 
 ```bash
-rosec provider add-password <vault-id> --label pam
+# Bitwarden account
+rosec provider <id> password add --login-password --label pam
+
+# Native vault
+rosec provider <id> password add --label pam
 ```
 
-Enter your **login password** when prompted. If it matches your vault master
-password, skip this step.
+For Bitwarden, rosec prompts for your Bitwarden credentials and writes a fresh
+offline snapshot before asking for your Linux login password. The enrollment
+applies to this installation. PAM can open a fresh snapshot after reboot or
+screen unlock, and rosec can sync when the cached session is valid. Use
+`rosec provider <id> password list` to find the slot ID and
+`rosec provider <id> password remove <entry-id>` to remove it.
+
+If the snapshot expires, sign in to Bitwarden through rosec to refresh it.
+If the primary password changes or PAM misses a Linux password change, enroll
+the Linux login password again. The PAM helper uses local unlock operations for
+native vaults and enrolled Bitwarden providers. Install the matching daemon and
+helper together, and use normal rosec authentication for other remote providers.
 
 **3.** Add rosec to the PAM config for your display manager and screen locker.
 A drop-in snippet is installed at `/etc/pam.d/rosec` — include it from

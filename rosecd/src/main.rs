@@ -1676,6 +1676,15 @@ async fn reconcile_providers(
         }
         if changed && state.hotreload_remove_provider(id).await {
             tracing::info!(provider_id = id, "hot-reload: removed provider");
+            let stays_bitwarden = new_config
+                .provider
+                .iter()
+                .any(|provider| provider.id == *id && provider.kind == "bitwarden-pm");
+            if !stays_bitwarden
+                && let Err(error) = rosec_wasm::cache::delete_login_password_slot(id)
+            {
+                tracing::warn!(provider_id = id, %error, "could not remove local login-password slot");
+            }
             if let Some(sm) = ssh_manager {
                 sm.remove_provider(id);
             }

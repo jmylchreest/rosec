@@ -480,7 +480,7 @@ EXAMPLES:
     /// Remove provider from config (file stays on disk)
     Detach(ProviderIdArg),
 
-    /// Add a new unlock password to a local vault provider
+    /// Add a vault password or enroll a Linux login password for a cached provider
     #[command(after_long_help = "\
 EXAMPLES:
     rosec provider personal password add
@@ -572,6 +572,10 @@ pub struct ProviderAttachArgs {
 pub struct ProviderAddPasswordArgs {
     /// Provider ID
     pub id: String,
+
+    /// Enroll your Linux login password to unlock this provider’s offline cache
+    #[arg(long)]
+    pub login_password: bool,
 
     /// Human-readable label for the password entry
     #[arg(long)]
@@ -824,7 +828,12 @@ pub enum ProviderOperation {
 }
 #[derive(Subcommand, Debug, PartialEq, Eq)]
 pub enum PasswordOperation {
+    /// Add a vault password or enroll a Linux login password
     Add {
+        /// Enroll your Linux login password to unlock this provider’s offline cache
+        #[arg(long)]
+        login_password: bool,
+        /// Human-readable label for the password entry
         #[arg(long)]
         label: Option<String>,
     },

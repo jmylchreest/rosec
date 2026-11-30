@@ -27,6 +27,7 @@ pub async fn run(id: &str) -> Result<()> {
     // Auth-only state must not survive detaching a provider. Vault cache and
     // vault files have separate retention rules.
     rosec_wasm::auth_cache::clear(id)?;
+    rosec_wasm::cache::delete_login_password_slot(id)?;
     println!("Removed provider '{id}' from {}", cfg.display());
 
     if let Some(ref path) = vault_path

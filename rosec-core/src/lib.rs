@@ -1339,6 +1339,61 @@ pub trait Provider: Send + Sync {
     async fn delete_item(&self, _id: &str) -> Result<(), ProviderError> {
         Err(ProviderError::NotSupported)
     }
+    /// Host-managed login-password slots are independent of guest capabilities.
+    fn supports_login_password(&self) -> bool {
+        false
+    }
+
+    fn login_password_slot(&self) -> Result<Option<(String, String)>, ProviderError> {
+        Err(ProviderError::NotSupported)
+    }
+
+    /// Presence is advisory. Restore checks integrity and freshness under the cache key.
+    fn has_login_password_snapshot(&self) -> bool {
+        false
+    }
+
+    /// Perform online primary authentication and commit a fresh snapshot.
+    /// The authorization is scoped to this instance and is consumed by slot administration.
+    async fn authenticate_login_password_slot(
+        &self,
+        _input: UnlockInput,
+    ) -> Result<u128, ProviderError> {
+        Err(ProviderError::NotSupported)
+    }
+
+    async fn enroll_login_password(
+        &self,
+        _authorization: u128,
+        _password: Zeroizing<String>,
+        _label: String,
+    ) -> Result<String, ProviderError> {
+        Err(ProviderError::NotSupported)
+    }
+
+    async fn remove_login_password(
+        &self,
+        _authorization: u128,
+        _id: &str,
+    ) -> Result<(), ProviderError> {
+        Err(ProviderError::NotSupported)
+    }
+
+    async fn unlock_with_login_password(
+        &self,
+        _password: Zeroizing<String>,
+    ) -> Result<(), ProviderError> {
+        Err(ProviderError::NotSupported)
+    }
+
+    async fn change_login_password(
+        &self,
+        _old: Zeroizing<String>,
+        _new: Zeroizing<String>,
+    ) -> Result<(), ProviderError> {
+        Err(ProviderError::NotSupported)
+    }
+
     // Key-wrapping / password management (gated behind Capability::KeyWrapping)
 
     /// Add a password (wrapping entry) to this vault.
@@ -1380,6 +1435,9 @@ pub trait Provider: Send + Sync {
         Err(ProviderError::NotSupported)
     }
 }
+
+/// Password management route, enrolled login slots, and snapshot presence.
+pub type PasswordManagementStatus = (String, Vec<(String, String)>, bool);
 
 /// Get the primary secret for an item using type-aware default attribute.
 ///

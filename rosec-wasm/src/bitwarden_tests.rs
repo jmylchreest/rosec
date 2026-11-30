@@ -212,7 +212,7 @@ impl Drop for Server {
     }
 }
 
-fn fixture_provider(server: &Server) -> WasmProvider {
+fn fixture_provider(server: &Server, offline_cache: bool) -> WasmProvider {
     let wasm = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../rosec-bitwarden-pm/target/wasm32-wasip1/release/rosec_bitwarden_pm.wasm");
     let wasm_bytes =
@@ -245,7 +245,7 @@ fn fixture_provider(server: &Server) -> WasmProvider {
                 json!("00000000-0000-0000-0000-000000000001"),
             ),
         ]),
-        offline_cache: false,
+        offline_cache,
         cache: Default::default(),
         tls_mode: rosec_core::config::TlsMode::Bundled,
         tls_mode_probe: rosec_core::config::TlsMode::Bundled,
@@ -253,7 +253,12 @@ fn fixture_provider(server: &Server) -> WasmProvider {
     })
     .unwrap();
     provider.readiness_probes.clear();
-    provider.capabilities = &[Capability::Sync];
+    if offline_cache {
+        assert!(provider.supports_login_password());
+        provider.capabilities = &[Capability::Sync, Capability::OfflineCache];
+    } else {
+        provider.capabilities = &[Capability::Sync];
+    }
     provider
 }
 
@@ -266,7 +271,7 @@ async fn unlock(provider: &WasmProvider) {
 }
 
 async fn unlocked(server: &Server) -> WasmProvider {
-    let provider = fixture_provider(server);
+    let provider = fixture_provider(server, false);
     unlock(&provider).await;
     provider
 }
@@ -428,4 +433,55 @@ async fn bitwarden_sync_rejected_refresh_requires_unlock() {
         provider.get_secret_attr("fixture-item", "password").await,
         Err(ProviderError::Locked)
     ));
+}
+
+#[test]
+#[ignore = "requires the compiled Bitwarden PM WASM guest; run in provider CI"]
+fn bitwarden_sync_login_password_recovers_session_and_clears_revoked_slot() {
+    crate::cache::tests::with_tmp_home(|| {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let (login, sync) = fixture();
+            let mut steps = initial_steps(login, &sync);
+            steps.push_back(sync_step(Reply::Json(401, json!({}))));
+            steps.push_back(refresh_step(Reply::Json(
+                200,
+                json!({"access_token": "fresh"}),
+            )));
+            steps.push_back(sync_step(Reply::Json(200, sync)));
+            steps.push_back(sync_step(Reply::Json(401, json!({}))));
+            steps.push_back(refresh_step(Reply::Json(
+                400,
+                json!({"error": "invalid_grant"}),
+            )));
+            let server = Server::new(steps);
+
+            let provider = fixture_provider(&server, true);
+            let grant = provider
+                .authenticate_login_password_slot(UnlockInput::Password(PASSWORD.to_owned().into()))
+                .await
+                .unwrap();
+            provider
+                .enroll_login_password(grant, "linux-password".to_owned().into(), "PAM".into())
+                .await
+                .unwrap();
+            drop(provider);
+
+            let provider = fixture_provider(&server, true);
+            provider
+                .unlock_with_login_password("linux-password".to_owned().into())
+                .await
+                .unwrap();
+            assert!(provider.status().await.unwrap().cached);
+            assert_accessible(&provider).await;
+            provider.sync().await.unwrap();
+            assert!(!provider.status().await.unwrap().cached);
+            assert_accessible(&provider).await;
+
+            assert!(matches!(
+                provider.sync().await,
+                Err(ProviderError::AuthFailed)
+            ));
+            assert!(provider.login_password_slot().unwrap().is_none());
+        });
+    });
 }

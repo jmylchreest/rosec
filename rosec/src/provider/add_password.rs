@@ -1,21 +1,43 @@
-//! `rosec provider add-password <id> [--label <label>]`
+//! `rosec provider <id> password add [--login-password] [--label <label>]`
 //!
-//! Add a new unlock password to a vault. The vault must be unlocked (running in
-//! rosecd).
+//! Add a native vault wrapping entry or enroll a local Linux login password.
 
 use anyhow::{Result, bail};
 
 use crate::cli::ProviderAddPasswordArgs;
-use crate::prompt_field;
+use crate::{open_tty_owned_fd, prompt_field};
 
-use super::default_password_label;
+use super::{PasswordManagement, default_password_label, password_management};
 
 pub async fn run(args: ProviderAddPasswordArgs) -> Result<()> {
     let vault_id = args.id.as_str();
-    let proxy = super::password_proxy(vault_id, rosec_core::Capability::KeyWrapping).await?;
 
     // Default label: user@hostname
     let label = args.label.unwrap_or_else(default_password_label);
+
+    let (proxy, management) = password_management(vault_id).await?;
+
+    if let PasswordManagement::LoginPassword { .. } = management {
+        if !args.login_password {
+            bail!(
+                "Provider '{vault_id}' has an offline cache. To let your Linux login password unlock it on this installation, rerun with --login-password."
+            );
+        }
+        let tty = open_tty_owned_fd()?;
+        let entry_id: String = proxy
+            .call("ConfigureLoginPassword", &(vault_id, tty, &label, ""))
+            .await?;
+        println!(
+            "Enrolled Linux login password entry {entry_id} (label: {label}) for '{vault_id}' on this installation."
+        );
+        return Ok(());
+    }
+
+    if args.login_password {
+        bail!(
+            "Native vault '{vault_id}' uses password wrapping. Rerun without --login-password to add a vault password."
+        );
+    }
 
     let current = prompt_field("Current vault password", "", "password").await?;
     let pw = prompt_field("New password", "", "password").await?;

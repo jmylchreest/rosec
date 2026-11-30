@@ -1649,6 +1649,17 @@ impl ServiceState {
         provider_id: &str,
         fields: HashMap<String, Zeroizing<String>>,
     ) -> Result<(), ProviderError> {
+        self.try_auth_provider_mode(provider_id, fields, false)
+            .await
+            .map(|_| ())
+    }
+
+    pub(crate) async fn try_auth_provider_mode(
+        &self,
+        provider_id: &str,
+        fields: HashMap<String, Zeroizing<String>>,
+        login_slot: bool,
+    ) -> Result<Option<u128>, ProviderError> {
         let provider = self.provider_by_id(provider_id).ok_or_else(|| {
             ProviderError::Other(anyhow::anyhow!("provider '{provider_id}' not found"))
         })?;
@@ -1727,11 +1738,54 @@ impl ServiceState {
             }
         };
 
-        provider.unlock(input).await?;
+        let authorization = if login_slot {
+            Some(provider.authenticate_login_password_slot(input).await?)
+        } else {
+            provider.unlock(input).await?;
+            None
+        };
 
+        if login_slot && !self.provider_is_current(provider_id, &provider) {
+            return Err(ProviderError::Locked);
+        }
         self.mark_provider_unlocked(provider_id);
         self.touch_activity();
         info!(provider = %provider_id, "provider authenticated via AuthProvider");
+        Ok(authorization)
+    }
+
+    pub(crate) fn provider_is_current(&self, id: &str, provider: &Arc<dyn Provider>) -> bool {
+        self.provider_by_id(id)
+            .is_some_and(|current| Arc::ptr_eq(&current, provider))
+    }
+
+    pub(crate) async fn finish_local_unlock(
+        self: &Arc<Self>,
+        id: &str,
+        provider: &Arc<dyn Provider>,
+    ) -> Result<(), FdoError> {
+        if !self.provider_is_current(id, provider) {
+            return Err(FdoError::Failed(
+                "Provider was replaced during unlock".into(),
+            ));
+        }
+        self.mark_provider_unlocked(id);
+        self.touch_activity();
+        if let Err(error) = self.refresh_cache_inner().await {
+            warn!(provider = id, %error, "post-unlock cache rebuild failed");
+        }
+        if provider.supports_login_password() {
+            let state = Arc::clone(self);
+            let id = id.to_owned();
+            let provider = Arc::clone(provider);
+            tokio::spawn(async move {
+                if state.provider_is_current(&id, &provider)
+                    && let Err(error) = state.try_sync_provider(&id).await
+                {
+                    debug!(provider = id, %error, "post-unlock sync unavailable");
+                }
+            });
+        }
         Ok(())
     }
 

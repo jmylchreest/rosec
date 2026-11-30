@@ -34,6 +34,14 @@ struct Fixture {
 }
 #[zbus::interface(name = "org.rosec.Daemon")]
 impl Fixture {
+    fn password_management(&self, id: &str) -> rosec_core::PasswordManagementStatus {
+        let route = if id == "work" {
+            "login-password"
+        } else {
+            "native"
+        };
+        (route.into(), Vec::new(), false)
+    }
     fn list_passwords(&self, id: &str) -> Vec<(String, String)> {
         self.calls.lock().unwrap().push(format!("passwords:{id}"));
         vec![("entry".into(), "laptop".into())]
@@ -109,6 +117,18 @@ async fn both_spellings_dispatch_identically_and_scope_instance_operations() {
     assert_eq!(old.status.code(), new.status.code());
     assert_eq!(old.stdout, new.stdout);
     assert_eq!(old.stderr, new.stderr);
+    for args in [
+        &["provider", "work", "password", "add"][..],
+        &["provider", "add-password", "work"][..],
+    ] {
+        let attempt = run(&bus, args).await;
+        assert_eq!(attempt.status.code(), Some(1));
+        assert!(attempt.stdout.is_empty());
+        assert_eq!(
+            String::from_utf8_lossy(&attempt.stderr).trim_end(),
+            "Error: Provider 'work' has an offline cache. To let your Linux login password unlock it on this installation, rerun with --login-password."
+        );
+    }
     let status = run(&bus, &["provider", "personal", "status"]).await;
     assert!(status.status.success());
     assert!(String::from_utf8_lossy(&status.stdout).contains("personal"));

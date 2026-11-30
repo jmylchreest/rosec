@@ -11,8 +11,16 @@ pub async fn run(request: ProviderRequest) -> Result<()> {
             super::auth::run(&ProviderAuthArgs { id, force }).await
         }
         ProviderOperation::Password { action } => match action {
-            PasswordOperation::Add { label } => {
-                super::add_password::run(ProviderAddPasswordArgs { id, label }).await
+            PasswordOperation::Add {
+                label,
+                login_password,
+            } => {
+                super::add_password::run(ProviderAddPasswordArgs {
+                    id,
+                    label,
+                    login_password,
+                })
+                .await
             }
             PasswordOperation::Remove { entry_id } => {
                 super::remove_password::run(&ProviderRemovePasswordArgs { id, entry_id }).await

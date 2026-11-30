@@ -94,6 +94,7 @@ type CallFn = Box<dyn FnOnce(&mut Plugin, &mut bool) + Send + 'static>;
 /// available. The async caller (WasmProvider::new) waits for these on
 /// the init oneshot before returning to its caller.
 pub(crate) struct WasmInitOutputs {
+    pub supports_cache_abi: bool,
     pub capabilities: &'static [rosec_core::Capability],
     pub attribute_descriptors: &'static [rosec_core::AttributeDescriptor],
     pub auth_fields: &'static [rosec_core::AuthField],
@@ -221,6 +222,18 @@ impl WasmWorker {
         } else {
             Err(ProviderError::Locked)
         }
+    }
+
+    pub(crate) fn commit_for_generation<T>(
+        &self,
+        generation: u64,
+        f: impl FnOnce() -> Result<T, ProviderError>,
+    ) -> Result<T, ProviderError> {
+        let control = self.control.lock().unwrap_or_else(|e| e.into_inner());
+        if control.generation != generation {
+            return Err(ProviderError::Locked);
+        }
+        f()
     }
 
     pub(crate) async fn call_for_generation<T, F>(
@@ -365,6 +378,7 @@ impl WasmWorker {
         &self,
         generation: u64,
         mut request: UnlockRequest,
+        resume: bool,
     ) -> Result<SimpleResponse, ProviderError> {
         let control = Arc::clone(&self.control);
         self.call_for_generation(generation, move |plugin| {
@@ -375,7 +389,8 @@ impl WasmWorker {
                 }
                 // Refresh may rotate the credential, so submit it at most once.
                 let session = c.resume_session.take();
-                if request.registration_fields.is_none() && request.auth_fields.is_none() {
+                if resume && request.registration_fields.is_none() && request.auth_fields.is_none()
+                {
                     request.resume_session = session;
                 }
             }
@@ -512,6 +527,8 @@ fn worker_thread_main(
     // 3. Eager metadata queries — once at startup, results outlive the
     // Plugin via Box::leak in the query helpers.
     let outputs = WasmInitOutputs {
+        supports_cache_abi: plugin.function_exists("export_cache")
+            && plugin.function_exists("restore_cache"),
         capabilities: query_capabilities(&mut plugin, &config.id),
         attribute_descriptors: query_attribute_descriptors(&mut plugin, &config.id),
         auth_fields: query_auth_fields(&mut plugin, &config.id),
@@ -1105,6 +1122,136 @@ mod tests {
                     }
                     assert_eq!(std::fs::read(path).unwrap(), before);
                 }
+            });
+        });
+    }
+
+    #[test]
+    fn login_password_restores_a_fresh_snapshot_without_guest_authentication() {
+        use crate::cache::{self, StoreKind};
+        use rosec_core::{Provider, UnlockInput};
+        use std::time::SystemTime;
+
+        cache::tests::with_tmp_home(|| {
+            tokio::runtime::Runtime::new().unwrap().block_on(async {
+                let mut config = cache_fixture_config(false);
+                config.kind = "bitwarden-pm".into();
+                config
+                    .options
+                    .insert("email".into(), "alice@example.test".into());
+                config
+                    .options
+                    .insert("device_id".into(), "test-device".into());
+                let mut wat = String::from_utf8((*config.wasm_bytes).clone()).unwrap();
+                wat.pop();
+                wat.push_str(r#"(func (export "lock") (result i32) call $yes i32.const 0))"#);
+                config.wasm_bytes = Arc::new(wat.into_bytes());
+
+                let provider = crate::WasmProvider::new(config.clone()).unwrap();
+                assert!(provider.supports_login_password());
+                assert!(provider.login_password_slot().unwrap().is_none());
+                let primary = || UnlockInput::Password("primary".to_string().into());
+
+                let handle = provider
+                    .authenticate_login_password_slot(primary())
+                    .await
+                    .unwrap();
+                let entry = provider
+                    .enroll_login_password(handle, "login".to_string().into(), "PAM".into())
+                    .await
+                    .unwrap();
+                assert!(
+                    provider
+                        .enroll_login_password(handle, "other".to_string().into(), "PAM".into())
+                        .await
+                        .is_err()
+                );
+                drop(provider);
+
+                let mut no_auth = config.clone();
+                let wat = String::from_utf8((*config.wasm_bytes).clone())
+                    .unwrap()
+                    .replace(
+                        r#"(export "unlock") (result i32) call $yes i32.const 0"#,
+                        r#"(export "unlock") (result i32) unreachable"#,
+                    );
+                no_auth.wasm_bytes = Arc::new(wat.into_bytes());
+                let reopened = crate::WasmProvider::new(no_auth.clone()).unwrap();
+                assert_eq!(
+                    reopened.login_password_slot().unwrap(),
+                    Some((entry.clone(), "PAM".into()))
+                );
+                assert!(matches!(
+                    reopened
+                        .unlock_with_login_password("wrong".to_string().into())
+                        .await,
+                    Err(ProviderError::AuthFailed)
+                ));
+                reopened
+                    .unlock_with_login_password("login".to_string().into())
+                    .await
+                    .unwrap();
+                reopened
+                    .change_login_password("login".to_string().into(), "new".to_string().into())
+                    .await
+                    .unwrap();
+                assert!(matches!(
+                    reopened
+                        .unlock_with_login_password("login".to_string().into())
+                        .await,
+                    Err(ProviderError::AuthFailed)
+                ));
+                drop(reopened);
+
+                let machine = rosec_core::machine_key::load_or_create().unwrap();
+                let key = cache::derive_cache_key(&machine, "primary", &config.id).unwrap();
+                let old = SystemTime::now() - Duration::from_secs(20 * 86_400);
+                cache::write_store_file_at(&config.id, &key, b"dmF1bHQ=", StoreKind::Vault, old)
+                    .unwrap();
+                let restarted = crate::WasmProvider::new(no_auth.clone()).unwrap();
+                let error = restarted
+                    .unlock_with_login_password("new".to_string().into())
+                    .await
+                    .unwrap_err();
+                assert!(error.to_string().contains("offline cache expired"));
+                assert!(restarted.login_password_slot().unwrap().is_some());
+                drop(restarted);
+
+                no_auth.offline_cache = false;
+                let disabled = crate::WasmProvider::new(no_auth).unwrap();
+                assert!(!disabled.supports_login_password());
+                assert!(matches!(
+                    disabled
+                        .unlock_with_login_password("new".to_string().into())
+                        .await,
+                    Err(ProviderError::NotSupported)
+                ));
+                drop(disabled);
+
+                let provider = crate::WasmProvider::new(config).unwrap();
+                let handle = provider
+                    .authenticate_login_password_slot(primary())
+                    .await
+                    .unwrap();
+                provider
+                    .remove_login_password(handle, &entry)
+                    .await
+                    .unwrap();
+                assert!(provider.login_password_slot().unwrap().is_none());
+
+                let handle = provider
+                    .authenticate_login_password_slot(primary())
+                    .await
+                    .unwrap();
+                provider.lock().await.unwrap();
+                let error = provider
+                    .enroll_login_password(handle, "login".to_string().into(), "PAM".into())
+                    .await
+                    .unwrap_err();
+                assert!(matches!(
+                    error,
+                    ProviderError::AuthFailed | ProviderError::Locked
+                ));
             });
         });
     }

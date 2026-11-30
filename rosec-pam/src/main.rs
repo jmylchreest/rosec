@@ -1,19 +1,12 @@
-//! rosec-pam-unlock — pam_exec hook for unlocking rosec vaults on screen unlock.
+//! rosec-pam-unlock — local password unlock for PAM login and screen unlock.
 //!
-//! Invoked by `pam_exec.so expose_authtok`, which feeds the password on stdin
-//! (NUL-terminated). We forward it to `rosecd` via the D-Bus method
-//! `AuthProviderFromPipe`, passing the password through a pipe fd (SCM_RIGHTS)
+//! Invoked by `pam_rosec.so` or `pam_exec.so expose_authtok`, which supply
+//! the password on stdin. We forward it to `rosecd` via the D-Bus method
+//! `UnlockLocalFromPipe`, passing the password through a pipe fd (SCM_RIGHTS)
 //! so it never lands on the D-Bus wire visible to `dbus-monitor`.
 //!
-//! # Scope: screen unlock only, not initial login
-//!
-//! At initial login `$DBUS_SESSION_BUS_ADDRESS` is unset and `rosecd` is not
-//! yet running, so the connection fails and the helper returns `PAM_IGNORE`
-//! — login is never blocked; vaults simply stay locked until the user
-//! unlocks them interactively (e.g. via `rosec provider auth`).
-//!
-//! Add to a screen-locker's PAM config (`/etc/pam.d/hyprlock`,
-//! `/etc/pam.d/swaylock`, etc), **not** to `/etc/pam.d/login`:
+//! The native PAM module can retry during session startup when the daemon
+//! is ready. For a screen locker, `pam_exec.so` can invoke the helper directly:
 //!
 //! ```text
 //! auth  optional  pam_exec.so  expose_authtok quiet /usr/lib/rosec/rosec-pam-unlock
@@ -431,6 +424,20 @@ async fn probe_once() -> Result<zbus::Proxy<'static>> {
     Ok(proxy)
 }
 
+async fn has_login_password(proxy: &zbus::Proxy<'_>, provider_id: &str) -> bool {
+    let route: Result<rosec_core::PasswordManagementStatus, zbus::Error> =
+        proxy.call("PasswordManagement", &(provider_id,)).await;
+    match route {
+        Ok((mode, slots, _)) => mode == "login-password" && !slots.is_empty(),
+        Err(error) => {
+            debug_log(&format!(
+                "local unlock status unavailable for {provider_id}: {error}"
+            ));
+            false
+        }
+    }
+}
+
 async fn unlock_vaults_async(password: &[u8]) -> Result<()> {
     let proxy = connect_and_wait_for_daemon().await?;
 
@@ -457,7 +464,10 @@ async fn unlock_vaults_async(password: &[u8]) -> Result<()> {
     // Spawn all unlock attempts concurrently.  Each gets its own pipe
     // and D-Bus call — the daemon handles them in parallel.
     let mut handles = Vec::with_capacity(locked.len());
-    for (id, name, _kind, ..) in &locked {
+    for (id, name, kind, ..) in &locked {
+        if kind != "local" && !has_login_password(&proxy, id).await {
+            continue;
+        }
         let pipe_fd = make_password_pipe(password).context("create password pipe")?;
 
         let proxy = proxy.clone();
@@ -466,7 +476,7 @@ async fn unlock_vaults_async(password: &[u8]) -> Result<()> {
         handles.push(tokio::spawn(async move {
             debug_log(&format!("attempting to unlock provider {name} ({id})"));
             let result: Result<bool, zbus::Error> = proxy
-                .call("AuthProviderFromPipe", &(id.as_str(), pipe_fd))
+                .call("UnlockLocalFromPipe", &(id.as_str(), pipe_fd))
                 .await;
             match &result {
                 Ok(true) => {
@@ -585,16 +595,15 @@ async fn change_vault_passwords_async(old_password: &[u8], new_password: &[u8]) 
         .await
         .context("ProviderList call")?;
 
-    // Only attempt password change on unlocked local vault providers.
-    // Locked providers can't have their password changed (they need to
-    // be unlocked first to re-wrap the vault key).
-    let targets: Vec<_> = providers
-        .iter()
-        .filter(|(_, _, kind, locked, ..)| kind == "local" && !locked)
-        .collect();
+    let mut targets = Vec::new();
+    for (id, name, kind, locked, ..) in &providers {
+        if (kind == "local" && !locked) || has_login_password(&proxy, id).await {
+            targets.push((id, name));
+        }
+    }
 
     if targets.is_empty() {
-        debug_log("no unlocked local vault providers found");
+        debug_log("no local password change targets found");
         return Ok(());
     }
 
@@ -605,13 +614,16 @@ async fn change_vault_passwords_async(old_password: &[u8], new_password: &[u8]) 
 
     let mut succeeded: Vec<String> = Vec::new();
     let mut failed: Vec<(String, String)> = Vec::new();
-    for (id, name, ..) in &targets {
+    for (id, name) in &targets {
         let old_pipe = make_password_pipe(old_password).context("create old password pipe")?;
         let new_pipe = make_password_pipe(new_password).context("create new password pipe")?;
 
         debug_log(&format!("changing password for provider {name} ({id})"));
         let result: Result<(), zbus::Error> = proxy
-            .call("ChangeProviderPassword", &(id.as_str(), old_pipe, new_pipe))
+            .call(
+                "ChangeLoginPasswordFromPipes",
+                &(id.as_str(), old_pipe, new_pipe),
+            )
             .await;
 
         match result {

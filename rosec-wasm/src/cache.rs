@@ -48,6 +48,9 @@ use sha2::{Digest, Sha256};
 use tracing::{debug, info, warn};
 use zeroize::Zeroizing;
 
+#[path = "login_slot.rs"]
+pub(crate) mod login_slot;
+
 type HmacSha256 = Hmac<Sha256>;
 type Aes256CbcDec = Decryptor<Aes256>;
 type Aes256CbcEnc = Encryptor<Aes256>;
@@ -141,6 +144,11 @@ pub(crate) fn derive_store_key(
     provider_id: &str,
     kind: StoreKind,
 ) -> Result<CacheKey, ProviderError> {
+    let salt = Sha256::digest([kind.domain(), provider_id.as_bytes()].concat());
+    derive_key(machine_key, password.as_bytes(), &salt)
+}
+
+fn derive_key(machine_key: &[u8], password: &[u8], salt: &[u8]) -> Result<CacheKey, ProviderError> {
     let _guard = crate::wasm_cred::KDF_LOCK
         .lock()
         .map_err(|_| ProviderError::Unavailable("Cache KDF unavailable".into()))?;
@@ -154,12 +162,9 @@ pub(crate) fn derive_store_key(
         params,
     )
     .map_err(|_| ProviderError::Unavailable("Invalid cache KDF".into()))?;
-    // The random installation key is Argon2's secret; a stable domain/provider
-    // salt allows derivation before opening the cache, without storing a password.
-    let salt = Sha256::digest([kind.domain(), provider_id.as_bytes()].concat());
     let mut key_bytes = Zeroizing::new([0u8; 64]);
     argon
-        .hash_password_into_with_memory(password.as_bytes(), &salt, key_bytes.as_mut(), &mut memory)
+        .hash_password_into_with_memory(password, salt, key_bytes.as_mut(), &mut memory)
         .map_err(|_| ProviderError::Unavailable("Cache key derivation failed".into()))?;
 
     Ok(CacheKey { data: key_bytes })
@@ -385,6 +390,11 @@ fn read_store_file_at(
     );
 
     Ok(Some((result, cache_time)))
+}
+
+/// Clear an enrolled login-password slot when detaching a provider.
+pub fn delete_login_password_slot(provider_id: &str) -> Result<(), ProviderError> {
+    login_slot::delete(provider_id)
 }
 
 /// Delete the cache file for a provider.
