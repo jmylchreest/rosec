@@ -8,6 +8,7 @@ Preferred instance syntax:
   rosec provider personal password remove ENTRY_ID
   rosec provider personal password list
   rosec provider personal password change
+  rosec provider personal password reset
 
 Use `rosec provider --id auth unlock` when an ID matches a management command.
 Management commands (list, add, attach, detach, remove, enable, disable, kinds,

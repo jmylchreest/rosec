@@ -833,6 +833,8 @@ pub enum PasswordOperation {
     },
     List,
     Change,
+    /// Replace every unlock password; provider must already be unlocked
+    Reset,
 }
 #[derive(Parser)]
 #[command(name = "rosec provider <id>")]
