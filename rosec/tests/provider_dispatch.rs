@@ -77,6 +77,10 @@ async fn run(bus: &PrivateBus, args: &[&str]) -> std::process::Output {
             .args(args)
             .env("DBUS_SESSION_BUS_ADDRESS", address)
             .env_remove("ROSEC_SOCKET")
+            // Keep CLI output assertions independent of the test runner's
+            // backtrace settings.
+            .env("RUST_BACKTRACE", "0")
+            .env("RUST_LIB_BACKTRACE", "0")
             .output()
             .unwrap()
     })
