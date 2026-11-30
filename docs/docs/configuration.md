@@ -257,6 +257,27 @@ be listed; items are deduplicated across them (see [Deduplication](#deduplicatio
 | `offline_cache` | bool | no | Enable encrypted offline cache export/restore for providers that declare the `OfflineCache` capability. Default: `true`. |
 | `unlock_timeout_secs` | integer | no | Maximum seconds to wait for this provider's unlock (readiness probes + authentication) during the parallel multi-provider unlock flow. If exceeded, the attempt is cancelled without blocking other providers. Default: `30`. |
 
+### `[provider.cache]` — Offline vault freshness
+
+`max_age_days` sets how long this provider may restore a vault snapshot offline.
+It defaults to 10 whole days. Set it to `0` to disable the local age check.
+Age starts at the last successful online unlock or sync that confirmed the
+snapshot, even when the contents stayed the same. Existing snapshots use their
+authenticated write time. Failed syncs and offline reads leave that time intact.
+
+```toml
+[[provider]]
+id = "work"
+kind = "bitwarden-pm"
+
+[provider.cache]
+max_age_days = 3
+```
+
+`offline_cache = false` on the provider disables vault cache export and restore
+for every age setting. Refresh tokens and remembered two-factor authentication
+have independent expiration policies.
+
 ### `[provider.autolock]` — Per-provider autolock overrides
 
 Each provider can have its own `[provider.autolock]` sub-table. Fields not

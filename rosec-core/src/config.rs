@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -329,6 +330,28 @@ impl Default for PromptTheme {
     }
 }
 
+/// Host policy for the provider's encrypted offline vault snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ProviderCacheConfig {
+    /// Whole days since online confirmation. Zero disables local expiration.
+    pub max_age_days: u32,
+}
+
+impl ProviderCacheConfig {
+    pub const DEFAULT: Self = Self { max_age_days: 10 };
+
+    pub const fn max_age(self) -> Duration {
+        Duration::from_secs(self.max_age_days as u64 * 86_400)
+    }
+}
+
+impl Default for ProviderCacheConfig {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
 /// A unified provider configuration entry.
 ///
 /// Covers both local vaults (`kind = "local"`) and external providers
@@ -484,6 +507,10 @@ pub struct ProviderEntry {
     #[serde(default = "default_true")]
     pub offline_cache: bool,
 
+    /// Age policy applied when restoring this provider's offline vault.
+    #[serde(default)]
+    pub cache: ProviderCacheConfig,
+
     /// TLS certificate verification mode for guest HTTP requests.
     ///
     /// - `"bundled"` (default) — use Mozilla's bundled root certificates.
@@ -627,6 +654,7 @@ impl std::fmt::Debug for ProviderEntry {
             .field("return_attr", &self.return_attr)
             .field("match_attr", &self.match_attr)
             .field("offline_cache", &self.offline_cache)
+            .field("cache", &self.cache)
             .field("tls_mode", &self.tls_mode)
             .field("tls_mode_probe", &self.tls_mode_probe)
             .field("unlock_timeout_secs", &self.unlock_timeout_secs)
@@ -1312,6 +1340,45 @@ mod tests {
         "#;
         let cfg: Config = toml::from_str(toml_str).unwrap();
         assert!((cfg.provider[0].effective_cache_sync_modifier() - 5.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn provider_cache_age_policy() {
+        for (cache, days) in [
+            ("", 10),
+            ("[provider.cache]", 10),
+            ("[provider.cache]\nmax_age_days = 0", 0),
+            ("[provider.cache]\nmax_age_days = 2", 2),
+            ("[provider.cache]\nmax_age_days = 30", 30),
+        ] {
+            let source =
+                format!("[[provider]]\nid = 'a'\nkind = 'wasm'\noffline_cache = false\n{cache}");
+            let cfg: Config = toml::from_str(&source).unwrap();
+            assert_eq!(
+                cfg.provider[0].cache.max_age(),
+                Duration::from_secs(days * 86_400)
+            );
+            assert!(!cfg.provider[0].offline_cache);
+        }
+    }
+
+    #[test]
+    fn provider_cache_age_rejects_invalid_values() {
+        for value in [
+            "-1",
+            "2.5",
+            "'10'",
+            "true",
+            "[]",
+            "4294967296",
+            "213503982334602", // One day beyond what fits in u64 seconds.
+        ] {
+            let source = format!(
+                "[[provider]]\nid = 'a'\nkind = 'wasm'\n[provider.cache]\nmax_age_days = {value}"
+            );
+            let err = toml::from_str::<Config>(&source).unwrap_err();
+            assert!(err.to_string().contains("max_age_days"), "{err}");
+        }
     }
 
     /// Build a minimal `kind = "local"` entry for conflict-check tests.

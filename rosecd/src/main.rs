@@ -1924,6 +1924,7 @@ async fn build_single_provider(
                 allowed_files: resolved.allowed_files,
                 options: guest_options,
                 offline_cache: entry.offline_cache,
+                cache: entry.cache,
                 tls_mode: entry.tls_mode.clone(),
                 tls_mode_probe: entry
                     .tls_mode_probe
