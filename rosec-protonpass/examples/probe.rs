@@ -834,6 +834,7 @@ fn host_cache_probe(
         allowed_files: vec![],
         options: std::collections::HashMap::from([("api_url".into(), json!(api))]),
         offline_cache: true,
+        cache: Default::default(),
         tls_mode: rosec_core::config::TlsMode::Bundled,
         tls_mode_probe: rosec_core::config::TlsMode::Bundled,
         unlock_timeout_secs: 60,

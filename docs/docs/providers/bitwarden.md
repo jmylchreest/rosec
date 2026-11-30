@@ -67,6 +67,25 @@ The provider syncs automatically on a configurable interval. To trigger a sync i
 rosec sync
 ```
 
+## Offline vault cache
+
+When Bitwarden is unreachable during unlock, rosec can restore the encrypted
+vault snapshot using your master password. The snapshot is eligible for offline
+restore for 10 days after the last successful online unlock or sync that
+confirmed it, even if the vault contents stayed the same.
+
+Set a different limit under your existing Bitwarden provider:
+
+```toml
+[provider.cache]
+max_age_days = 3
+```
+
+Set `max_age_days = 0` to disable the local age check. Set `offline_cache = false`
+directly in the provider entry to disable offline vault caching. Bitwarden refresh
+tokens and remembered two-factor login each follow their own expiry policy.
+See [provider cache configuration](../configuration.md#providercache--offline-vault-freshness).
+
 ## Accessing items
 
 All Bitwarden items are available through the standard D-Bus Secret Service API. Use `rosec` to search and retrieve:

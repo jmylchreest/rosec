@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Arc;
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use base64::Engine;
@@ -73,6 +73,8 @@ pub struct WasmProviderConfig {
     /// offline unlock are suppressed even if the guest declares
     /// `Capability::OfflineCache`.  Defaults to `true`.
     pub offline_cache: bool,
+    /// Host-side age policy for restoring an offline vault snapshot.
+    pub cache: rosec_core::config::ProviderCacheConfig,
     /// TLS certificate verification mode for guest HTTP requests.
     pub tls_mode: rosec_core::config::TlsMode,
     /// TLS certificate verification mode for readiness probes.
@@ -128,9 +130,9 @@ pub struct WasmProvider {
     cached: std::sync::atomic::AtomicBool,
     /// Timestamp of the last successful cache write-back to disk.
     last_cache_write: std::sync::Mutex<Option<std::time::SystemTime>>,
-    /// SHA-256 hash of the last blob written to the cache file.
-    /// Used to skip redundant writes when the guest state hasn't changed.
-    last_cache_blob_hash: std::sync::Mutex<Option<[u8; 32]>>,
+    /// Serialize unlock/restore and sync through export so the exported snapshot
+    /// belongs to the online operation that confirmed it.
+    cache_operation: tokio::sync::Mutex<()>,
     /// Handle to the real-time notifications background task.
     /// Present when the provider is unlocked and declares `Capability::Notifications`.
     /// Dropped on lock (cancels the WebSocket connection).
@@ -198,7 +200,7 @@ impl WasmProvider {
             cache_key: std::sync::Mutex::new(None),
             cached: std::sync::atomic::AtomicBool::new(false),
             last_cache_write: std::sync::Mutex::new(None),
-            last_cache_blob_hash: std::sync::Mutex::new(None),
+            cache_operation: tokio::sync::Mutex::new(()),
             notifications_handle: std::sync::Mutex::new(None),
         })
     }
@@ -334,7 +336,7 @@ impl WasmProvider {
                 ))
             })?;
 
-            let max_age = crate::cache::DEFAULT_MAX_CACHE_AGE;
+            let max_age = self.config.cache.max_age();
             let (plaintext, cache_time) =
                 crate::cache::read_cache_file(&self.config.id, cache_key, max_age)?.ok_or_else(
                     || ProviderError::Unavailable("no offline cache available".to_string()),
@@ -403,13 +405,12 @@ impl WasmProvider {
     /// Best-effort: logs warnings on failure but does not propagate errors
     /// (cache is a nice-to-have, not a hard requirement for the unlock/sync
     /// path to succeed).
-    async fn try_export_cache(&self) {
+    async fn try_export_cache(&self, generation: u64, confirmed_at: SystemTime) {
         use crate::protocol::ExportCacheResponse;
-        use sha2::{Digest, Sha256};
 
         let resp: Option<ExportCacheResponse> = match self
             .worker
-            .call(|plugin| {
+            .call_for_generation(generation, |plugin| {
                 if !plugin.function_exists("export_cache") {
                     return (
                         Ok::<Option<ExportCacheResponse>, ProviderError>(None),
@@ -453,23 +454,6 @@ impl WasmProvider {
             return;
         };
 
-        // Skip the write if the blob hasn't changed since the last write.
-        let blob_bytes = blob_b64.as_bytes();
-        let blob_hash: [u8; 32] = Sha256::digest(blob_bytes).into();
-        {
-            let prev_hash = self
-                .last_cache_blob_hash
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if prev_hash.as_ref() == Some(&blob_hash) {
-                debug!(
-                    provider = %self.config.id,
-                    "cache blob unchanged — skipping write"
-                );
-                return;
-            }
-        }
-
         let cache_key_guard = self.cache_key.lock().unwrap_or_else(|e| e.into_inner());
         let Some(cache_key) = cache_key_guard.as_ref() else {
             debug!(
@@ -479,16 +463,22 @@ impl WasmProvider {
             return;
         };
 
-        match crate::cache::write_cache_file(&self.config.id, cache_key, blob_bytes) {
+        if self.worker.check_generation(generation).is_err() {
+            return;
+        }
+        // The authenticated timestamp advances even for byte-identical exports.
+        match crate::cache::write_store_file_at(
+            &self.config.id,
+            cache_key,
+            blob_b64.as_bytes(),
+            crate::cache::StoreKind::Vault,
+            confirmed_at,
+        ) {
             Ok(write_time) => {
                 *self
                     .last_cache_write
                     .lock()
                     .unwrap_or_else(|e| e.into_inner()) = Some(write_time);
-                *self
-                    .last_cache_blob_hash
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = Some(blob_hash);
             }
             Err(e) => {
                 warn!(
@@ -510,6 +500,14 @@ impl WasmProvider {
     /// operation (export, import, offline unlock fallback) to proceed.
     fn offline_cache_enabled(&self) -> bool {
         self.config.offline_cache && self.capabilities().contains(&Capability::OfflineCache)
+    }
+
+    async fn begin_cache_operation(&self) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+        if self.offline_cache_enabled() {
+            Some(self.cache_operation.lock().await)
+        } else {
+            None
+        }
     }
 
     /// Fire a provider callback if one is registered.
@@ -790,6 +788,9 @@ impl Provider for WasmProvider {
             }
         }
         let generation = self.worker.generation();
+        let cache_operation = self.begin_cache_operation().await;
+        let has_offline_cache = cache_operation.is_some();
+        self.worker.check_generation(generation)?;
         let mut unlock_guard = UnlockGuard {
             provider: self,
             done: false,
@@ -802,8 +803,6 @@ impl Provider for WasmProvider {
             UnlockInput::WithRegistration { password, .. }
             | UnlockInput::WithAuth { password, .. } => password,
         };
-
-        let has_offline_cache = self.offline_cache_enabled();
 
         // Try readiness probes.  If they fail and we have a cache, attempt
         // offline unlock instead of propagating the error immediately.
@@ -967,6 +966,7 @@ impl Provider for WasmProvider {
         };
 
         let resp = result?;
+        let confirmed_at = SystemTime::now();
         self.worker.check_generation(generation)?;
         if let Some(context) = auth_cache {
             self.persist_auth_cache(context, resp.ok, generation)
@@ -1011,7 +1011,7 @@ impl Provider for WasmProvider {
 
             // Update the cached last-sync timestamp (unlock = first sync).
             if let Ok(mut guard) = self.last_sync_time.lock() {
-                *guard = Some(chrono::Utc::now());
+                *guard = Some(confirmed_at.into());
             }
 
             // Export and persist cache for offline use.
@@ -1019,7 +1019,7 @@ impl Provider for WasmProvider {
                 info!(provider = %self.config.id, "deriving cache key for offline cache");
                 self.derive_and_store_cache_key(password_ref.as_str(), generation)
                     .await;
-                self.try_export_cache().await;
+                self.try_export_cache(generation, confirmed_at).await;
             }
 
             self.worker.check_generation(generation)?;
@@ -1062,10 +1062,6 @@ impl Provider for WasmProvider {
             *self.cache_key.lock().unwrap_or_else(|e| e.into_inner()) = None;
             self.cached
                 .store(false, std::sync::atomic::Ordering::Relaxed);
-            *self
-                .last_cache_blob_hash
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = None;
             // Note: last_cache_write is intentionally NOT reset — it reflects
             // when the file was last written, which is useful even after lock.
 
@@ -1081,6 +1077,8 @@ impl Provider for WasmProvider {
     }
 
     async fn sync(&self) -> Result<(), ProviderError> {
+        let generation = self.worker.generation();
+        let cache_operation = self.begin_cache_operation().await;
         // Background sync — use quick mode so we don't block for ~100 s
         // on exponential backoff when the network is down.
         let readiness_result = self.wait_for_readiness(true).await;
@@ -1105,7 +1103,7 @@ impl Provider for WasmProvider {
         // signalled by the inner `Ok(None)`.
         let resp: SimpleResponse = match self
             .worker
-            .call(|plugin| {
+            .call_for_generation(generation, |plugin| {
                 if !plugin.function_exists("sync") {
                     return (
                         Ok::<Option<SimpleResponse>, ProviderError>(None),
@@ -1122,15 +1120,16 @@ impl Provider for WasmProvider {
         };
         if resp.ok {
             // Sync succeeded — data confirmed live.
+            let confirmed_at = SystemTime::now();
             self.cached
                 .store(false, std::sync::atomic::Ordering::Relaxed);
 
             if let Ok(mut guard) = self.last_sync_time.lock() {
-                *guard = Some(chrono::Utc::now());
+                *guard = Some(confirmed_at.into());
             }
 
-            if self.offline_cache_enabled() {
-                self.try_export_cache().await;
+            if cache_operation.is_some() {
+                self.try_export_cache(generation, confirmed_at).await;
             }
 
             // (Re)start notifications if we just recovered from cached mode

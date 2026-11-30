@@ -22,7 +22,7 @@ Use a matching rosec host version and keep plugin signature verification enabled
 | Alias | The alias email address is public. Alias management and mailbox destinations are not exposed. |
 | Custom | Text, hidden, TOTP and timestamp values are sensitive, named `custom.SECTION.FIELD` or `custom.FIELD`. Duplicate names reject the sync. |
 | Passkeys | Existing ES256 and Ed25519 synced credentials can sign through rosec FIDO2. Creation and counter updates are unsupported. |
-| Offline cache | Encrypted local snapshot, password and installation bound; maximum age ten days. |
+| Offline cache | Encrypted local snapshot, password and installation bound; maximum age defaults to ten days (`[provider.cache].max_age_days`). |
 | Notifications | No push subscription; use periodic/manual full sync. |
 | Write / password change | Intentionally unsupported. Use Proton's applications to edit vault contents. |
 

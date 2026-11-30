@@ -18,7 +18,7 @@
 //!
 //! ```text
 //! version: u8 = 2
-//! timestamp: i64 (unix epoch seconds, BE)
+//! timestamp: i64 (last online confirmation, unix epoch seconds, BE)
 //! iv: [u8; 16]
 //! ciphertext_len: u32 (BE)
 //! ciphertext: [u8; ciphertext_len]
@@ -91,7 +91,8 @@ impl StoreKind {
 }
 
 /// Default maximum cache age (10 days).
-pub const DEFAULT_MAX_CACHE_AGE: Duration = Duration::from_secs(10 * 24 * 60 * 60);
+pub const DEFAULT_MAX_CACHE_AGE: Duration =
+    rosec_core::config::ProviderCacheConfig::DEFAULT.max_age();
 
 /// A 64-byte cache key: 32 bytes encryption + 32 bytes MAC.
 ///
@@ -181,6 +182,16 @@ pub(crate) fn write_store_file(
     plaintext: &[u8],
     kind: StoreKind,
 ) -> Result<SystemTime, ProviderError> {
+    write_store_file_at(provider_id, key, plaintext, kind, SystemTime::now())
+}
+
+pub(crate) fn write_store_file_at(
+    provider_id: &str,
+    key: &CacheKey,
+    plaintext: &[u8],
+    kind: StoreKind,
+    timestamp: SystemTime,
+) -> Result<SystemTime, ProviderError> {
     if plaintext.len() > kind.max_bytes() - 128 {
         return Err(ProviderError::Unavailable("Cache too large".into()));
     }
@@ -195,8 +206,7 @@ pub(crate) fn write_store_file(
         })?;
     }
 
-    let now = SystemTime::now();
-    let timestamp = now
+    let timestamp = timestamp
         .duration_since(UNIX_EPOCH)
         .unwrap_or(Duration::ZERO)
         .as_secs() as i64;
@@ -242,7 +252,7 @@ pub(crate) fn write_store_file(
         "wrote encrypted provider cache file"
     );
 
-    Ok(now)
+    Ok(SystemTime::now())
 }
 
 /// Read and decrypt the cache file.
@@ -269,6 +279,16 @@ pub(crate) fn read_store_file(
     key: &CacheKey,
     max_age: Duration,
     kind: StoreKind,
+) -> Result<Option<CacheContents>, ProviderError> {
+    read_store_file_at(provider_id, key, max_age, kind, SystemTime::now())
+}
+
+fn read_store_file_at(
+    provider_id: &str,
+    key: &CacheKey,
+    max_age: Duration,
+    kind: StoreKind,
+    now: SystemTime,
 ) -> Result<Option<CacheContents>, ProviderError> {
     let path = store_file_path(provider_id, kind)?;
 
@@ -331,26 +351,22 @@ pub(crate) fn read_store_file(
     let cache_time = UNIX_EPOCH
         .checked_add(Duration::from_secs(seconds))
         .ok_or_else(|| ProviderError::Unavailable("Invalid cache timestamp".into()))?;
-    if cache_time > SystemTime::now() + Duration::from_secs(300) {
+    if cache_time > now + Duration::from_secs(300) {
         return Err(ProviderError::Unavailable("Invalid cache timestamp".into()));
     }
-    if max_age > Duration::ZERO {
-        let age = SystemTime::now()
-            .duration_since(cache_time)
-            .unwrap_or(Duration::ZERO);
-        if age > max_age {
-            let days = age.as_secs() / 86400;
-            let max_days = max_age.as_secs() / 86400;
-            warn!(
-                provider = %provider_id,
-                age_days = days,
-                max_days = max_days,
-                "offline cache expired"
-            );
-            return Err(ProviderError::Unavailable(format!(
-                "offline cache expired ({days} days old, max {max_days})"
-            )));
-        }
+    let age = now.duration_since(cache_time).unwrap_or(Duration::ZERO);
+    if !max_age.is_zero() && age > max_age {
+        let days = age.as_secs() / 86400;
+        let max_days = max_age.as_secs() / 86400;
+        warn!(
+            provider = %provider_id,
+            age_days = days,
+            max_days = max_days,
+            "offline cache expired"
+        );
+        return Err(ProviderError::Unavailable(format!(
+            "offline cache expired ({days} days old, max {max_days})"
+        )));
     }
 
     let mut buf = Zeroizing::new(ciphertext.to_vec());
@@ -364,10 +380,7 @@ pub(crate) fn read_store_file(
 
     debug!(
         provider = %provider_id,
-        cache_age_secs = SystemTime::now()
-            .duration_since(cache_time)
-            .unwrap_or(Duration::ZERO)
-            .as_secs(),
+        cache_age_secs = age.as_secs(),
         "read encrypted provider cache file"
     );
 
@@ -461,7 +474,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -507,16 +520,21 @@ mod tests {
         });
     }
 
-    fn with_tmp_home(f: impl FnOnce()) {
+    pub(crate) fn with_tmp_home(f: impl FnOnce()) {
         use std::sync::atomic::{AtomicU64, Ordering};
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
         let tmp = std::env::temp_dir().join(format!("rosec-cache-test-{}-{n}", std::process::id()));
         std::fs::create_dir_all(&tmp).unwrap();
         let _guard = crate::TEST_ENV_MUTEX.lock().unwrap();
+        let previous = std::env::var_os("XDG_DATA_HOME");
         unsafe { std::env::set_var("XDG_DATA_HOME", &tmp) };
         f();
-        unsafe { std::env::remove_var("XDG_DATA_HOME") };
+        if let Some(previous) = previous {
+            unsafe { std::env::set_var("XDG_DATA_HOME", previous) };
+        } else {
+            unsafe { std::env::remove_var("XDG_DATA_HOME") };
+        }
         drop(_guard);
         let _ = std::fs::remove_dir_all(&tmp);
     }
@@ -605,20 +623,35 @@ mod tests {
     }
 
     #[test]
-    fn expired_cache_rejected() {
+    fn cache_expires_after_the_maximum_age() {
         with_tmp_home(|| {
-            let key = derive_cache_key(&test_machine_key(), "pw", "prov").unwrap();
-            write_cache_file("prov", &key, b"old data").unwrap();
+            let key = CacheKey {
+                data: Zeroizing::new([5; 64]),
+            };
+            let written_at = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+            let kind = StoreKind::Vault;
+            write_store_file_at("prov", &key, b"test snapshot", kind, written_at).unwrap();
 
-            // Read with zero max_age = no expiry check.
-            let result = read_cache_file("prov", &key, Duration::ZERO);
-            assert!(result.unwrap().is_some());
+            let boundary = written_at + DEFAULT_MAX_CACHE_AGE;
+            let tick = Duration::from_nanos(1);
+            for now in [boundary - tick, boundary] {
+                let (_, timestamp) =
+                    read_store_file_at("prov", &key, DEFAULT_MAX_CACHE_AGE, kind, now)
+                        .unwrap()
+                        .unwrap();
+                assert_eq!(timestamp, written_at);
+            }
 
-            // Read with 1-nanosecond max_age — should be expired immediately.
-            let err = read_cache_file("prov", &key, Duration::from_nanos(1)).unwrap_err();
+            let now = boundary + tick;
+            let error =
+                read_store_file_at("prov", &key, DEFAULT_MAX_CACHE_AGE, kind, now).unwrap_err();
             assert!(
-                matches!(err, ProviderError::Unavailable(_)),
-                "expected Unavailable, got {err:?}"
+                matches!(error, ProviderError::Unavailable(reason) if reason.contains("offline cache expired"))
+            );
+            assert!(
+                read_store_file_at("prov", &key, Duration::ZERO, kind, now)
+                    .unwrap()
+                    .is_some()
             );
         });
     }

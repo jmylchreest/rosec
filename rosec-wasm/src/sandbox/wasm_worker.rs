@@ -845,6 +845,7 @@ mod tests {
             allowed_files: vec![],
             options: Default::default(),
             offline_cache: false,
+            cache: Default::default(),
             tls_mode: rosec_core::config::TlsMode::Bundled,
             tls_mode_probe: rosec_core::config::TlsMode::Bundled,
             unlock_timeout_secs: 30,
@@ -862,26 +863,197 @@ mod tests {
         assert_eq!(invoke(worker, "read").await.unwrap(), vec![0]);
     }
 
+    fn reply(name: &str, json: &str) -> String {
+        let mut wat = format!(
+            "(func ${name} (local $p i64) i64.const {} call $alloc local.set $p ",
+            json.len()
+        );
+        for (i, byte) in json.bytes().enumerate() {
+            wat.push_str(&format!(
+                "local.get $p i64.const {i} i64.add i32.const {byte} call $store "
+            ));
+        }
+        wat.push_str(&format!(
+            "local.get $p i64.const {} call $output)",
+            json.len()
+        ));
+        wat
+    }
+
+    fn cache_fixture_config(offline: bool) -> crate::WasmProviderConfig {
+        let mut cfg = config();
+        let mut wat = String::from_utf8((*cfg.wasm_bytes).clone()).unwrap();
+        wat.pop();
+        wat.push_str(&reply("yes", r#"{"ok":true}"#));
+        wat.push_str(&reply("no", r#"{"ok":false,"error":"sync failed"}"#));
+        wat.push_str(&reply("blob", r#"{"ok":true,"blob_b64":"dmF1bHQ="}"#));
+        wat.push_str(&reply("caps", r#"{"capabilities":["offline_cache"]}"#));
+        if offline {
+            // This host is outside the empty allowlist. No network I/O occurs.
+            wat.push_str(&reply(
+                "probes",
+                r#"{"probes":[{"kind":"tcp","host":"offline.invalid","port":443}]}"#,
+            ));
+            wat.push_str(
+                r#"(func (export "readiness_probes") (result i32) call $probes i32.const 0)"#,
+            );
+        }
+        wat.push_str(
+            r#"
+            (func (export "capabilities") (result i32) call $caps i32.const 0)
+            (func (export "unlock") (result i32) call $yes i32.const 0)
+            (func (export "restore_cache") (result i32) call $yes i32.const 0)
+            (func (export "export_cache") (result i32) call $blob i32.const 0)
+            (func (export "sync") (result i32)
+                global.get $secret if call $no
+                else i32.const 1 global.set $secret call $yes end i32.const 0)
+        )"#,
+        );
+        cfg.wasm_bytes = Arc::new(wat.into_bytes());
+        cfg.offline_cache = true;
+        cfg
+    }
+
+    #[test]
+    fn unchanged_sync_renews_vault_cache_only_on_success() {
+        use crate::cache::{self, StoreKind};
+        use rosec_core::{Provider, UnlockInput};
+        use std::time::SystemTime;
+        cache::tests::with_tmp_home(|| {
+            tokio::runtime::Runtime::new().unwrap().block_on(async {
+                let cfg = cache_fixture_config(false);
+                let id = cfg.id.clone();
+                let provider = crate::WasmProvider::new(cfg).unwrap();
+                provider
+                    .unlock(UnlockInput::Password("pw".to_string().into()))
+                    .await
+                    .unwrap();
+
+                let machine = rosec_core::machine_key::load_or_create().unwrap();
+                let key = cache::derive_cache_key(&machine, "pw", &id).unwrap();
+                let (snapshot, _) = cache::read_cache_file(&id, &key, Duration::ZERO)
+                    .unwrap()
+                    .unwrap();
+                let old = SystemTime::now() - Duration::from_secs(20 * 86_400);
+                cache::write_store_file_at(&id, &key, &snapshot, StoreKind::Vault, old).unwrap();
+
+                provider.sync().await.unwrap();
+                let (renewed, confirmed) =
+                    cache::read_cache_file(&id, &key, cache::DEFAULT_MAX_CACHE_AGE)
+                        .unwrap()
+                        .unwrap();
+                assert_eq!(renewed, snapshot);
+                assert!(confirmed > old);
+
+                let path = cache::store_file_path(&id, StoreKind::Vault).unwrap();
+                let before = std::fs::read(&path).unwrap();
+                assert!(provider.sync().await.is_err());
+                assert_eq!(std::fs::read(path).unwrap(), before);
+            });
+        });
+    }
+
+    #[test]
+    fn disabled_offline_cache_skips_writes_even_with_unlimited_age() {
+        use crate::cache::{self, StoreKind};
+        use rosec_core::{Provider, UnlockInput};
+
+        cache::tests::with_tmp_home(|| {
+            tokio::runtime::Runtime::new().unwrap().block_on(async {
+                let mut cfg = cache_fixture_config(false);
+                cfg.offline_cache = false;
+                cfg.cache.max_age_days = 0;
+                let path = cache::store_file_path(&cfg.id, StoreKind::Vault).unwrap();
+                let provider = crate::WasmProvider::new(cfg).unwrap();
+                provider
+                    .unlock(UnlockInput::Password("pw".to_string().into()))
+                    .await
+                    .unwrap();
+                provider.sync().await.unwrap();
+                assert!(!path.exists());
+            });
+        });
+    }
+
+    #[test]
+    fn offline_unlock_enforces_each_providers_cache_age_without_renewal() {
+        use crate::cache::{self, StoreKind};
+        use rosec_core::{Provider, UnlockInput, config::Config};
+        use std::time::SystemTime;
+        let policies: Config = toml::from_str(
+            r#"
+            [[provider]]
+            id = "work"
+            kind = "test"
+            [provider.cache]
+            max_age_days = 2
+            [[provider]]
+            id = "personal"
+            kind = "test"
+            [provider.cache]
+            max_age_days = 30
+            [[provider]]
+            id = "unlimited"
+            kind = "test"
+            [provider.cache]
+            max_age_days = 0
+            [[provider]]
+            id = "default"
+            kind = "test"
+        "#,
+        )
+        .unwrap();
+        cache::tests::with_tmp_home(|| {
+            tokio::runtime::Runtime::new().unwrap().block_on(async {
+                let now = SystemTime::now();
+                let machine = rosec_core::machine_key::load_or_create().unwrap();
+                let template = cache_fixture_config(true);
+                // Exercise overrides and the omitted policy on the restore path.
+                for (entry, (age_days, expires)) in policies.provider.into_iter().zip([
+                    (5, true),
+                    (15, false),
+                    (365, false),
+                    (11, true),
+                ]) {
+                    let old = now - Duration::from_secs(age_days * 86_400);
+                    let key = cache::derive_cache_key(&machine, "pw", &entry.id).unwrap();
+                    cache::write_store_file_at(&entry.id, &key, b"dmF1bHQ=", StoreKind::Vault, old)
+                        .unwrap();
+                    let path = cache::store_file_path(&entry.id, StoreKind::Vault).unwrap();
+                    let before = std::fs::read(&path).unwrap();
+                    let cfg = crate::WasmProviderConfig {
+                        id: entry.id,
+                        cache: entry.cache,
+                        ..template.clone()
+                    };
+                    let provider = crate::WasmProvider::new(cfg).unwrap();
+                    let result = provider
+                        .unlock(UnlockInput::Password("pw".to_string().into()))
+                        .await;
+                    if expires {
+                        assert!(
+                            result
+                                .unwrap_err()
+                                .to_string()
+                                .contains("offline cache expired")
+                        );
+                    } else {
+                        result.unwrap();
+                        assert_eq!(
+                            provider.last_synced_at().unwrap().timestamp(),
+                            chrono::DateTime::<chrono::Utc>::from(old).timestamp()
+                        );
+                    }
+                    assert_eq!(std::fs::read(path).unwrap(), before);
+                }
+            });
+        });
+    }
+
     #[test]
     fn provider_registration_survives_restart_and_rejects_wrong_password() {
         use rosec_core::{Provider, UnlockInput};
         use zeroize::Zeroizing;
-        fn reply(name: &str, json: &str) -> String {
-            let mut wat = format!(
-                "(func ${name} (local $p i64) i64.const {} call $alloc local.set $p ",
-                json.len()
-            );
-            for (i, byte) in json.bytes().enumerate() {
-                wat.push_str(&format!(
-                    "local.get $p i64.const {i} i64.add i32.const {byte} call $store "
-                ));
-            }
-            wat.push_str(&format!(
-                "local.get $p i64.const {} call $output)",
-                json.len()
-            ));
-            wat
-        }
         let mut cfg = config();
         let mut wat = String::from_utf8((*cfg.wasm_bytes).clone()).unwrap();
         wat = wat.replacen(

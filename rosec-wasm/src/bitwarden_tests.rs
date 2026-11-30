@@ -245,6 +245,7 @@ fn fixture_provider(server: &Server) -> WasmProvider {
             ),
         ]),
         offline_cache: false,
+        cache: Default::default(),
         tls_mode: rosec_core::config::TlsMode::Bundled,
         tls_mode_probe: rosec_core::config::TlsMode::Bundled,
         unlock_timeout_secs: 30,
