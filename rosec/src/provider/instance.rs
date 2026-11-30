@@ -41,7 +41,7 @@ pub async fn run(request: ProviderRequest) -> Result<()> {
                 }
                 ProviderOperation::Sync => {
                     if !entry.8.iter().any(|c| c == "Sync") {
-                        bail!("provider '{id}' does not support sync");
+                        bail!(rosec_core::Capability::Sync.unsupported_message(&id));
                     }
                     let count: u32 = proxy.call("SyncProvider", &(id.as_str(),)).await?;
                     println!("Synced '{id}': {count} items");

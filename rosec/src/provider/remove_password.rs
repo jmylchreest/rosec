@@ -6,20 +6,12 @@
 use anyhow::Result;
 
 use crate::cli::ProviderRemovePasswordArgs;
-use crate::{conn, prompt_field};
+use crate::prompt_field;
 
 pub async fn run(args: &ProviderRemovePasswordArgs) -> Result<()> {
     let vault_id = args.id.as_str();
+    let proxy = super::password_proxy(vault_id, rosec_core::Capability::KeyWrapping).await?;
     let entry_id = args.entry_id.as_str();
-
-    let conn = conn().await?;
-    let proxy = zbus::Proxy::new(
-        &conn,
-        "org.freedesktop.secrets",
-        "/org/rosec/Daemon",
-        "org.rosec.Daemon",
-    )
-    .await?;
 
     // First list passwords to show the user what they're removing.
     let entries: Vec<(String, String)> = proxy.call("ListPasswords", &(vault_id,)).await?;

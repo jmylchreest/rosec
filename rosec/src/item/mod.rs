@@ -36,6 +36,30 @@ pub async fn dispatch(action: Option<ItemCommands>) -> Result<()> {
         ItemCommands::Import(args) => import::run(args).await,
     }
 }
+
+async fn check_create_support(
+    proxy: &zbus::Proxy<'_>,
+    provider_id: &str,
+    item_type: &str,
+) -> Result<()> {
+    let caps: Vec<String> = proxy.call("GetCapabilities", &(provider_id,)).await?;
+    if !caps.iter().any(|c| c == "Write") {
+        if provider_id.is_empty() {
+            bail!("no write-capable provider available — add a local vault first");
+        }
+        bail!(rosec_core::Capability::Write.unsupported_message(provider_id));
+    }
+    let supported: Vec<String> = proxy.call("GetSupportedItemTypes", &(provider_id,)).await?;
+    if !supported.is_empty() && !supported.iter().any(|t| t == item_type) {
+        bail!(rosec_core::unsupported_item_type_message(
+            provider_id,
+            item_type,
+            &supported
+        ));
+    }
+    Ok(())
+}
+
 // Shared helpers (TOML round-trip + editor)
 /// Parsed result of an item TOML document.
 pub(super) struct ParsedItem {

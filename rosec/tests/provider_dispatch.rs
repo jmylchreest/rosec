@@ -14,6 +14,21 @@ type ProviderEntry = (
     u64,
     Vec<String>,
 );
+struct Items;
+#[zbus::interface(name = "org.rosec.Items")]
+impl Items {
+    fn get_capabilities(&self, id: &str) -> Vec<String> {
+        match id {
+            "personal" => vec!["Sync".into(), "KeyWrapping".into()],
+            "readonly" => vec![],
+            "logins" | "" => vec!["Write".into()],
+            _ => panic!("unexpected provider {id}"),
+        }
+    }
+    fn get_supported_item_types(&self, _id: &str) -> Vec<String> {
+        vec!["login".into()]
+    }
+}
 struct Fixture {
     calls: Arc<Mutex<Vec<String>>>,
 }
@@ -34,7 +49,7 @@ impl Fixture {
                 false,
                 0,
                 0,
-                vec!["Sync".into()],
+                vec!["Sync".into(), "KeyWrapping".into()],
             ),
             (
                 "readonly".into(),
@@ -80,6 +95,7 @@ async fn both_spellings_dispatch_identically_and_scope_instance_operations() {
                 calls: Arc::clone(&calls),
             },
         )
+        .serve_at("/org/rosec/Items", Items)
         .build()
         .await
         .unwrap();
@@ -105,6 +121,34 @@ async fn both_spellings_dispatch_identically_and_scope_instance_operations() {
             .status
             .success()
     );
+    for (id, action, feature) in [
+        (
+            "readonly",
+            vec!["list"],
+            "key wrapping (multiple unlock passwords)",
+        ),
+        (
+            "readonly",
+            vec!["add"],
+            "key wrapping (multiple unlock passwords)",
+        ),
+        (
+            "readonly",
+            vec!["remove", "entry"],
+            "key wrapping (multiple unlock passwords)",
+        ),
+        ("personal", vec!["change"], "changing the unlock password"),
+    ] {
+        let mut args = vec!["provider", id, "password"];
+        args.extend(action);
+        let output = run(&bus, &args).await;
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr).trim_end(),
+            format!("Error: provider '{id}' does not support {feature}")
+        );
+    }
     let old_recovery = run(
         &bus,
         &[
@@ -139,4 +183,55 @@ async fn both_spellings_dispatch_identically_and_scope_instance_operations() {
         *calls.lock().unwrap(),
         vec!["passwords:personal", "passwords:personal", "sync:personal"]
     );
+}
+
+struct Secrets;
+#[zbus::interface(name = "org.rosec.Secrets")]
+impl Secrets {
+    fn get_totp_code(&self, _path: zbus::ObjectPath<'_>) -> zbus::fdo::Result<(String, u32)> {
+        Err(zbus::fdo::Error::NotSupported(
+            "provider 'readonly' does not support TOTP code generation".into(),
+        ))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn item_and_totp_errors_identify_the_provider_and_feature() {
+    let bus = PrivateBus::new();
+    let _server = zbus::connection::Builder::address(bus.address.as_str())
+        .name("org.freedesktop.secrets")
+        .serve_at(
+            "/org/rosec/Daemon",
+            Fixture {
+                calls: Default::default(),
+            },
+        )
+        .serve_at("/org/rosec/Items", Items)
+        .serve_at("/org/rosec/Secrets", Secrets)
+        .build()
+        .await
+        .unwrap();
+
+    for (args, message) in [
+        (
+            vec!["totp", "get", "--no-unlock", "--stdout", "/fixture/item"],
+            "provider 'readonly' does not support TOTP code generation",
+        ),
+        (
+            vec!["item", "add", "--provider", "logins", "--type", "note"],
+            "provider 'logins' does not support item type 'note'. Supported types: login",
+        ),
+        (
+            vec!["item", "add", "--type", "note"],
+            "the default write provider does not support item type 'note'. Supported types: login",
+        ),
+    ] {
+        let output = run(&bus, &args).await;
+        assert!(!output.status.success(), "{args:?}");
+        assert!(output.stdout.is_empty());
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr).trim_end(),
+            format!("Error: {message}")
+        );
+    }
 }

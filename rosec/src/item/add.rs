@@ -46,26 +46,7 @@ pub async fn run(args: ItemAddArgs) -> Result<()> {
     )
     .await?;
 
-    let caps: Vec<String> = items_proxy
-        .call("GetCapabilities", &(&provider_id,))
-        .await?;
-    if !caps.iter().any(|c| c == "Write") {
-        if provider_id.is_empty() {
-            bail!("no write-capable provider available — add a local vault first");
-        } else {
-            bail!("provider '{provider_id}' does not support writes");
-        }
-    }
-
-    let supported_types: Vec<String> = items_proxy
-        .call("GetSupportedItemTypes", &(&provider_id,))
-        .await?;
-    if !supported_types.is_empty() && !supported_types.contains(&item_type) {
-        bail!(
-            "provider does not support item type '{item_type}'\nsupported: {}",
-            supported_types.join(", ")
-        );
-    }
+    super::check_create_support(&items_proxy, &provider_id, &item_type).await?;
 
     // `is_rosecd` returned true above, so the rosec Search extension is
     // available for conflict detection.

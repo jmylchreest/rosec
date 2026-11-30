@@ -6,7 +6,7 @@ use zbus::interface;
 use zbus::message::Header;
 
 use super::log_dbus_caller;
-use crate::state::{ServiceState, map_provider_error};
+use crate::state::{ServiceState, map_provider_error, require_capability};
 
 pub struct RosecSecrets {
     pub(super) state: Arc<ServiceState>,
@@ -102,9 +102,7 @@ impl RosecSecrets {
 
         let (provider, item_id) = self.state.provider_and_id_for_path(item_path.as_str())?;
 
-        rosec_core::require(provider.as_ref(), Capability::Totp).map_err(|_| {
-            FdoError::NotSupported("provider does not support TOTP code generation".to_string())
-        })?;
+        require_capability(provider.as_ref(), Capability::Totp)?;
 
         let attr_name = "totp".to_string();
         let secret = self

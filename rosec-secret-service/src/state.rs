@@ -624,8 +624,7 @@ impl ServiceState {
         item_path: &str,
     ) -> Result<(Arc<dyn Provider>, String), FdoError> {
         let (provider, item_id) = self.provider_and_id_for_path(item_path)?;
-        rosec_core::require(provider.as_ref(), Capability::Write)
-            .map_err(|_| FdoError::NotSupported("provider does not support writes".into()))?;
+        require_capability(provider.as_ref(), Capability::Write)?;
         Ok((provider, item_id))
     }
 
@@ -2133,7 +2132,12 @@ impl ServiceState {
                 "sync failed; automatic attempts delayed"
             );
         }
-        map_provider_error(error)
+        match error {
+            ProviderError::NotSupported => {
+                FdoError::NotSupported(Capability::Sync.unsupported_message(provider.id()))
+            }
+            other => map_provider_error(other),
+        }
     }
 
     /// Sync a specific provider against the remote server, then rebuild the cache.
@@ -2746,6 +2750,11 @@ fn build_prompt_fields_json(
         "theme": theme,
     });
     req.to_string()
+}
+
+pub(crate) fn require_capability(provider: &dyn Provider, cap: Capability) -> Result<(), FdoError> {
+    rosec_core::require(provider, cap)
+        .map_err(|_| FdoError::NotSupported(cap.unsupported_message(provider.id())))
 }
 
 pub(crate) fn map_provider_error(err: ProviderError) -> FdoError {

@@ -6,9 +6,10 @@
 
 use anyhow::{Result, bail};
 
-use crate::{conn, password_to_pipe_fd, prompt_field};
+use crate::{password_to_pipe_fd, prompt_field};
 
 pub async fn run(vault_id: &str) -> Result<()> {
+    let proxy = super::password_proxy(vault_id, rosec_core::Capability::PasswordChange).await?;
     let old_pw = prompt_field("Current password", "", "password").await?;
     if old_pw.is_empty() {
         bail!("current password cannot be empty");
@@ -26,15 +27,6 @@ pub async fn run(vault_id: &str) -> Result<()> {
 
     let old_fd = password_to_pipe_fd(old_pw.as_bytes())?;
     let new_fd = password_to_pipe_fd(new_pw.as_bytes())?;
-
-    let conn = conn().await?;
-    let proxy = zbus::Proxy::new(
-        &conn,
-        "org.freedesktop.secrets",
-        "/org/rosec/Daemon",
-        "org.rosec.Daemon",
-    )
-    .await?;
 
     let _: () = proxy
         .call("ChangeProviderPassword", &(vault_id, old_fd, new_fd))

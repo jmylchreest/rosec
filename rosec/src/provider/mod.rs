@@ -50,6 +50,33 @@ pub async fn dispatch(action: Option<ProviderCommands>) -> Result<()> {
         ProviderCommands::ChangePassword(args) => change_password::run(&args.id).await,
     }
 }
+
+/// Resolve the selected provider's capabilities before collecting credentials.
+async fn password_proxy(
+    id: &str,
+    capability: rosec_core::Capability,
+) -> Result<zbus::Proxy<'static>> {
+    let conn = crate::conn().await?;
+    let items = zbus::Proxy::new(
+        &conn,
+        "org.freedesktop.secrets",
+        "/org/rosec/Items",
+        "org.rosec.Items",
+    )
+    .await?;
+    let caps: Vec<String> = items.call("GetCapabilities", &(id,)).await?;
+    if !caps.contains(&format!("{capability:?}")) {
+        bail!(capability.unsupported_message(id));
+    }
+    Ok(zbus::Proxy::new(
+        &conn,
+        "org.freedesktop.secrets",
+        "/org/rosec/Daemon",
+        "org.rosec.Daemon",
+    )
+    .await?)
+}
+
 // Shared helpers
 #[derive(Clone, Copy)]
 pub(super) enum OptionScope {

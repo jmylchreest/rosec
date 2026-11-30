@@ -45,6 +45,40 @@ pub(crate) type ProviderEntry = (
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    run().await.map_err(cli_error)
+}
+
+/// Show the daemon's explanation once for a bare D-Bus method failure.
+/// Keep command-added context and transport failures intact.
+fn cli_error(error: anyhow::Error) -> anyhow::Error {
+    let top: &(dyn std::error::Error + 'static) = error.as_ref();
+    let detail = match top.downcast_ref::<zbus::Error>() {
+        Some(zbus::Error::FDO(fdo)) => match fdo.as_ref() {
+            zbus::fdo::Error::Failed(detail) | zbus::fdo::Error::NotSupported(detail) => detail,
+            _ => return error,
+        },
+        Some(zbus::Error::MethodError(name, Some(detail), _))
+            if matches!(
+                name.as_str(),
+                "org.freedesktop.DBus.Error.Failed" | "org.freedesktop.DBus.Error.NotSupported"
+            ) =>
+        {
+            detail
+        }
+        _ => return error,
+    };
+    if detail.is_empty() {
+        return error;
+    }
+    if let Some(id) = detail.strip_prefix("locked::").filter(|id| !id.is_empty()) {
+        return anyhow::anyhow!(
+            "provider '{id}' is locked. Run `rosec provider {id} unlock` to unlock it."
+        );
+    }
+    anyhow::anyhow!("{detail}")
+}
+
+async fn run() -> Result<()> {
     // Reset SIGPIPE to default so piping output to `head` etc. exits cleanly
     // instead of panicking with "broken pipe".
     #[cfg(unix)]
@@ -1597,10 +1631,29 @@ mod dbus_error_tests {
     }
 
     #[test]
+    fn cli_reports_daemon_detail_once_and_preserves_command_context() {
+        for name in [
+            "org.freedesktop.DBus.Error.Failed",
+            "org.freedesktop.DBus.Error.NotSupported",
+        ] {
+            let error = super::cli_error(wire_error(name, "fixture detail").into());
+            assert_eq!(error.to_string(), "fixture detail");
+            assert_eq!(error.chain().count(), 1);
+            let error =
+                anyhow::Error::new(wire_error(name, "fixture detail")).context("command failed");
+            assert_eq!(super::cli_error(error).to_string(), "command failed");
+        }
+    }
+
+    #[test]
     fn typed_fdo_failure_preserves_lazy_unlock_sentinel() {
         let error = wire_error("org.freedesktop.DBus.Error.Failed", "locked::example");
         assert!(matches!(error, zbus::Error::FDO(_)));
         assert_eq!(extract_locked_provider(&error).as_deref(), Some("example"));
+        assert_eq!(
+            super::cli_error(error.into()).to_string(),
+            "provider 'example' is locked. Run `rosec provider example unlock` to unlock it."
+        );
         let ordinary = wire_error("org.freedesktop.DBus.Error.Failed", "ordinary failure");
         assert_eq!(extract_locked_provider(&ordinary), None);
     }

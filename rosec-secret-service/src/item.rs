@@ -114,11 +114,7 @@ impl SecretItem {
         #[zbus(connection)] conn: &zbus::Connection,
         #[zbus(header)] header: zbus::message::Header<'_>,
     ) -> Result<OwnedObjectPath, SecretServiceError> {
-        rosec_core::require(self.state.provider.as_ref(), Capability::Write).map_err(|_| {
-            SecretServiceError::NotSupported(
-                "provider does not support write operations".to_string(),
-            )
-        })?;
+        crate::state::require_capability(self.state.provider.as_ref(), Capability::Write)?;
 
         // Check if the provider is locked — if so, return a prompt path so the
         // client can trigger unlock before retrying.
