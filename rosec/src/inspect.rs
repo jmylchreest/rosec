@@ -175,7 +175,7 @@ async fn inspect_inner(
                 {
                     println!("Secret:     <not available — this item type has no primary secret>");
                 }
-                Err(e) => println!("Secret:     <error: {e}>"),
+                Err(e) => println!("Secret:     <error: {}>", crate::cli_error(e.into())),
             }
         }
 

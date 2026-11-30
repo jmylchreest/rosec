@@ -43,27 +43,7 @@ pub async fn run(args: ItemImportArgs) -> Result<()> {
     )
     .await?;
 
-    let caps: Vec<String> = items_proxy
-        .call("GetCapabilities", &(&provider_id,))
-        .await?;
-    if !caps.iter().any(|c| c == "Write") {
-        if provider_id.is_empty() {
-            bail!("no write-capable provider available — add a local vault first");
-        } else {
-            bail!("provider '{provider_id}' does not support writes");
-        }
-    }
-
-    let supported_types: Vec<String> = items_proxy
-        .call("GetSupportedItemTypes", &(&provider_id,))
-        .await?;
-    if !supported_types.is_empty() && !supported_types.contains(&parsed.item_type) {
-        bail!(
-            "provider does not support item type '{}'\nsupported: {}",
-            parsed.item_type,
-            supported_types.join(", ")
-        );
-    }
+    super::check_create_support(&items_proxy, &provider_id, &parsed.item_type).await?;
 
     let res: zbus::Result<String> = items_proxy
         .call(

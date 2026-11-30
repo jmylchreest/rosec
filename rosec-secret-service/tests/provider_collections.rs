@@ -565,3 +565,54 @@ fn collection_config() -> Config {
         ..Config::default()
     }
 }
+
+#[tokio::test]
+async fn unsupported_password_operations_report_the_provider_and_capability() {
+    let (server, _state) = support::setup(vec![MutableProvider::new("external")]).await;
+    let client = zbus::Connection::session().await.unwrap();
+    let daemon = Proxy::new(
+        &client,
+        server.unique_name().unwrap().as_str(),
+        "/org/rosec/Daemon",
+        "org.rosec.Daemon",
+    )
+    .await
+    .unwrap();
+    let password = Vec::<u8>::new();
+    let (read, write) = std::io::pipe().unwrap();
+    let fd = zbus::OwnedFd::from(std::os::fd::OwnedFd::from(read));
+    drop(write);
+    let key_wrapping = "key wrapping (multiple unlock passwords)";
+    for (result, feature) in [
+        (
+            daemon.call_method("ListPasswords", &("external",)).await,
+            key_wrapping,
+        ),
+        (
+            daemon
+                .call_method("AddPassword", &("external", &password, &password, "label"))
+                .await,
+            key_wrapping,
+        ),
+        (
+            daemon
+                .call_method("RemovePassword", &("external", &password, "entry"))
+                .await,
+            key_wrapping,
+        ),
+        (
+            daemon
+                .call_method("ChangeProviderPassword", &("external", &fd, &fd))
+                .await,
+            "changing the unlock password",
+        ),
+    ] {
+        let error = result.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "org.freedesktop.DBus.Error.NotSupported: provider 'external' does not support {feature}"
+            )
+        );
+    }
+}

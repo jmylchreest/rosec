@@ -38,10 +38,10 @@ pub async fn run() -> Result<()> {
                 eprint!("Syncing '{id}' (retrying)...");
                 match proxy.call::<_, _, u32>("SyncProvider", &(id,)).await {
                     Ok(count) => println!(" {count} items"),
-                    Err(e) => eprintln!(" failed: {e}"),
+                    Err(e) => eprintln!(" failed: {}", crate::cli_error(e.into())),
                 }
             }
-            Err(e) => eprintln!(" failed: {e}"),
+            Err(e) => eprintln!(" failed: {}", crate::cli_error(e.into())),
         }
     }
 

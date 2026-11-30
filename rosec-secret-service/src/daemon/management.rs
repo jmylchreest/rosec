@@ -2,13 +2,14 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use futures_util::StreamExt as _;
+use rosec_core::{Capability, Provider, ProviderError};
 use zbus::OwnedFd;
 use zbus::fdo::Error as FdoError;
 use zbus::interface;
 use zbus::message::Header;
 
 use super::log_dbus_caller;
-use crate::state::ServiceState;
+use crate::state::{ServiceState, require_capability};
 use crate::unlock::{CredentialSink, auth_provider_with_tty, unlock_all, unlock_with_tty};
 
 pub struct RosecManagement {
@@ -18,6 +19,30 @@ pub struct RosecManagement {
 impl RosecManagement {
     pub fn new(state: Arc<ServiceState>) -> Self {
         Self { state }
+    }
+
+    fn provider_with_capability(
+        &self,
+        provider_id: &str,
+        capability: Capability,
+    ) -> Result<Arc<dyn Provider>, FdoError> {
+        let provider = self
+            .state
+            .provider_by_id(provider_id)
+            .ok_or_else(|| FdoError::Failed(format!("provider '{provider_id}' not found")))?;
+        require_capability(provider.as_ref(), capability)?;
+        Ok(provider)
+    }
+}
+
+fn password_operation_error(provider_id: &str, action: &str, error: ProviderError) -> FdoError {
+    match error {
+        ProviderError::NotSupported => {
+            FdoError::NotSupported(format!("provider '{provider_id}' cannot {action}"))
+        }
+        _ => FdoError::Failed(format!(
+            "could not {action} for provider '{provider_id}': {error}"
+        )),
     }
 }
 
@@ -455,10 +480,7 @@ impl RosecManagement {
         let password = zeroize::Zeroizing::new(password);
         let current_password = zeroize::Zeroizing::new(current_password);
 
-        let provider = self
-            .state
-            .provider_by_id(&provider_id)
-            .ok_or_else(|| FdoError::Failed(format!("provider '{provider_id}' not found")))?;
+        let provider = self.provider_with_capability(&provider_id, Capability::KeyWrapping)?;
 
         let label = if label.is_empty() {
             return Err(FdoError::Failed("password label cannot be empty".into()));
@@ -471,7 +493,9 @@ impl RosecManagement {
                 provider
                     .add_password(&current_password, &password, label)
                     .await
-                    .map_err(|e| FdoError::Failed(format!("add_password failed: {e}")))
+                    .map_err(|e| {
+                        password_operation_error(&provider_id, "add an unlock password", e)
+                    })
             })
             .await?
     }
@@ -490,17 +514,16 @@ impl RosecManagement {
         log_dbus_caller("management", "RemovePassword", &header);
         let current_password = zeroize::Zeroizing::new(current_password);
 
-        let provider = self
-            .state
-            .provider_by_id(&provider_id)
-            .ok_or_else(|| FdoError::Failed(format!("provider '{provider_id}' not found")))?;
+        let provider = self.provider_with_capability(&provider_id, Capability::KeyWrapping)?;
 
         self.state
             .run_on_tokio(async move {
                 provider
                     .remove_password(&current_password, &entry_id)
                     .await
-                    .map_err(|e| FdoError::Failed(format!("remove_password failed: {e}")))
+                    .map_err(|e| {
+                        password_operation_error(&provider_id, "remove an unlock password", e)
+                    })
             })
             .await?
     }
@@ -516,20 +539,16 @@ impl RosecManagement {
     ) -> Result<Vec<PasswordEntry>, FdoError> {
         log_dbus_caller("management", "ListPasswords", &header);
 
-        let provider = self
-            .state
-            .provider_by_id(&provider_id)
-            .ok_or_else(|| FdoError::Failed(format!("provider '{provider_id}' not found")))?;
+        let provider = self.provider_with_capability(&provider_id, Capability::KeyWrapping)?;
 
-        let entries = self
-            .state
-            .run_on_tokio(async move {
-                provider
-                    .list_passwords()
-                    .await
-                    .map_err(|e| FdoError::Failed(format!("list_passwords failed: {e}")))
-            })
-            .await??;
+        let entries =
+            self.state
+                .run_on_tokio(async move {
+                    provider.list_passwords().await.map_err(|e| {
+                        password_operation_error(&provider_id, "list unlock passwords", e)
+                    })
+                })
+                .await??;
 
         Ok(entries
             .into_iter()
@@ -573,9 +592,8 @@ impl RosecManagement {
     /// Both fds are passed via D-Bus fd-passing (SCM_RIGHTS, type signature `h`).
     /// `dbus-monitor` sees only fd numbers — never any credential.
     ///
-    /// Works for any provider that implements `change_password()` (local vaults
-    /// and SM providers).  Returns a D-Bus error if the provider doesn't support
-    /// password changes, the old password is wrong, or the provider is locked.
+    /// Requires `Capability::PasswordChange`. Returns a D-Bus error if the old
+    /// password is wrong or the provider is locked.
     async fn change_provider_password(
         &self,
         provider_id: String,
@@ -585,8 +603,8 @@ impl RosecManagement {
     ) -> Result<(), FdoError> {
         log_dbus_caller("management", "ChangeProviderPassword", &header);
 
+        let provider = self.provider_with_capability(&provider_id, Capability::PasswordChange)?;
         let permit = credential_pipe_permit()?;
-        let state = Arc::clone(&self.state);
         self.state
             .run_on_tokio(async move {
                 let _permit = permit;
@@ -595,14 +613,12 @@ impl RosecManagement {
                     read_pipe_password(new_password_fd, "new", PIPE_READ_TIMEOUT),
                 )?;
 
-                let provider = state.provider_by_id(&provider_id).ok_or_else(|| {
-                    FdoError::Failed(format!("provider '{provider_id}' not found"))
-                })?;
-
                 provider
                     .change_password(old_password, new_password)
                     .await
-                    .map_err(|e| FdoError::Failed(format!("change_password failed: {e}")))
+                    .map_err(|e| {
+                        password_operation_error(&provider_id, "change the unlock password", e)
+                    })
             })
             .await?
     }

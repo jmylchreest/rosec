@@ -108,8 +108,7 @@ pub async fn run(args: TotpAddArgs) -> Result<()> {
                 "CreateItemExtended",
                 &(label, "login", &empty_attrs, &secrets, false),
             )
-            .await
-            .map_err(|e| anyhow::anyhow!("CreateItemExtended failed: {e}"))?;
+            .await?;
         let display_id = item_path.rsplit('/').next().unwrap_or(&item_path);
         eprintln!("Created item \"{label}\" with TOTP seed ({display_id})");
     } else {
@@ -119,8 +118,7 @@ pub async fn run(args: TotpAddArgs) -> Result<()> {
                 "UpdateItem",
                 &(path.as_str(), "", "", &empty_attrs, &secrets),
             )
-            .await
-            .map_err(|e| anyhow::anyhow!("UpdateItem failed: {e}"))?;
+            .await?;
         let display_id = path.rsplit('/').next().unwrap_or(&path);
         eprintln!("TOTP seed saved for item {display_id}");
     }

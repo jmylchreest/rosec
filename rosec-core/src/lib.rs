@@ -133,6 +133,25 @@ pub enum Capability {
     Fido2,
 }
 
+impl Capability {
+    /// Explain a missing capability to a user of the CLI or a transport API.
+    pub fn unsupported_message(self, provider_id: &str) -> String {
+        let feature = match self {
+            Self::Sync => "sync",
+            Self::Write => "writes",
+            Self::Ssh => "SSH keys",
+            Self::KeyWrapping => "key wrapping (multiple unlock passwords)",
+            Self::PasswordChange => "changing the unlock password",
+            Self::OfflineCache => "offline caching",
+            Self::Notifications => "real-time notifications",
+            Self::Totp => "TOTP code generation",
+            Self::MetadataCache => "metadata caching",
+            Self::Fido2 => "passkeys",
+        };
+        format!("provider '{provider_id}' does not support {feature}")
+    }
+}
+
 /// Check that `provider` declares `cap`; return `ProviderError::NotSupported` if not.
 pub fn require(provider: &dyn Provider, cap: Capability) -> Result<(), ProviderError> {
     if provider.capabilities().contains(&cap) {
@@ -225,6 +244,26 @@ impl ItemType {
             Self::Card => "number",
         }
     }
+}
+
+/// Explain which item types a provider can create. An empty provider ID selects
+/// the default write provider in the CLI.
+pub fn unsupported_item_type_message(
+    provider_id: &str,
+    item_type: &str,
+    supported: &[impl std::fmt::Display],
+) -> String {
+    let provider = if provider_id.is_empty() {
+        "the default write provider".to_owned()
+    } else {
+        format!("provider '{provider_id}'")
+    };
+    let types = supported
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("{provider} does not support item type '{item_type}'. Supported types: {types}")
 }
 
 impl std::fmt::Display for ItemType {

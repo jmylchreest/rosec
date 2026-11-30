@@ -6,12 +6,13 @@
 use anyhow::{Result, bail};
 
 use crate::cli::ProviderAddPasswordArgs;
-use crate::{conn, prompt_field};
+use crate::prompt_field;
 
 use super::default_password_label;
 
 pub async fn run(args: ProviderAddPasswordArgs) -> Result<()> {
     let vault_id = args.id.as_str();
+    let proxy = super::password_proxy(vault_id, rosec_core::Capability::KeyWrapping).await?;
 
     // Default label: user@hostname
     let label = args.label.unwrap_or_else(default_password_label);
@@ -25,15 +26,6 @@ pub async fn run(args: ProviderAddPasswordArgs) -> Result<()> {
     if pw.as_str() != pw_confirm.as_str() {
         bail!("passwords do not match");
     }
-
-    let conn = conn().await?;
-    let proxy = zbus::Proxy::new(
-        &conn,
-        "org.freedesktop.secrets",
-        "/org/rosec/Daemon",
-        "org.rosec.Daemon",
-    )
-    .await?;
 
     let entry_id: String = proxy
         .call(

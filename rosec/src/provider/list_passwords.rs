@@ -5,18 +5,8 @@
 
 use anyhow::Result;
 
-use crate::conn;
-
 pub async fn run(vault_id: &str) -> Result<()> {
-    let conn = conn().await?;
-    let proxy = zbus::Proxy::new(
-        &conn,
-        "org.freedesktop.secrets",
-        "/org/rosec/Daemon",
-        "org.rosec.Daemon",
-    )
-    .await?;
-
+    let proxy = super::password_proxy(vault_id, rosec_core::Capability::KeyWrapping).await?;
     let entries: Vec<(String, String)> = proxy.call("ListPasswords", &(vault_id,)).await?;
 
     if entries.is_empty() {

@@ -8,7 +8,7 @@ use zbus::interface;
 use zbus::message::Header;
 
 use super::log_dbus_caller;
-use crate::state::{ServiceState, map_provider_error};
+use crate::state::{ServiceState, map_provider_error, require_capability};
 
 /// Tuple shape returned by `ReadItemsFromProvider`:
 /// `(item_id, label, attributes, secret_bytes)`.  Extracted to satisfy
@@ -73,8 +73,7 @@ impl RosecItems {
         // priority winner to clients.
         let write_provider = if let Some(id) = provider_id {
             let provider = self.resolve_provider(id)?;
-            rosec_core::require(provider.as_ref(), Capability::Write)
-                .map_err(map_provider_error)?;
+            require_capability(provider.as_ref(), Capability::Write)?;
             provider
         } else {
             match self
@@ -91,9 +90,13 @@ impl RosecItems {
 
         let supported = write_provider.supported_item_types();
         if !supported.is_empty() && !supported.contains(&parsed_type) {
-            return Err(FdoError::NotSupported(format!(
-                "provider does not support item type '{item_type}'"
-            )));
+            return Err(FdoError::NotSupported(
+                rosec_core::unsupported_item_type_message(
+                    write_provider.id(),
+                    item_type,
+                    supported,
+                ),
+            ));
         }
 
         let provider_id = write_provider.id().to_string();
