@@ -1098,6 +1098,11 @@ pub trait Provider: Send + Sync {
 
     async fn status(&self) -> Result<ProviderStatus, ProviderError>;
 
+    /// Optional display text for a provider waiting on an external condition.
+    fn status_message(&self) -> Option<&'static str> {
+        None
+    }
+
     /// Authenticate this provider with the supplied credentials.
     ///
     /// `UnlockInput::Password(pw)` is the normal unlock path — the password is

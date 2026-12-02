@@ -37,14 +37,14 @@ pub async fn run(request: ProviderRequest) -> Result<()> {
                 "org.rosec.Daemon",
             )
             .await?;
-            let entries: Vec<crate::ProviderEntry> = proxy.call("ProviderList", &()).await?;
-            let entry = entries
+            let entries = crate::provider_status_entries(&proxy).await?;
+            let (entry, message) = entries
                 .into_iter()
-                .find(|entry| entry.0 == id)
+                .find(|(entry, _)| entry.0 == id)
                 .ok_or_else(|| anyhow::anyhow!("provider '{id}' is not active"))?;
             match operation {
                 ProviderOperation::Status => {
-                    crate::render_provider_table(&[entry], &[], &|_| false, "");
+                    crate::render_provider_table(&[(entry, message)], &[], &|_| false, "");
                     Ok(())
                 }
                 ProviderOperation::Sync => {

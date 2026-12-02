@@ -71,7 +71,7 @@ jobs:
         if: matrix.provider == 'rosec-bitwarden-pm'
         working-directory: .
         run: |
-          cargo build --locked --bin rosecd
+          cargo build --locked --bin rosecd --bin rosec
           bash tests/enrollment_recovery.sh
       - name: Verify Proton Pass production isolation
         if: matrix.provider == 'rosec-protonpass'

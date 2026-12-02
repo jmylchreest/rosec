@@ -80,9 +80,17 @@ sys.exit(not any(p[0] == key and p[2] == kind and
     return 1
 }
 
+check_cli_state() {
+    local listing
+    listing=$("${ROSEC:-target/debug/rosec}" --config "$config" provider list)
+    awk -v provider="$1" -v state="$2" '$1 == provider && $0 ~ ("  " state "[[:space:]]*$") { found=1 } END { exit !found }' <<< "$listing"
+}
+
 wait_provider native local Write
 wait_provider work bitwarden-pm ""
 wait_provider replace bitwarden-pm ""
+check_cli_state work "waiting for enrollment storage"
+check_cli_state native locked
 python3 - "$config" <<'PY'
 from pathlib import Path
 import sys
@@ -95,6 +103,7 @@ PY
 wait_provider replace local Write
 rm -- "$data/enrollments"
 wait_provider work bitwarden-pm LoginPassword
+check_cli_state work locked
 wait_provider replace local Write
 [[ $(grep -c 'hot-reload: added vault' "$test_dir/daemon.log") -eq 1 ]]
 echo "Mixed-provider startup, replacement and recovery passed."

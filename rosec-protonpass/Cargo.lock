@@ -2259,6 +2259,7 @@ dependencies = [
  "landlock",
  "libc",
  "rand",
+ "rustix",
  "serde",
  "serde_json",
  "sha1",

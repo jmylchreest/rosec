@@ -47,6 +47,10 @@ impl Provider for DeferredProvider {
         })
     }
 
+    fn status_message(&self) -> Option<&'static str> {
+        Some("waiting for enrollment storage")
+    }
+
     async fn unlock(&self, _: UnlockInput) -> Result<(), ProviderError> {
         Err(ProviderError::Unavailable(
             "Enrollment storage is unavailable; rosecd will retry automatically.".into(),

@@ -25,6 +25,52 @@ impl RosecManagement {
         Self { state }
     }
 
+    async fn provider_status_entries(&self) -> Result<Vec<(ProviderListEntry, String)>, FdoError> {
+        let providers = self.state.providers_ordered();
+        let (providers, statuses) = self
+            .state
+            .run_on_tokio(async move {
+                // Collect in provider order and let every status call finish.
+                let statuses =
+                    futures_util::future::join_all(providers.iter().map(|p| p.status())).await;
+                (providers, statuses)
+            })
+            .await?;
+        let mut entries = Vec::with_capacity(providers.len());
+        for (p, status) in providers.into_iter().zip(statuses) {
+            let id = p.id().to_string();
+            let name = p.name().to_string();
+            let kind = p.kind().to_string();
+            let capabilities: Vec<String> =
+                p.capabilities().iter().map(|c| format!("{c:?}")).collect();
+            let status =
+                status.map_err(|e| FdoError::Failed(format!("status error for {id}: {e}")))?;
+            let last_cache_write = status
+                .last_cache_write
+                .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_secs());
+            let last_sync = status
+                .last_sync
+                .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_secs());
+            entries.push((
+                ProviderListEntry {
+                    id,
+                    name,
+                    kind,
+                    locked: status.locked,
+                    cached: status.cached,
+                    offline_cache: status.offline_cache,
+                    last_cache_write,
+                    last_sync,
+                    capabilities,
+                },
+                p.status_message().unwrap_or_default().to_owned(),
+            ));
+        }
+        Ok(entries)
+    }
+
     fn provider_with_capability(
         &self,
         provider_id: &str,
@@ -118,46 +164,20 @@ impl RosecManagement {
         #[zbus(header)] header: Header<'_>,
     ) -> Result<Vec<ProviderListEntry>, FdoError> {
         log_dbus_caller("management", "ProviderList", &header);
-        let providers = self.state.providers_ordered();
-        let (providers, statuses) = self
-            .state
-            .run_on_tokio(async move {
-                // Collect in provider order and let every status call finish.
-                let statuses =
-                    futures_util::future::join_all(providers.iter().map(|p| p.status())).await;
-                (providers, statuses)
-            })
-            .await?;
-        let mut entries = Vec::with_capacity(providers.len());
-        for (p, status) in providers.into_iter().zip(statuses) {
-            let id = p.id().to_string();
-            let name = p.name().to_string();
-            let kind = p.kind().to_string();
-            let capabilities: Vec<String> =
-                p.capabilities().iter().map(|c| format!("{c:?}")).collect();
-            let status =
-                status.map_err(|e| FdoError::Failed(format!("status error for {id}: {e}")))?;
-            let last_cache_write = status
-                .last_cache_write
-                .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
-                .map_or(0, |d| d.as_secs());
-            let last_sync = status
-                .last_sync
-                .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
-                .map_or(0, |d| d.as_secs());
-            entries.push(ProviderListEntry {
-                id,
-                name,
-                kind,
-                locked: status.locked,
-                cached: status.cached,
-                offline_cache: status.offline_cache,
-                last_cache_write,
-                last_sync,
-                capabilities,
-            });
-        }
-        Ok(entries)
+        Ok(self
+            .provider_status_entries()
+            .await?
+            .into_iter()
+            .map(|(entry, _)| entry)
+            .collect())
+    }
+
+    async fn provider_list_with_status(
+        &self,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<Vec<(ProviderListEntry, String)>, FdoError> {
+        log_dbus_caller("management", "ProviderListWithStatus", &header);
+        self.provider_status_entries().await
     }
 
     /// Return the credential fields required by a provider.
