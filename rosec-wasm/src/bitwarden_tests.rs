@@ -234,6 +234,7 @@ fn fixture_provider(server: &Server) -> WasmProvider {
         // The hostname gates HTTP destinations; the URL also grants the
         // ephemeral fixture port in the worker's Landlock ruleset.
         allowed_hosts: vec!["127.0.0.1".into(), server.url.clone()],
+        wasm_memory_limit_mib: Default::default(),
         allowed_paths: vec![],
         allowed_files: vec![],
         options: HashMap::from([

@@ -65,6 +65,22 @@ them together; the user can drop a third-party plugin trio into
 scan. There are no separate override directories — user-level
 customisation goes through `rosec.toml` (see below).
 
+### Guest memory
+
+The optional top-level `wasm_memory_limit_mib` sets the provider's default.
+Users can override it per instance under `[[provider]]`. Omitting both selects
+256 MiB. Manifest discovery has its own 256 MiB budget before instances exist.
+The host reserves 8 MiB initially per linear memory, or the module's minimum
+if larger. Extism checks the module's initial allocation and budgets subsequent
+linear-memory growth. Native host buffers and other providers also contribute
+to the daemon's overall memory use.
+
+Vaults with large inline assets may need extra memory during decoding or sync.
+When the runtime reports an exhausted budget, the call fails and the worker
+recreates the guest. A failed sync leaves the previous offline snapshot and
+its confirmation time intact. The user may need to unlock the fresh guest.
+HTTP response and persisted cache size limits apply independently.
+
 ### Policy schema
 
 ```toml
@@ -72,6 +88,7 @@ schema_version = 1
 kind = "bitwarden-pm"
 name = "Bitwarden Password Manager"
 version = "1.4.0"
+wasm_memory_limit_mib = 256    # optional provider default
 
 # Plugin-author baseline. The user's effective set is policy ∪ user.additional_hosts,
 # OR user.allowed_hosts ∪ user.additional_hosts when the user replaces the policy.

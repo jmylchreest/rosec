@@ -1920,6 +1920,9 @@ async fn build_single_provider(
                 wasm_path: discovered.wasm_path.display().to_string(),
                 wasm_bytes: discovered.wasm_bytes.clone(),
                 allowed_hosts,
+                wasm_memory_limit_mib: entry
+                    .wasm_memory_limit_mib
+                    .unwrap_or(policy.wasm_memory_limit_mib),
                 allowed_paths: resolved.allowed_paths,
                 allowed_files: resolved.allowed_files,
                 options: guest_options,

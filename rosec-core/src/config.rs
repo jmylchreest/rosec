@@ -352,6 +352,36 @@ impl Default for ProviderCacheConfig {
     }
 }
 
+/// Extism linear-memory budget, expressed in whole MiB in TOML.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "u32")]
+pub struct WasmMemoryLimitMiB(u32);
+
+impl Default for WasmMemoryLimitMiB {
+    fn default() -> Self {
+        Self(256)
+    }
+}
+
+impl TryFrom<u32> for WasmMemoryLimitMiB {
+    type Error = String;
+
+    fn try_from(mib: u32) -> Result<Self, Self::Error> {
+        let max = (usize::MAX >> 20).min(4096) as u32;
+        if (1..=max).contains(&mib) {
+            Ok(Self(mib))
+        } else {
+            Err(format!("wasm_memory_limit_mib must be between 1 and {max}"))
+        }
+    }
+}
+
+impl WasmMemoryLimitMiB {
+    pub fn pages(self) -> u32 {
+        self.0 * 16 // 64 KiB per WASM page
+    }
+}
+
 /// A unified provider configuration entry.
 ///
 /// Covers both local vaults (`kind = "local"`) and external providers
@@ -406,6 +436,10 @@ pub struct ProviderEntry {
     /// When `None`, the policy's `[network] allowed_hosts` applies.
     #[serde(default)]
     pub allowed_hosts: Option<Vec<String>>,
+
+    /// Override the provider policy's guest linear-memory budget.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wasm_memory_limit_mib: Option<WasmMemoryLimitMiB>,
 
     /// Additional network hosts added on top of the effective allow-list.
     ///
@@ -651,6 +685,7 @@ impl std::fmt::Debug for ProviderEntry {
             .field("enabled", &self.enabled)
             .field("path", &self.path)
             .field("options", &redacted)
+            .field("wasm_memory_limit_mib", &self.wasm_memory_limit_mib)
             .field("return_attr", &self.return_attr)
             .field("match_attr", &self.match_attr)
             .field("offline_cache", &self.offline_cache)

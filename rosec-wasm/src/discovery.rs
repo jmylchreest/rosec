@@ -25,7 +25,7 @@ use std::sync::Arc;
 
 use crate::policy::{self, PluginPolicy};
 use crate::protocol::{PluginManifest, PluginOptionDescriptor};
-use extism::{Manifest, PluginBuilder, Wasm};
+use extism::{Manifest, Wasm};
 use minisign_verify::{PublicKey, Signature};
 use rosec_core::{WasmPreference, WasmTrustedKey, WasmVerify};
 use tracing::{debug, info, warn};
@@ -671,7 +671,8 @@ fn probe_plugin(wasm_path: &Path, wasm_bytes: &[u8]) -> Result<PluginManifest, a
 
     let wasm = Wasm::data(wasm_bytes.to_vec());
     // No allowed hosts for probing — plugin_manifest must not make HTTP requests.
-    let manifest = Manifest::new([wasm]);
+    let manifest = Manifest::new([wasm])
+        .with_memory_max(rosec_core::config::WasmMemoryLimitMiB::default().pages());
 
     // Register the host_file and host_watch functions with empty allow-lists
     // so plugins that import them (e.g. keepassxc-file) link successfully
@@ -685,7 +686,7 @@ fn probe_plugin(wasm_path: &Path, wasm_bytes: &[u8]) -> Result<PluginManifest, a
     let mut host_fns = crate::host_file::bind_file_host_functions(&bindings);
     host_fns.extend(crate::host_watch::bind_watch_host_functions(&bindings));
 
-    let mut plugin = PluginBuilder::new(manifest)
+    let mut plugin = crate::sandbox::plugin_builder(&manifest)
         .with_wasi(true)
         .with_fuel_limit(PROBE_FUEL_LIMIT)
         .with_functions(host_fns)
