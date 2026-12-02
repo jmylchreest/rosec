@@ -9,10 +9,6 @@ on:
         type: string
         required: false
         default: arc
-      source_sha:
-        description: Exact source commit to audit
-        type: string
-        required: false
   workflow_dispatch:
     inputs:
       backend:
