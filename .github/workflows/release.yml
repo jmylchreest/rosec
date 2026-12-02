@@ -129,9 +129,16 @@ jobs:
     permissions:
       contents: read
       actions: read
+  security-audit:
+    name: Security audit gate
+    uses: ./.github/workflows/audit.yml
+    with:
+      backend: arc
   ci:
     name: CI gate
-    needs: prepare
+    needs:
+      - prepare
+      - security-audit
     if: needs.prepare.outputs.should_skip != 'true'
     uses: ./.github/workflows/ci.yml
   build:
