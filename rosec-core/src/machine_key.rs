@@ -116,11 +116,6 @@ fn machine_key_path() -> Result<PathBuf, String> {
     Ok(base.join("rosec").join("machine-key"))
 }
 
-/// Atomically publish a complete key without replacing another creator's key.
-fn c_name(name: &str) -> CString {
-    CString::new(name).expect("fixed machine key component contains no NUL")
-}
-
 struct TemporaryEntry<'a> {
     directory: &'a File,
     name: CString,
@@ -183,14 +178,19 @@ fn open_private_directory(path: &Path) -> Result<File, String> {
     Ok(file)
 }
 
+/// Atomically publish a complete key without replacing another creator's key.
 fn write_secret(directory: &File, path: &Path, data: &[u8]) -> Result<bool, String> {
     static NEXT_TEMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let leaf = c_name("machine-key");
     let (mut file, temp_name) = (0..100)
         .find_map(|_| {
             let nonce = NEXT_TEMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let name = format!(".machine-key-{}-{nonce}", std::process::id());
-            let ctemp = c_name(&name);
+            let ctemp = match CString::new(name) {
+                Ok(name) => name,
+                Err(error) => {
+                    return Some(Err(format!("invalid temporary machine key name: {error}")));
+                }
+            };
             let fd = unsafe {
                 libc::openat(
                     directory.as_raw_fd(),
@@ -203,8 +203,9 @@ fn write_secret(directory: &File, path: &Path, data: &[u8]) -> Result<bool, Stri
                     0o600,
                 )
             };
-            (fd >= 0).then(|| (unsafe { File::from_raw_fd(fd) }, ctemp))
+            (fd >= 0).then(|| Ok((unsafe { File::from_raw_fd(fd) }, ctemp)))
         })
+        .transpose()?
         .ok_or_else(|| {
             format!(
                 "cannot create temporary machine key in {}: {}",
@@ -235,7 +236,7 @@ fn write_secret(directory: &File, path: &Path, data: &[u8]) -> Result<bool, Stri
             directory.as_raw_fd(),
             temp_name.as_ptr(),
             directory.as_raw_fd(),
-            leaf.as_ptr(),
+            c"machine-key".as_ptr(),
             libc::RENAME_NOREPLACE,
         )
     };
@@ -246,6 +247,14 @@ fn write_secret(directory: &File, path: &Path, data: &[u8]) -> Result<bool, Stri
         let error = std::io::Error::last_os_error();
         if error.kind() == std::io::ErrorKind::AlreadyExists {
             Ok(false)
+        } else if matches!(
+            error.raw_os_error(),
+            Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP)
+        ) {
+            Err(format!(
+                "cannot publish machine key at {}: creating a machine key requires Linux and filesystem support for renameat2(RENAME_NOREPLACE): {error}",
+                path.display()
+            ))
         } else {
             Err(format!(
                 "cannot publish machine key at {}: {error}",
@@ -260,11 +269,10 @@ fn ensure_private_directory(path: &Path) -> Result<(), String> {
 }
 
 fn read_existing(directory: &File, _path: &Path) -> std::io::Result<Zeroizing<Vec<u8>>> {
-    let leaf = c_name("machine-key");
     let fd = unsafe {
         libc::openat(
             directory.as_raw_fd(),
-            leaf.as_ptr(),
+            c"machine-key".as_ptr(),
             libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
         )
     };
