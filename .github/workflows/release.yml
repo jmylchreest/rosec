@@ -131,6 +131,8 @@ jobs:
       actions: read
   security-audit:
     name: Security audit gate
+    needs: prepare
+    if: needs.prepare.outputs.should_skip != 'true'
     uses: ./.github/workflows/audit.yml
     with:
       backend: arc
