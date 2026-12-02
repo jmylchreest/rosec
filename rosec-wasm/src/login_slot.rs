@@ -1,5 +1,6 @@
+use std::fs::File;
 use std::io::{ErrorKind, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -28,7 +29,7 @@ pub(crate) struct LoginSlot {
     salt: [u8; 32],
     iv: [u8; 16],
     wrapped: Vec<u8>,
-    tag: [u8; 32],
+    pub(crate) tag: [u8; 32],
     pub(crate) key_id: [u8; 32],
 }
 
@@ -40,6 +41,53 @@ enum Method {
 
 fn path(provider_id: &str) -> Result<PathBuf, ProviderError> {
     Ok(store_file_path(provider_id, StoreKind::Vault)?.with_extension("login-slots"))
+}
+
+fn session_check_path(provider_id: &str) -> Result<PathBuf, ProviderError> {
+    Ok(path(provider_id)?.with_extension("login-slots.pending"))
+}
+
+fn cached_revocation_path(provider_id: &str) -> Result<PathBuf, ProviderError> {
+    Ok(path(provider_id)?.with_extension("login-slots.revoked"))
+}
+
+fn revocation_path(provider_id: &str) -> Result<PathBuf, ProviderError> {
+    Ok(store_file_path(provider_id, StoreKind::Auth)?.with_extension("login-slots.revoked"))
+}
+
+fn sync_directory(path: &Path) -> Result<(), ProviderError> {
+    let parent = path.parent().ok_or_else(invalid)?;
+    File::open(parent)
+        .and_then(|dir| dir.sync_all())
+        .map_err(storage_error)
+}
+
+fn clear_marker(path: &Path) -> Result<(), ProviderError> {
+    if remove_file(path)? {
+        sync_directory(path)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn require_confirmed_slot(provider_id: &str) -> Result<(), ProviderError> {
+    if marker_present(&session_check_path(provider_id)?)?
+        || marker_present(&cached_revocation_path(provider_id)?)?
+        || marker_present(&revocation_path(provider_id)?)?
+    {
+        return Err(ProviderError::Unavailable(
+            "Local unlock is suspended. Authenticate online and enroll the login password again."
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+fn marker_present(path: &Path) -> Result<bool, ProviderError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(storage_error(e)),
+    }
 }
 
 fn invalid() -> ProviderError {
@@ -59,14 +107,11 @@ pub(crate) fn load(
         .and_then(|mut record| record.slots.pop()))
 }
 
-pub(crate) fn delete_if_binding_changed(
+pub(crate) fn binding_changed(
     provider_id: &str,
     binding: &[u8; 32],
-) -> Result<(), ProviderError> {
-    if read_record(provider_id)?.is_some_and(|record| record.binding != *binding) {
-        delete(provider_id)?;
-    }
-    Ok(())
+) -> Result<bool, ProviderError> {
+    Ok(read_record(provider_id)?.is_some_and(|record| record.binding != *binding))
 }
 
 fn read_record(provider_id: &str) -> Result<Option<SlotFile>, ProviderError> {
@@ -87,6 +132,8 @@ pub(crate) fn save(
     binding: [u8; 32],
     slot: LoginSlot,
 ) -> Result<(), ProviderError> {
+    // The caller serializes slot writes. Preserve records a newer daemon may have written.
+    read_record(provider_id)?;
     let path = path(provider_id)?;
     let parent = path.parent().ok_or_else(invalid)?;
     std::fs::create_dir_all(parent).map_err(storage_error)?;
@@ -99,14 +146,29 @@ pub(crate) fn save(
     serde_json::to_writer(&mut temp, &record).map_err(storage_error)?;
     temp.flush().map_err(storage_error)?;
     temp.as_file().sync_all().map_err(storage_error)?;
-    temp.persist(path).map_err(storage_error)?;
-    Ok(())
+    temp.persist(&path).map_err(storage_error)?;
+    sync_directory(&path)?;
+    clear_slot_markers(provider_id)
 }
 
 pub(crate) fn delete(provider_id: &str) -> Result<(), ProviderError> {
-    match std::fs::remove_file(path(provider_id)?) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+    let path = path(provider_id)?;
+    if remove_file(&path)? {
+        sync_directory(&path)?;
+    }
+    clear_slot_markers(provider_id)
+}
+
+fn clear_slot_markers(provider_id: &str) -> Result<(), ProviderError> {
+    clear_marker(&session_check_path(provider_id)?)?;
+    clear_marker(&revocation_path(provider_id)?)?;
+    clear_marker(&cached_revocation_path(provider_id)?)
+}
+
+fn remove_file(path: &Path) -> Result<bool, ProviderError> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
         Err(e) => Err(storage_error(e)),
     }
 }
@@ -207,4 +269,46 @@ pub(crate) fn copy_key(key: &CacheKey) -> CacheKey {
     let mut data = Zeroizing::new([0; 64]);
     data.copy_from_slice(key.data.as_ref());
     CacheKey { data }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn login_slot_save_preserves_unknown_records() {
+        crate::cache::tests::with_tmp_home(|| {
+            let provider = "slot-format";
+            let path = path(provider).unwrap();
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+
+            let binding = [0; 32];
+            let sample_slot = || LoginSlot {
+                method: Method::LoginPassword,
+                id: "fixture".into(),
+                label: "fixture".into(),
+                salt: [0; 32],
+                iv: [0; 16],
+                wrapped: vec![0; WRAPPED_BYTES],
+                tag: [0; 32],
+                key_id: [0; 32],
+            };
+            let mut unknown_method = serde_json::to_value(SlotFile {
+                version: VERSION,
+                binding,
+                slots: vec![sample_slot()],
+            })
+            .unwrap();
+            let mut future_version = unknown_method.clone();
+            future_version["version"] = serde_json::json!(VERSION + 1);
+            unknown_method["slots"][0]["method"] = serde_json::json!("security_key");
+
+            for record in [future_version, unknown_method] {
+                let bytes = serde_json::to_vec(&record).unwrap();
+                std::fs::write(&path, &bytes).unwrap();
+                assert!(save(provider, binding, sample_slot()).is_err());
+                assert_eq!(std::fs::read(&path).unwrap(), bytes);
+            }
+        });
+    }
 }

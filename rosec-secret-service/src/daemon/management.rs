@@ -471,7 +471,7 @@ impl RosecManagement {
         {
             return Ok(("native".into(), Vec::new(), false));
         }
-        if provider.supports_login_password() {
+        if provider.capabilities().contains(&Capability::LoginPassword) {
             let slot = provider
                 .login_password_slot()
                 .map_err(local_password_error)?;
@@ -544,7 +544,7 @@ impl RosecManagement {
                 })?;
                 let native = supports_native_local_password(provider.as_ref());
                 if !native
-                    && (!provider.supports_login_password()
+                    && (!provider.capabilities().contains(&Capability::LoginPassword)
                         || provider
                             .login_password_slot()
                             .map_err(local_password_error)?
@@ -596,7 +596,7 @@ impl RosecManagement {
                     return Err(FdoError::Failed("Provider is locked".into()));
                 }
                 if !native
-                    && (!provider.supports_login_password()
+                    && (!provider.capabilities().contains(&Capability::LoginPassword)
                         || provider
                             .login_password_slot()
                             .map_err(local_password_error)?
@@ -614,11 +614,20 @@ impl RosecManagement {
                     ));
                 }
                 if native {
-                    provider.change_password(old, new).await
+                    provider
+                        .change_password(old, new)
+                        .await
+                        .map_err(local_password_error)
                 } else {
-                    provider.change_login_password(old, new).await
+                    state
+                        .rotate_cached_login_password(
+                            &provider,
+                            old,
+                            new,
+                            crate::unlock::verify_linux_password,
+                        )
+                        .await
                 }
-                .map_err(local_password_error)
             })
             .await?
     }

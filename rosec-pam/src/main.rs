@@ -1,4 +1,4 @@
-//! rosec-pam-unlock — local password unlock for PAM login and screen unlock.
+//! Local password unlock for PAM login and screen unlock.
 //!
 //! Invoked by `pam_rosec.so` or `pam_exec.so expose_authtok`, which supply
 //! the password on stdin. We forward it to `rosecd` via the D-Bus method

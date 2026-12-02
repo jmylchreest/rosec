@@ -1,0 +1,1256 @@
+//! Persistent ownership of local enrollments and recovery of provider detach.
+use std::fs::{self, File};
+use std::io::{ErrorKind, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, ensure};
+use rosec_core::ProviderError;
+use rosec_core::config::{Config, ProviderEntry};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::cache::{self, login_slot};
+
+#[derive(Debug, thiserror::Error)]
+#[error("cannot identify the provider enrollment: {cause}")]
+pub struct EnrollmentUnavailable {
+    binding: [u8; 32],
+    cause: anyhow::Error,
+}
+
+impl EnrollmentUnavailable {
+    /// Called only while the configuration for the failed instance is unchanged.
+    pub fn ready_to_retry(&self, path: &Path, entry: &ProviderEntry) -> bool {
+        EnrollmentState::open(path, entry, self.binding).is_ok()
+    }
+}
+
+pub(crate) enum EnrollmentState {
+    Ready(Enrollment),
+    OnlineOnly(LogoutReceipt),
+}
+
+impl EnrollmentState {
+    pub(crate) fn open(
+        path: &Path,
+        entry: &ProviderEntry,
+        binding: [u8; 32],
+    ) -> Result<Self, EnrollmentUnavailable> {
+        match Enrollment::attach(path, &entry.id, binding, entry) {
+            Ok(owner) => Ok(Self::Ready(owner)),
+            Err(error) => {
+                let receipt = Enrollment::validate_entry(path, entry)
+                    .and_then(|()| {
+                        LogoutReceipt::for_degraded(
+                            path,
+                            &entry.id,
+                            Enrollment::scope(path, binding)?,
+                        )
+                    })
+                    .map_err(|cause| EnrollmentUnavailable { binding, cause })?;
+                tracing::warn!(provider = %entry.id, %error, "enrollment storage unavailable; using online authentication only");
+                Ok(Self::OnlineOnly(receipt))
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Enrollment {
+    directory: PathBuf,
+    provider: String,
+    logout: LogoutReceipt,
+    pub(crate) storage_id: String,
+    pub(crate) cache_id: String,
+    pub(crate) binding: [u8; 32],
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct LogoutReceipt {
+    path: PathBuf,
+    owner_path: PathBuf,
+    pub(crate) binding: [u8; 32],
+    id: u128,
+    identity: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct LogoutRecord {
+    #[serde(default)]
+    binding: Option<[u8; 32]>,
+    id: u128,
+    owner: Option<u128>,
+    #[serde(default)]
+    epoch: Option<u128>,
+}
+
+impl LogoutReceipt {
+    fn path(dir: &Path, provider: &str) -> Result<PathBuf> {
+        cache::validate_provider_id(provider)?;
+        Ok(cache::data_directory()?
+            .join("logout")
+            .join(dir.file_name().context("missing configuration scope")?)
+            .join(format!("{provider}.json")))
+    }
+
+    pub(crate) fn for_degraded(config: &Path, provider: &str, binding: [u8; 32]) -> Result<Self> {
+        let dir = directory(config)?;
+        let path = Self::path(&dir, provider)?;
+        let owner_path = dir.join(format!("{provider}.owner"));
+        let record = Self::resolve(&path, &owner_path, binding)?;
+        ensure!(
+            record.binding == Some(binding),
+            "logout record belongs to a different or unknown account"
+        );
+        Ok(Self::new(path, owner_path, binding, record.id))
+    }
+
+    fn resolve(path: &Path, owner_path: &Path, binding: [u8; 32]) -> Result<LogoutRecord> {
+        if let Some(record) = read_record(path)? {
+            return Ok(record);
+        }
+        // Recover the identity from the owner, but never its previous authorization epoch.
+        ensure!(
+            !owner_path.with_extension("detach").try_exists()?,
+            "provider detach is pending"
+        );
+        let owner = read_record::<Owner>(owner_path)?
+            .filter(|owner| owner.binding == binding)
+            .context(
+                "cannot identify the provider enrollment; restore access to its enrollment data",
+            )?;
+        Ok(LogoutRecord {
+            binding: Some(binding),
+            id: owner.logout_id.unwrap_or(owner.nonce),
+            owner: Some(owner.nonce),
+            epoch: None,
+        })
+    }
+
+    fn new(path: PathBuf, owner_path: PathBuf, binding: [u8; 32], id: u128) -> Self {
+        let identity = format!("{}:{id:032x}", hex(&binding));
+        Self {
+            path,
+            owner_path,
+            binding,
+            id,
+            identity,
+        }
+    }
+
+    fn attach(dir: &Path, provider: &str, owner: &Owner) -> Result<Self> {
+        let path = Self::path(dir, provider)?;
+        let _guard = lock(path.parent().context("missing account directory")?)?;
+        let current = read_record::<LogoutRecord>(&path)?;
+        let id = match &current {
+            Some(record)
+                if record.binding == Some(owner.binding)
+                    && (record.owner.is_none() || record.owner == Some(owner.nonce)) =>
+            {
+                record.id
+            }
+            Some(_) => rand::random(),
+            None => owner.logout_id.unwrap_or(owner.nonce),
+        };
+        if !current.is_some_and(|r| {
+            r.binding == Some(owner.binding)
+                && r.id == id
+                && r.owner == Some(owner.nonce)
+                && r.epoch.is_some()
+        }) {
+            // Never import a cached epoch when creating, repairing or upgrading this record.
+            write_record(
+                &path,
+                &LogoutRecord {
+                    binding: Some(owner.binding),
+                    id,
+                    owner: Some(owner.nonce),
+                    epoch: Some(rand::random()),
+                },
+            )?;
+        }
+        Ok(Self::new(
+            path,
+            dir.join(format!("{provider}.owner")),
+            owner.binding,
+            id,
+        ))
+    }
+
+    fn retire(dir: &Path, provider: &str, binding: Option<[u8; 32]>) -> Result<()> {
+        let path = Self::path(dir, provider)?;
+        let _guard = lock(path.parent().context("missing account directory")?)?;
+        write_record(
+            &path,
+            &LogoutRecord {
+                binding,
+                id: rand::random(),
+                owner: None,
+                epoch: None,
+            },
+        )?;
+        Ok(())
+    }
+}
+
+impl rosec_core::LogoutEnrollment for LogoutReceipt {
+    fn identity(&self) -> &str {
+        &self.identity
+    }
+
+    fn revoke_local_unlock(&self) -> Result<(), ProviderError> {
+        let _guard = lock(self.path.parent().context("missing account directory")?)?;
+        let mut record = Self::resolve(&self.path, &self.owner_path, self.binding)?;
+        if record.binding == Some(self.binding) && record.id == self.id {
+            record.epoch = Some(rand::random());
+            write_record(&self.path, &record)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Owner {
+    binding: [u8; 32],
+    configured: [u8; 32],
+    nonce: u128,
+    #[serde(default)]
+    logout_id: Option<u128>,
+    #[serde(default)]
+    revision: u64,
+    #[serde(default)]
+    active_epoch: Option<u128>,
+    #[serde(default)]
+    active_tag: Option<[u8; 32]>,
+    #[serde(default)]
+    snapshot_key: Option<[u8; 32]>,
+}
+
+pub(crate) struct SessionCheck {
+    revision: u64,
+    previous_epoch: Option<u128>,
+    previous_tag: Option<[u8; 32]>,
+}
+
+impl Owner {
+    fn storage_id(&self) -> String {
+        format!("scoped:{:032x}", self.nonce)
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[derive(Serialize, Deserialize)]
+enum Removal {
+    Explicit([u8; 32]),
+    Forgotten,
+}
+
+fn directory(config_path: &Path) -> Result<PathBuf> {
+    let digest = rosec_core::config_load::root_path_key(config_path)?;
+    Ok(cache::data_directory()?
+        .join("enrollments")
+        .join(hex(&digest)))
+}
+
+fn lock(dir: &Path) -> Result<File> {
+    if !dir.is_dir() {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)?;
+    }
+    let file = File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(dir.join(".lock"))?;
+    file.lock()?;
+    Ok(file)
+}
+
+fn write_record(path: &Path, value: &impl Serialize) -> Result<()> {
+    let parent = path.parent().context("missing enrollment directory")?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    serde_json::to_writer(&mut temp, value)?;
+    temp.flush()?;
+    temp.as_file().sync_all()?;
+    temp.persist(path)?;
+    for ancestor in parent.ancestors().take(4) {
+        File::open(ancestor)?.sync_all()?;
+    }
+    Ok(())
+}
+
+fn read_record<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>> {
+    match crate::bounded_file::read(path, 8192) {
+        Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn unlink(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => (),
+        Err(e) if e.kind() == ErrorKind::NotFound => (),
+        Err(e) => return Err(e.into()),
+    }
+    File::open(path.parent().context("missing enrollment directory")?)?.sync_all()?;
+    Ok(())
+}
+
+fn target(entry: &ProviderEntry) -> Result<[u8; 32]> {
+    let mut value = serde_json::to_value(entry)?;
+    value.sort_all_objects();
+    Ok(Sha256::digest(serde_json::to_vec(&value)?).into())
+}
+
+fn cleanup_owner(dir: &Path, id: &str, eligible: bool) -> Result<()> {
+    let path = dir.join(format!("{id}.owner"));
+    if let Some(owner) = read_record::<Owner>(&path)? {
+        let store = owner.storage_id();
+        login_slot::delete(&store)?;
+        crate::auth_cache::clear(&store)?;
+        unlink(&dir.join(format!("{id}.sync")))?;
+        LogoutReceipt::retire(dir, id, Some(owner.binding))?;
+        unlink(&path)?;
+    } else if eligible {
+        LogoutReceipt::retire(dir, id, None)?;
+    }
+    Ok(())
+}
+
+fn forget(dir: &Path, id: &str) -> Result<()> {
+    let journal = dir.join(format!("{id}.detach"));
+    write_record(&journal, &Removal::Forgotten)?;
+    cleanup_owner(dir, id, false)?;
+    unlink(&journal)
+}
+
+impl Enrollment {
+    pub(crate) fn scope(config_path: &Path, binding: [u8; 32]) -> Result<[u8; 32]> {
+        let mut hash = Sha256::new();
+        hash.update(
+            std::path::absolute(config_path)?
+                .as_os_str()
+                .as_encoded_bytes(),
+        );
+        hash.update(binding);
+        Ok(hash.finalize().into())
+    }
+
+    fn epoch(&self, owner: &Owner) -> Result<Option<u128>, ProviderError> {
+        Ok(read_record::<LogoutRecord>(&self.logout.path)?
+            .filter(|r| {
+                r.binding == Some(self.binding)
+                    && r.id == self.logout.id
+                    && r.owner == Some(owner.nonce)
+            })
+            .and_then(|r| r.epoch))
+    }
+
+    pub(crate) fn authorization(&self) -> Result<(u64, u128), ProviderError> {
+        let _sync = self.sync_guard()?;
+        let _guard = lock(&self.directory)?;
+        let owner = self.current_owner()?;
+        let epoch = self.epoch(&owner)?.ok_or(ProviderError::Locked)?;
+        Ok((owner.revision, epoch))
+    }
+
+    pub(crate) fn require_active(&self, tag: [u8; 32]) -> Result<u128, ProviderError> {
+        let owner = self.current_owner()?;
+        if let Some(epoch) = owner.active_epoch
+            && owner.active_tag == Some(tag)
+            && self.epoch(&owner)? == Some(epoch)
+        {
+            return Ok(epoch);
+        }
+        Err(ProviderError::Unavailable(
+            "Local unlock is suspended. Authenticate online and enroll the login password again."
+                .into(),
+        ))
+    }
+
+    pub(crate) fn publish_snapshot<T>(
+        &self,
+        key: [u8; 32],
+        authenticated_revision: Option<&mut u64>,
+        publish: impl FnOnce() -> Result<T, ProviderError>,
+    ) -> Result<T, ProviderError> {
+        let _guard = lock(&self.directory)?;
+        let mut owner = self.current_owner()?;
+        if authenticated_revision
+            .as_deref()
+            .is_some_and(|rev| *rev != owner.revision)
+        {
+            return Err(ProviderError::Locked);
+        }
+        if owner.snapshot_key != Some(key) {
+            let same_legacy_key = owner.snapshot_key.is_none()
+                && owner.active_tag.is_some()
+                && login_slot::load(&self.storage_id, &self.binding).is_ok_and(|slot| {
+                    slot.is_some_and(|s| s.key_id == key && Some(s.tag) == owner.active_tag)
+                });
+            if authenticated_revision.is_none() && !same_legacy_key {
+                return Err(ProviderError::Locked);
+            }
+            // Commit the new key identity before publishing bytes or removing the old wrapper.
+            owner.snapshot_key = Some(key);
+            if same_legacy_key {
+                self.write_owner(&owner)?;
+            } else {
+                self.suspend_owner(&mut owner)?;
+                login_slot::delete(&self.storage_id)?;
+            }
+            if let Some(rev) = authenticated_revision {
+                *rev = owner.revision;
+            }
+        }
+        publish()
+    }
+
+    pub(crate) fn save_slot(
+        &self,
+        revision: u64,
+        epoch: u128,
+        slot: login_slot::LoginSlot,
+    ) -> Result<(), ProviderError> {
+        self.activate(revision, epoch, slot.key_id, slot.tag, || {
+            login_slot::save(&self.storage_id, self.binding, slot)
+        })
+    }
+
+    fn activate(
+        &self,
+        revision: u64,
+        epoch: u128,
+        key_id: [u8; 32],
+        tag: [u8; 32],
+        save: impl FnOnce() -> Result<(), ProviderError>,
+    ) -> Result<(), ProviderError> {
+        let _guard = lock(&self.directory)?;
+        let mut owner = self.current_owner()?;
+        if self.epoch(&owner)? != Some(epoch)
+            || owner.revision != revision
+            || owner.snapshot_key.is_some_and(|key| key != key_id)
+        {
+            return Err(ProviderError::Locked);
+        }
+        // A crash before publication leaves both the old and staged wrappers unusable.
+        self.suspend_owner(&mut owner)?;
+        save()?;
+        owner.active_epoch = Some(epoch);
+        owner.active_tag = Some(tag);
+        self.write_owner(&owner)?;
+        self.require_active(tag)?;
+        Ok(())
+    }
+
+    pub(crate) fn begin_session_check(&self) -> Result<SessionCheck, ProviderError> {
+        let _guard = lock(&self.directory)?;
+        let mut owner = self.current_owner()?;
+        let previous_epoch = owner.active_epoch;
+        let previous_tag = owner.active_tag;
+        self.suspend_owner(&mut owner)?;
+        Ok(SessionCheck {
+            revision: owner.revision,
+            previous_epoch,
+            previous_tag,
+        })
+    }
+
+    pub(crate) fn finish_session_check(&self, check: SessionCheck) -> Result<(), ProviderError> {
+        let _guard = lock(&self.directory)?;
+        let mut owner = self.current_owner()?;
+        if owner.revision == check.revision && check.previous_tag.is_some() {
+            owner.active_epoch = check.previous_epoch;
+            owner.active_tag = check.previous_tag;
+            self.write_owner(&owner)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn revoke(&self) -> Result<Option<u64>, ProviderError> {
+        match self.revoke_owner() {
+            Ok(revision) => Ok(revision),
+            Err(error) => {
+                tracing::warn!(provider = %self.provider, %error, "revoking through the independent account epoch");
+                rosec_core::LogoutEnrollment::revoke_local_unlock(&self.logout)?;
+                Ok(None)
+            }
+        }
+    }
+
+    fn revoke_owner(&self) -> Result<Option<u64>, ProviderError> {
+        let _guard = lock(&self.directory)?;
+        let path = self.directory.join(format!("{}.owner", self.provider));
+        let mut owner = read_record::<Owner>(&path)?.context("enrollment owner is unavailable")?;
+        if owner.storage_id() != self.storage_id || self.detach_pending()? {
+            return Ok(None);
+        }
+        self.suspend_owner(&mut owner)?;
+        rosec_core::LogoutEnrollment::revoke_local_unlock(&self.logout)?;
+        Ok(Some(owner.revision))
+    }
+
+    pub(crate) fn cleanup_revoked(&self, revision: u64) -> Result<(), ProviderError> {
+        let _guard = lock(&self.directory)?;
+        let owner = self.current_owner()?;
+        if owner.revision == revision
+            && owner.active_epoch.is_none()
+            && !login_slot::binding_changed(&self.storage_id, &self.binding)?
+        {
+            login_slot::delete(&self.storage_id)?;
+        }
+        Ok(())
+    }
+
+    fn write_owner(&self, owner: &Owner) -> Result<(), ProviderError> {
+        Ok(write_record(
+            &self.directory.join(format!("{}.owner", self.provider)),
+            owner,
+        )?)
+    }
+
+    fn suspend_owner(&self, owner: &mut Owner) -> Result<(), ProviderError> {
+        owner.active_epoch = None;
+        owner.active_tag = None;
+        owner.revision = owner.revision.checked_add(1).ok_or(ProviderError::Locked)?;
+        self.write_owner(owner)
+    }
+
+    pub(crate) fn validate_entry(config_path: &Path, expected: &ProviderEntry) -> Result<()> {
+        let journal = directory(config_path)?.join(format!("{}.detach", expected.id));
+        ensure!(
+            !matches!(journal.try_exists(), Ok(true)),
+            "provider detach is pending"
+        );
+        let config = rosec_core::config_load::load(config_path)?.config;
+        let current = config
+            .provider
+            .iter()
+            .find(|entry| entry.id == expected.id)
+            .context("provider was removed")?;
+        ensure!(
+            target(current)? == target(expected)?,
+            "provider configuration changed"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn attach(
+        config_path: &Path,
+        id: &str,
+        binding: [u8; 32],
+        expected: &ProviderEntry,
+    ) -> Result<Self> {
+        cache::validate_provider_id(id)?;
+        let directory = directory(config_path)?;
+        let _lock = lock(&directory)?;
+        Self::validate_entry(config_path, expected)?;
+        let path = directory.join(format!("{id}.owner"));
+        let binding = Self::scope(config_path, binding)?;
+        let configured = crate::login_slot_policy::configured_binding(expected)
+            .context("unsupported enrollment provider")?;
+        let mut owner = match read_record::<Owner>(&path)? {
+            Some(owner) if owner.binding == binding && owner.configured == configured => owner,
+            previous => {
+                if previous.is_some() {
+                    forget(&directory, id)?;
+                }
+                Owner {
+                    binding,
+                    configured,
+                    nonce: rand::random(),
+                    revision: 0,
+                    active_epoch: None,
+                    active_tag: None,
+                    snapshot_key: None,
+                    logout_id: None,
+                }
+            }
+        };
+        let logout = LogoutReceipt::attach(&directory, id, &owner)?;
+        if owner.logout_id != Some(logout.id) {
+            owner.logout_id = Some(logout.id);
+            write_record(&path, &owner)?;
+        }
+        Ok(Self {
+            directory,
+            provider: id.into(),
+            logout,
+            storage_id: owner.storage_id(),
+            cache_id: format!("scoped:{}", hex(&binding)),
+            binding,
+        })
+    }
+
+    pub(crate) fn with_current<T>(
+        &self,
+        operation: impl FnOnce() -> Result<T, rosec_core::ProviderError>,
+    ) -> Result<T, rosec_core::ProviderError> {
+        let _lock = self.current_guard()?;
+        operation()
+    }
+
+    pub(crate) fn current_guard(&self) -> Result<File, rosec_core::ProviderError> {
+        let lock = File::open(self.directory.join(".lock")).map_err(anyhow::Error::from)?;
+        lock.try_lock_shared().map_err(|e| {
+            rosec_core::ProviderError::Unavailable(format!(
+                "Provider enrollment is being updated: {e}"
+            ))
+        })?;
+        self.current_owner()?;
+        Ok(lock)
+    }
+
+    fn current_owner(&self) -> Result<Owner, ProviderError> {
+        let owner = read_record::<Owner>(&self.directory.join(format!("{}.owner", self.provider)))?
+            .filter(|owner| owner.storage_id() == self.storage_id)
+            .ok_or(ProviderError::Locked)?;
+        if self.detach_pending()? {
+            return Err(ProviderError::Locked);
+        }
+        Ok(owner)
+    }
+
+    fn detach_pending(&self) -> Result<bool, ProviderError> {
+        Ok(self
+            .directory
+            .join(format!("{}.detach", self.provider))
+            .try_exists()
+            .map_err(anyhow::Error::from)?)
+    }
+
+    /// Only one daemon may own the pending session check for this provider.
+    pub(crate) fn sync_guard(&self) -> Result<File, ProviderError> {
+        let _current = self.current_guard()?;
+        Self::scope_sync_guard(&self.binding)
+    }
+
+    pub(crate) fn scope_sync_guard(binding: &[u8; 32]) -> Result<File, ProviderError> {
+        let path =
+            cache::store_file_path(&format!("scoped:{}", hex(binding)), cache::StoreKind::Auth)?
+                .with_extension("sync");
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(path.parent().context("missing account directory")?)
+            .map_err(anyhow::Error::from)?;
+        let file = File::options()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(path)
+            .map_err(anyhow::Error::from)?;
+        file.try_lock().map_err(|error| {
+            ProviderError::Unavailable(format!("Provider session check in progress: {error}"))
+        })?;
+        Ok(file)
+    }
+
+    pub(crate) fn revision(&self) -> Result<u64, ProviderError> {
+        // Owner records are replaced atomically. Every commit rechecks under the write lock.
+        Ok(self.current_owner()?.revision)
+    }
+
+    pub(crate) fn check_revision(&self, expected: u64) -> Result<(), ProviderError> {
+        if self.revision()? != expected {
+            return Err(ProviderError::Locked);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn remove_slot(
+        &self,
+        expected: u64,
+        epoch: Option<u128>,
+    ) -> Result<(), ProviderError> {
+        let _lock = lock(&self.directory)?;
+        let mut owner = self.current_owner()?;
+        if expected != owner.revision {
+            return Err(ProviderError::Locked);
+        }
+        if let Some(epoch) = epoch
+            && self.epoch(&owner)? != Some(epoch)
+        {
+            return Err(ProviderError::Locked);
+        }
+        self.suspend_owner(&mut owner)?;
+        login_slot::delete(&self.storage_id)
+    }
+}
+
+impl rosec_core::LogoutEnrollment for Enrollment {
+    fn identity(&self) -> &str {
+        self.logout.identity()
+    }
+
+    fn revoke_local_unlock(&self) -> Result<(), ProviderError> {
+        if let Some(revision) = self.revoke()?
+            && let Err(error) = self.cleanup_revoked(revision)
+        {
+            tracing::warn!(provider = %self.provider, %error, "revoked slot cleanup deferred");
+        }
+        Ok(())
+    }
+}
+
+fn finish_detach(
+    config_path: &Path,
+    dir: &Path,
+    id: &str,
+    removal: Removal,
+) -> Result<Option<ProviderEntry>> {
+    let config = rosec_core::config_load::load(config_path)?.config;
+    ensure!(config_path.try_exists()?, "config file is missing");
+    let current = config.provider.iter().find(|entry| entry.id == id);
+    let explicit = matches!(removal, Removal::Explicit(_));
+    cleanup_owner(
+        dir,
+        id,
+        current
+            .and_then(crate::login_slot_policy::configured_binding)
+            .is_some(),
+    )?;
+    let mut removed = None;
+    if let Removal::Explicit(expected) = removal
+        && let Some(current) = current
+        && target(current)? == expected
+    {
+        if crate::login_slot_policy::configured_binding(current).is_none() {
+            crate::auth_cache::clear(id)?;
+        }
+        rosec_core::config_edit::remove_matching_provider(config_path, current)?;
+        removed = Some(current.clone());
+    }
+    if explicit && removed.is_none() {
+        let config = config_path.canonicalize()?;
+        File::open(config.parent().context("config path has no parent")?)?.sync_all()?;
+    }
+    unlink(&dir.join(format!("{id}.detach")))?;
+    Ok(removed)
+}
+
+/// Called with the config present. The journal is the durable revocation point.
+pub fn detach(config_path: &Path, id: &str) -> Result<Option<ProviderEntry>> {
+    rosec_core::config_edit::recover_detach(config_path)?;
+    ensure!(config_path.try_exists()?, "config file is missing");
+    if cache::validate_provider_id(id).is_err() {
+        // These IDs cannot own cache files. The config rename is the whole transaction.
+        let _lock = rosec_core::config_edit::lock_config(config_path)?;
+        let config = rosec_core::config_load::load(config_path)?.config;
+        let entry = config.provider.into_iter().find(|entry| entry.id == id);
+        if let Some(current) = &entry {
+            rosec_core::config_edit::remove_matching_provider(config_path, current)?;
+        }
+        return Ok(entry);
+    }
+    let dir = directory(config_path)?;
+    let _lock = lock(&dir)?;
+    let _config_lock = rosec_core::config_edit::lock_config(config_path)?;
+    let journal = dir.join(format!("{id}.detach"));
+    let expected = match read_record(&journal)? {
+        Some(pending) => pending,
+        None => {
+            let config = rosec_core::config_load::load(config_path)?.config;
+            let Some(entry) = config.provider.iter().find(|entry| entry.id == id) else {
+                if dir.join(format!("{id}.owner")).try_exists()? {
+                    forget(&dir, id)?;
+                }
+                return Ok(None);
+            };
+            rosec_core::config_edit::check_provider_removable(config_path, id)?;
+            let fingerprint = Removal::Explicit(target(entry)?);
+            write_record(&journal, &fingerprint)?;
+            fingerprint
+        }
+    };
+    finish_detach(config_path, &dir, id, expected)
+}
+
+/// Reconcile only an accepted config. Reflect completed config edits in the caller's copy.
+pub fn reconcile(config_path: &Path, config: &mut Config) -> Result<()> {
+    let dir = directory(config_path)?;
+    if !dir.try_exists()? || !config_path.try_exists()? {
+        return Ok(());
+    }
+    let _lock = lock(&dir)?;
+    let current = rosec_core::config_load::load(config_path)?.config;
+    ensure!(
+        config_path.try_exists()?
+            && serde_json::to_value(&current)? == serde_json::to_value(&*config)?,
+        "configuration changed during reload"
+    );
+
+    let mut failure = None;
+    for entry in fs::read_dir(&dir)? {
+        let path = entry?.path();
+        if let Err(error) = reconcile_record(config_path, &dir, &path, config) {
+            tracing::warn!(record = %path.display(), %error, "could not reconcile provider enrollment");
+            failure = Some(error);
+        }
+    }
+    failure.map_or(Ok(()), Err)
+}
+
+fn reconcile_record(root: &Path, dir: &Path, path: &Path, config: &mut Config) -> Result<()> {
+    let Some(ext @ ("owner" | "detach")) = path.extension().and_then(|ext| ext.to_str()) else {
+        return Ok(());
+    };
+    let id = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .context("invalid enrollment record")?;
+    cache::validate_provider_id(id)?;
+    if ext == "detach" {
+        if let Some(removal) = read_record(path)? {
+            let _config_lock = if matches!(removal, Removal::Explicit(_)) {
+                Some(rosec_core::config_edit::lock_config(root)?)
+            } else {
+                None
+            };
+            if finish_detach(root, dir, id, removal)?.is_some() {
+                config.provider.retain(|p| p.id != id);
+            }
+        }
+    } else if !dir.join(format!("{id}.detach")).try_exists()? {
+        let configured = config
+            .provider
+            .iter()
+            .find(|p| p.id == id)
+            .and_then(crate::login_slot_policy::configured_binding);
+        let retained = match configured {
+            Some(binding) => {
+                read_record::<Owner>(path)?.is_none_or(|owner| owner.configured == binding)
+            }
+            None => false,
+        };
+        if !retained && path.try_exists()? {
+            forget(dir, id)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn fixture_provider(config: crate::WasmProviderConfig) -> crate::WasmProvider {
+    let path = PathBuf::from(std::env::var_os("XDG_DATA_HOME").unwrap()).join("fixture.toml");
+    let text = format!(
+        "[[provider]]\nid = '{}'\nkind = 'bitwarden-pm'\n",
+        config.id
+    );
+    fs::write(&path, &text).unwrap();
+    let config_entry: Config = toml::from_str(&text).unwrap();
+    crate::WasmProvider::new_for_config(config, &path, &config_entry.provider[0]).unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const ENTRY: &str = "[[provider]]\nid='work'\nkind='bitwarden-pm'\n";
+
+    fn attach(path: &Path) -> Enrollment {
+        let config = rosec_core::config_load::load(path).unwrap().config;
+        Enrollment::attach(path, "work", [1; 32], &config.provider[0]).unwrap()
+    }
+    fn reconcile_disk(path: &Path) {
+        let mut config = rosec_core::config_load::load(path).unwrap().config;
+        reconcile(path, &mut config).unwrap();
+    }
+    #[test]
+    fn reconcile_tracks_disabled_and_removed_entries_per_config() {
+        cache::tests::with_tmp_home(|| {
+            let temp = tempfile::tempdir().unwrap();
+            let a = temp.path().join("a.toml");
+            let b = temp.path().join("b.toml");
+            for path in [&a, &b] {
+                fs::write(path, ENTRY).unwrap();
+            }
+            let first = attach(&a);
+            let second = attach(&b);
+            assert_ne!(first.cache_id, second.cache_id);
+            fs::write(&a, format!("{ENTRY}enabled=false\n")).unwrap();
+            reconcile_disk(&a);
+            first.with_current(|| Ok(())).unwrap();
+            fs::remove_file(&a).unwrap();
+            reconcile_disk(&a);
+            first.with_current(|| Ok(())).unwrap();
+            fs::write(&a, "").unwrap();
+            reconcile_disk(&a);
+            assert!(first.with_current(|| Ok(())).is_err());
+            second.with_current(|| Ok(())).unwrap();
+            fs::write(&a, ENTRY).unwrap();
+            let replacement = attach(&a);
+            assert_ne!(replacement.storage_id, first.storage_id);
+            assert!(
+                first
+                    .with_current::<()>(|| panic!("stale enrollment committed"))
+                    .is_err()
+            );
+        });
+    }
+    #[test]
+    fn interrupted_session_check_requires_new_auth_even_after_cache_restore() {
+        cache::tests::with_tmp_home(|| {
+            let tmp = tempfile::tempdir().unwrap();
+            let config = tmp.path().join("config.toml");
+            fs::write(&config, ENTRY).unwrap();
+            let owner = attach(&config);
+            let (rev, epoch) = owner.authorization().unwrap();
+            let first = owner.begin_session_check().unwrap();
+            owner.finish_session_check(first).unwrap();
+            assert!(
+                owner
+                    .activate(rev, epoch, [0; 32], [1; 32], || Ok(()))
+                    .is_err()
+            );
+
+            let data_key = cache::derive_cache_key(&[1; 32], "primary", &owner.cache_id).unwrap();
+            let slot = login_slot::LoginSlot::wrap(
+                &owner.binding,
+                &[1; 32],
+                b"linux",
+                data_key,
+                "test".into(),
+                "PAM".into(),
+            )
+            .unwrap();
+            let tag = slot.tag;
+            let (rev, epoch) = owner.authorization().unwrap();
+            owner.save_slot(rev, epoch, slot).unwrap();
+            let path = cache::store_file_path(&owner.storage_id, cache::StoreKind::Vault)
+                .unwrap()
+                .with_extension("login-slots");
+            let backup = fs::read(&path).unwrap();
+            let (old, epoch) = owner.authorization().unwrap();
+            let clean = owner.begin_session_check().unwrap();
+            assert!(owner.require_active(tag).is_err());
+            owner.finish_session_check(clean).unwrap();
+            owner.require_active(tag).unwrap();
+            let (pending, _) = owner.authorization().unwrap();
+            let _interrupted = owner.begin_session_check().unwrap();
+
+            fs::remove_file(&path).unwrap();
+            fs::write(&path, backup).unwrap();
+            let restarted = attach(&config);
+            assert_eq!(
+                login_slot::load(&restarted.storage_id, &restarted.binding)
+                    .unwrap()
+                    .unwrap()
+                    .tag,
+                tag
+            );
+            assert!(restarted.require_active(tag).is_err());
+            for grant in [old, pending] {
+                assert!(
+                    restarted
+                        .activate(grant, epoch, [0; 32], tag, || panic!(
+                            "stale grant committed"
+                        ))
+                        .is_err()
+                );
+            }
+            let later = restarted.begin_session_check().unwrap();
+            restarted.finish_session_check(later).unwrap();
+            assert!(restarted.require_active(tag).is_err());
+            let (fresh, epoch) = restarted.authorization().unwrap();
+            restarted
+                .activate(fresh, epoch, [0; 32], tag, || Ok(()))
+                .unwrap();
+            restarted.require_active(tag).unwrap();
+        });
+    }
+
+    #[test]
+    fn retired_logout_cannot_revoke_a_reattached_owner() {
+        cache::tests::with_tmp_home(|| {
+            let tmp = tempfile::tempdir().unwrap();
+            let config = tmp.path().join("config.toml");
+            fs::write(&config, ENTRY).unwrap();
+            let old = attach(&config);
+            detach(&config, "work").unwrap();
+            fs::write(&config, ENTRY).unwrap();
+            let new = attach(&config);
+            let (rev, epoch) = new.authorization().unwrap();
+            new.activate(rev, epoch, [0; 32], [7; 32], || Ok(()))
+                .unwrap();
+            assert_eq!(old.revoke().unwrap(), None);
+            new.require_active([7; 32]).unwrap();
+        });
+    }
+
+    #[test]
+    fn degraded_logout_recovers_the_same_owner_and_excludes_a_reattachment() {
+        use rosec_core::LogoutEnrollment;
+
+        cache::tests::with_tmp_home(|| {
+            let tmp = tempfile::tempdir().unwrap();
+            let config = tmp.path().join("config.toml");
+            fs::write(&config, ENTRY).unwrap();
+            let scope = Enrollment::scope(&config, [1; 32]).unwrap();
+            assert!(LogoutReceipt::for_degraded(&config, "work", scope).is_err());
+            let first = attach(&config);
+            detach(&config, "work").unwrap();
+            fs::write(&config, ENTRY).unwrap();
+            let degraded = LogoutReceipt::for_degraded(&config, "work", scope).unwrap();
+            let owner = attach(&config);
+            assert_ne!(first.identity(), degraded.identity());
+            assert_eq!(degraded.identity(), owner.identity());
+            let (rev, epoch) = owner.authorization().unwrap();
+            owner
+                .activate(rev, epoch, [0; 32], [8; 32], || Ok(()))
+                .unwrap();
+            degraded.revoke_local_unlock().unwrap();
+            assert!(owner.require_active([8; 32]).is_err());
+            fs::remove_file(&degraded.path).unwrap();
+            let recovered_receipt = LogoutReceipt::for_degraded(&config, "work", scope).unwrap();
+            assert!(owner.authorization().is_err());
+            recovered_receipt.revoke_local_unlock().unwrap();
+            assert!(degraded.path.is_file());
+            let repaired = attach(&config);
+            assert_eq!(recovered_receipt.identity(), repaired.identity());
+            assert_eq!(repaired.identity(), degraded.identity());
+            let (rev, fresh) = repaired.authorization().unwrap();
+            repaired
+                .activate(rev, fresh, [0; 32], [8; 32], || Ok(()))
+                .unwrap();
+            recovered_receipt.revoke_local_unlock().unwrap();
+            assert!(repaired.require_active([8; 32]).is_err());
+
+            detach(&config, "work").unwrap();
+            fs::write(&config, ENTRY).unwrap();
+            let replacement = attach(&config);
+            let (rev, epoch) = replacement.authorization().unwrap();
+            replacement
+                .activate(rev, epoch, [0; 32], [9; 32], || Ok(()))
+                .unwrap();
+            degraded.revoke_local_unlock().unwrap();
+            replacement.require_active([9; 32]).unwrap();
+        });
+    }
+
+    #[test]
+    fn a_reused_provider_id_cannot_revoke_a_different_account() {
+        use rosec_core::LogoutEnrollment;
+
+        cache::tests::with_tmp_home(|| {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("config.toml");
+            fs::write(&path, ENTRY).unwrap();
+            let original = attach(&path);
+            let other_binding = Enrollment::scope(&path, [2; 32]).unwrap();
+            assert!(LogoutReceipt::for_degraded(&path, "work", other_binding).is_err());
+            detach(&path, "work").unwrap();
+            fs::write(&path, ENTRY).unwrap();
+            let late = LogoutReceipt::for_degraded(&path, "work", original.binding).unwrap();
+            assert!(LogoutReceipt::for_degraded(&path, "work", other_binding).is_err());
+
+            let entry = &rosec_core::config_load::load(&path)
+                .unwrap()
+                .config
+                .provider[0];
+            let replacement = Enrollment::attach(&path, "work", [2; 32], entry).unwrap();
+            let (rev, epoch) = replacement.authorization().unwrap();
+            replacement
+                .activate(rev, epoch, [3; 32], [4; 32], || Ok(()))
+                .unwrap();
+            late.revoke_local_unlock().unwrap();
+            assert_eq!(replacement.require_active([4; 32]).unwrap(), epoch);
+        });
+    }
+
+    #[test]
+    fn cache_epoch_restore_cannot_reverse_degraded_logout() {
+        use rosec_core::LogoutEnrollment;
+        cache::tests::with_tmp_home(|| {
+            let tmp = tempfile::tempdir().unwrap();
+            let config = tmp.path().join("config.toml");
+            fs::write(&config, ENTRY).unwrap();
+            let owner = attach(&config);
+            let (rev, epoch) = owner.authorization().unwrap();
+            owner
+                .activate(rev, epoch, [0; 32], [7; 32], || Ok(()))
+                .unwrap();
+            let (pending, _) = owner.authorization().unwrap();
+            let degraded = LogoutReceipt::for_degraded(&config, "work", owner.binding).unwrap();
+            degraded.revoke_local_unlock().unwrap();
+            let cached_epoch = cache::store_file_path(&owner.cache_id, cache::StoreKind::Auth)
+                .unwrap()
+                .with_extension("epoch");
+            write_record(&cached_epoch, &epoch).unwrap();
+
+            let restarted = attach(&config);
+            assert!(restarted.require_active([7; 32]).is_err());
+            assert!(
+                restarted
+                    .activate(pending, epoch, [0; 32], [8; 32], || Ok(()))
+                    .is_err()
+            );
+            let (rev, fresh) = restarted.authorization().unwrap();
+            restarted
+                .activate(rev, fresh, [0; 32], [8; 32], || Ok(()))
+                .unwrap();
+            restarted.require_active([8; 32]).unwrap();
+        });
+    }
+
+    #[test]
+    fn legacy_logout_record_requires_fresh_enrollment() {
+        cache::tests::with_tmp_home(|| {
+            let tmp = tempfile::tempdir().unwrap();
+            let config = tmp.path().join("config.toml");
+            fs::write(&config, ENTRY).unwrap();
+            let owner = attach(&config);
+            let (rev, old) = owner.authorization().unwrap();
+            owner
+                .activate(rev, old, [0; 32], [4; 32], || Ok(()))
+                .unwrap();
+            let (pending, _) = owner.authorization().unwrap();
+            let record = owner.current_owner().unwrap();
+            let legacy = format!(r#"{{"id":{},"owner":{}}}"#, owner.logout.id, record.nonce);
+            fs::write(&owner.logout.path, legacy).unwrap();
+            assert!(owner.require_active([4; 32]).is_err());
+            let upgraded = attach(&config);
+            assert!(upgraded.require_active([4; 32]).is_err());
+            assert!(
+                upgraded
+                    .activate(pending, old, [0; 32], [5; 32], || Ok(()))
+                    .is_err()
+            );
+            let (rev, fresh) = upgraded.authorization().unwrap();
+            upgraded
+                .activate(rev, fresh, [0; 32], [5; 32], || Ok(()))
+                .unwrap();
+            attach(&config).require_active([5; 32]).unwrap();
+        });
+    }
+
+    #[test]
+    fn changed_snapshot_key_is_fenced_before_a_failed_publication() {
+        cache::tests::with_tmp_home(|| {
+            let tmp = tempfile::tempdir().unwrap();
+            let config = tmp.path().join("config.toml");
+            fs::write(&config, ENTRY).unwrap();
+            let owner = attach(&config);
+            let (mut rev, epoch) = owner.authorization().unwrap();
+            owner
+                .publish_snapshot([1; 32], Some(&mut rev), || Ok(()))
+                .unwrap();
+            owner
+                .activate(rev, epoch, [1; 32], [3; 32], || Ok(()))
+                .unwrap();
+            let (mut rev, _) = owner.authorization().unwrap();
+            let old = rev;
+            let result = owner.publish_snapshot([2; 32], Some(&mut rev), || {
+                assert!(owner.require_active([3; 32]).is_err());
+                Err::<(), _>(ProviderError::Unavailable("interrupted write".into()))
+            });
+            assert!(result.is_err());
+            let restarted = attach(&config);
+            assert!(restarted.require_active([3; 32]).is_err());
+            assert!(
+                restarted
+                    .activate(old, epoch, [1; 32], [3; 32], || Ok(()))
+                    .is_err()
+            );
+            assert!(
+                restarted
+                    .publish_snapshot::<()>([1; 32], None, || panic!("stale refresh"))
+                    .is_err()
+            );
+        });
+    }
+
+    #[test]
+    fn revoke_survives_restart_before_slot_cleanup_and_rejects_old_grants() {
+        cache::tests::with_tmp_home(|| {
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join("config.toml");
+            fs::write(&path, ENTRY).unwrap();
+            let account = attach(&path);
+            let (rev, epoch) = account.authorization().unwrap();
+            account
+                .activate(rev, epoch, [0; 32], [1; 32], || Ok(()))
+                .unwrap();
+            let (old, epoch) = account.authorization().unwrap();
+            account.revoke().unwrap();
+            let restarted = attach(&path);
+            assert!(restarted.require_active([1; 32]).is_err());
+            assert!(
+                restarted
+                    .activate(old, epoch, [0; 32], [1; 32], || Ok(()))
+                    .is_err()
+            );
+
+            let (rev, epoch) = restarted.authorization().unwrap();
+            restarted
+                .activate(rev, epoch, [0; 32], [1; 32], || Ok(()))
+                .unwrap();
+            let (rev, old_epoch) = restarted.authorization().unwrap();
+            rosec_core::LogoutEnrollment::revoke_local_unlock(&restarted.logout).unwrap();
+            assert!(restarted.require_active([1; 32]).is_err());
+            assert!(
+                restarted
+                    .activate(rev, old_epoch, [0; 32], [1; 32], || Ok(()))
+                    .is_err()
+            );
+            assert!(restarted.remove_slot(rev, Some(old_epoch)).is_err());
+            assert_eq!(restarted.revision().unwrap(), rev);
+            let (rev, fresh) = restarted.authorization().unwrap();
+            restarted
+                .activate(rev, fresh, [0; 32], [1; 32], || Ok(()))
+                .unwrap();
+            restarted.require_active([1; 32]).unwrap();
+            let (rev, fresh) = restarted.authorization().unwrap();
+            assert!(
+                restarted
+                    .activate(rev, fresh, [0; 32], [2; 32], || Err(ProviderError::Locked))
+                    .is_err()
+            );
+            assert!(account.require_active([1; 32]).is_err());
+            assert!(account.require_active([2; 32]).is_err());
+        });
+    }
+    #[test]
+    fn failed_detach_recovers_and_preserves_replacement_config() {
+        cache::tests::with_tmp_home(|| {
+            let temp = tempfile::tempdir().unwrap();
+            for replace in [false, true] {
+                let path = temp.path().join(format!("{replace}.toml"));
+                fs::write(&path, ENTRY).unwrap();
+                let old = attach(&path);
+                let auth = cache::store_file_path(&old.storage_id, cache::StoreKind::Auth).unwrap();
+                fs::create_dir_all(&auth).unwrap();
+                assert!(detach(&path, "work").is_err());
+                assert_eq!(fs::read_to_string(&path).unwrap(), ENTRY);
+                assert!(
+                    old.with_current::<()>(|| panic!("pending detach authorized a write"))
+                        .is_err()
+                );
+                fs::remove_dir(&auth).unwrap();
+                if replace {
+                    fs::write(
+                        &path,
+                        format!("{ENTRY}[provider.options]\nemail='new@example.test'\n"),
+                    )
+                    .unwrap();
+                }
+                reconcile_disk(&path);
+                let config = rosec_core::config_load::load(&path).unwrap().config;
+                assert_eq!(config.provider.len(), usize::from(replace));
+                if !replace {
+                    detach(&path, "work").unwrap();
+                }
+                assert!(old.with_current(|| Ok(())).is_err());
+            }
+        });
+    }
+}

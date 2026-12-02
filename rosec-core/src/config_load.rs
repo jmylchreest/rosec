@@ -20,6 +20,13 @@ pub struct LoadedConfig {
     pub watch_dirs: BTreeSet<PathBuf>,
 }
 
+/// Stable ownership key for state associated with the selected root config path.
+pub fn root_path_key(path: &Path) -> std::io::Result<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    let absolute = std::path::absolute(path)?;
+    Ok(Sha256::digest(absolute.as_os_str().as_encoded_bytes()).into())
+}
+
 /// Load a user config and its explicit `include = ["file.toml", ...]` files.
 ///
 /// Includes are applied in order, before the containing file. Relative paths
@@ -30,6 +37,7 @@ pub struct LoadedConfig {
 /// No system directories, environment substitutions or globs are consulted.
 pub fn load(path: &Path) -> Result<LoadedConfig> {
     let path = std::path::absolute(path)?;
+    crate::config_edit::recover_detach(&path)?;
     let mut loader = Loader::default();
     let mut value = Value::Table(toml::Table::new());
     loader.file(&path, true, &mut value)?;

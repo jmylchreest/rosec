@@ -392,11 +392,6 @@ fn read_store_file_at(
     Ok(Some((result, cache_time)))
 }
 
-/// Clear an enrolled login-password slot when detaching a provider.
-pub fn delete_login_password_slot(provider_id: &str) -> Result<(), ProviderError> {
-    login_slot::delete(provider_id)
-}
-
 /// Delete the cache file for a provider.
 ///
 /// Called when a provider is detached.  Returns `true` if a file was removed.
@@ -406,18 +401,19 @@ pub fn delete_cache_file(provider_id: &str) -> Result<bool, ProviderError> {
 
 pub(crate) fn delete_store_file(provider_id: &str, kind: StoreKind) -> Result<bool, ProviderError> {
     let path = store_file_path(provider_id, kind)?;
-    if path.exists() {
-        std::fs::remove_file(&path).map_err(|e| {
-            ProviderError::Other(anyhow::anyhow!(
-                "failed to delete cache file {}: {e}",
-                path.display()
-            ))
-        })?;
-        debug!(provider = %provider_id, "deleted encrypted provider cache file");
-        Ok(true)
-    } else {
-        Ok(false)
+    let removed = match std::fs::remove_file(&path) {
+        Ok(()) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => return Err(anyhow::Error::from(error).into()),
+    };
+    if let Some(parent) = path.parent() {
+        match std::fs::File::open(parent) {
+            Ok(dir) => dir.sync_all().map_err(anyhow::Error::from)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(anyhow::Error::from(e).into()),
+        }
     }
+    Ok(removed)
 }
 
 /// Return the path to the cache file for a provider.
@@ -430,6 +426,21 @@ pub(crate) fn store_file_path(
     provider_id: &str,
     kind: StoreKind,
 ) -> Result<PathBuf, ProviderError> {
+    let (root, name) = if let Some(key) = provider_id.strip_prefix("scoped:") {
+        if !matches!(key.len(), 32 | 64) || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(ProviderError::InvalidInput(
+                "Invalid scoped cache ID".into(),
+            ));
+        }
+        (data_directory()?.join("scoped"), key)
+    } else {
+        validate_provider_id(provider_id)?;
+        (data_directory()?, provider_id)
+    };
+    Ok(root.join(kind.directory()).join(format!("{name}.bin")))
+}
+
+pub(crate) fn validate_provider_id(provider_id: &str) -> Result<(), ProviderError> {
     if provider_id.is_empty()
         || !provider_id
             .bytes()
@@ -439,6 +450,10 @@ pub(crate) fn store_file_path(
             "Invalid cache provider ID".into(),
         ));
     }
+    Ok(())
+}
+
+pub(crate) fn data_directory() -> Result<PathBuf, ProviderError> {
     let base = if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
         PathBuf::from(xdg)
     } else if let Some(home) = std::env::var_os("HOME") {
@@ -448,10 +463,7 @@ pub(crate) fn store_file_path(
             "cannot locate cache directory: neither XDG_DATA_HOME nor HOME is set"
         )));
     };
-    Ok(base
-        .join("rosec")
-        .join(kind.directory())
-        .join(format!("{provider_id}.bin")))
+    Ok(base.join("rosec"))
 }
 
 /// Compute HMAC-SHA256(key, version || timestamp || iv || ciphertext).

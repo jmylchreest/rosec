@@ -1,0 +1,2 @@
+# This stack must verify the account password and must not invoke pam_rosec.
+auth required pam_unix.so

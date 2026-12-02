@@ -31,7 +31,7 @@ install -m755 /build/rosecd /build/rosec /opt/rosec/bin/
 helper=/opt/rosec/lib/rosec/rosec-pam-unlock
 install -m755 /build/rosec-pam-unlock "$helper"
 cp -r /src/pam /tmp/pam
-make -B -C /tmp/pam ROSEC_PAM_UNLOCK_PATH="$helper" pam_rosec.so pam_mock_auth.so
+make -B -C /tmp/pam ROSEC_PAM_UNLOCK_PATH="$helper" pam_rosec.so pam_mock_auth.so rosec-verify-login
 cat > /etc/pam.d/rosec-test <<'PAM'
 auth required /tmp/pam/pam_mock_auth.so
 auth required /tmp/pam/pam_rosec.so
@@ -62,6 +62,20 @@ export XDG_CONFIG_HOME=/home/pamtest/config XDG_DATA_HOME=/home/pamtest/data
 export XDG_STATE_HOME=/home/pamtest/state XDG_CACHE_HOME=/home/pamtest/cache
 export DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus
 as_user() { setpriv --reuid=1000 --regid=1000 --clear-groups "$@"; }
+# Exercise the enrollment verifier against this namespace's password database.
+install -m644 /src/pam/rosec-enroll /etc/pam.d/rosec-enroll
+hash=$(printf '%s' fixture-login | openssl passwd -6 -stdin)
+printf 'pamtest:%s:19000:0:99999:7:::\n' "$hash" > /etc/shadow
+# Bubblewrap disables set-ID on /usr. Give only these verifier calls the
+# group access that unix_chkpwd normally gains when it starts.
+chgrp 1001 /etc/shadow
+chmod 640 /etc/shadow
+verify_login() { setpriv --reuid=1000 --regid=1000 --groups=1001 /tmp/pam/rosec-verify-login; }
+printf '%s' fixture-login | verify_login
+if printf '%s' wrong-password | verify_login; then
+    echo 'Enrollment verifier accepted an incorrect password' >&2
+    exit 1
+fi
 cat > /tmp/rosec.toml <<'TOML'
 [[provider]]
 id = "pam-test"

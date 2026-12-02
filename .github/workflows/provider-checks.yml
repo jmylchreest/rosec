@@ -67,6 +67,12 @@ jobs:
         if: matrix.provider == 'rosec-bitwarden-pm'
         working-directory: .
         run: cargo test -p rosec-wasm --locked bitwarden_sync -- --ignored
+      - name: Verify mixed-provider enrollment recovery
+        if: matrix.provider == 'rosec-bitwarden-pm'
+        working-directory: .
+        run: |
+          cargo build --locked --bin rosecd
+          bash tests/enrollment_recovery.sh
       - name: Verify Proton Pass production isolation
         if: matrix.provider == 'rosec-protonpass'
         run: PROTONPASS_WASM="$PWD/target/wasm32-wasip1/release/rosec_protonpass.wasm" cargo run --locked --example probe -- --check-production
