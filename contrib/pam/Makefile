@@ -20,9 +20,12 @@ ROSEC_PAM_UNLOCK_PATH ?= /usr/lib/rosec/rosec-pam-unlock
 PAM_MODULE_DIR = $(PREFIX)/lib/security
 PAM_CONFIG_DIR = /etc/pam.d
 
-.PHONY: all clean install install-identity test
+.PHONY: all clean install install-identity install-enrollment test
 
-all: pam_rosec.so
+all: pam_rosec.so rosec-verify-login
+
+rosec-verify-login: verify_login.c
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $< -lpam
 
 # ── Main PAM module ─────────────────────────────────────────────────
 
@@ -68,12 +71,16 @@ install-identity:
 		"$(DESTDIR)$(PREFIX)/share/dbus-1/system-services/org.rosec.PamIdentity1.service" \
 		"$(DESTDIR)$(PREFIX)/lib/systemd/system/rosec-pam-identity.service"
 
-install: pam_rosec.so
+install-enrollment: rosec-verify-login
+	install -Dm755 rosec-verify-login "$(DESTDIR)/usr/lib/rosec/rosec-verify-login"
+	install -Dm644 rosec-enroll "$(DESTDIR)$(PAM_CONFIG_DIR)/rosec-enroll"
+
+install: pam_rosec.so install-enrollment
 	install -Dm755 pam_rosec.so "$(DESTDIR)$(PAM_MODULE_DIR)/pam_rosec.so"
 	install -Dm644 rosec "$(DESTDIR)$(PAM_CONFIG_DIR)/rosec"
 
 # ── Clean ───────────────────────────────────────────────────────────
 
 clean:
-	rm -f pam_rosec.so pam_mock_auth.so mock_unlock_helper test_pam_rosec
+	rm -f rosec-verify-login pam_rosec.so pam_mock_auth.so mock_unlock_helper test_pam_rosec
 	rm -rf /tmp/pam_rosec_test.*

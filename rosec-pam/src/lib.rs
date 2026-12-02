@@ -1,4 +1,6 @@
-//! Verify the daemon before sending PAM credentials over D-Bus.
+//! Verify the D-Bus recipient before delivering a password or enrollment terminal.
+
+pub mod system_identity;
 
 use anyhow::{Context as _, Result};
 use std::os::unix::fs::MetadataExt as _;
@@ -74,15 +76,18 @@ fn check_daemon_executable(executable: &std::path::Path, running: (u64, u64)) ->
     Ok(())
 }
 
-pub(super) fn matches_installed_daemon(running: (u64, u64)) -> Result<bool> {
-    let helper = std::env::current_exe().context("locate installed PAM helper")?;
+pub fn matches_installed_daemon(running: (u64, u64)) -> Result<bool> {
+    let helper = std::env::current_exe().context("locate credential client")?;
     let paths = daemon_executables(option_env!("ROSEC_PAM_DAEMON_PATH"), &helper)?;
     Ok(paths
         .iter()
         .any(|path| check_daemon_executable(path, running).is_ok()))
 }
 
-pub(super) async fn daemon_proxy(conn: zbus::Connection) -> Result<zbus::Proxy<'static>> {
+pub async fn verified_daemon_proxy(
+    conn: zbus::Connection,
+    identify_protected: impl AsyncFnOnce(zbus::OwnedFd) -> Result<(u64, u64)>,
+) -> Result<zbus::Proxy<'static>> {
     let bus = zbus::fdo::DBusProxy::new(&conn).await?;
     let owner = bus
         .get_name_owner(zbus::names::BusName::try_from("org.freedesktop.secrets")?)
@@ -103,11 +108,7 @@ pub(super) async fn daemon_proxy(conn: zbus::Connection) -> Result<zbus::Proxy<'
             let process = credentials
                 .into_process_fd()
                 .context("bus did not provide a process FD for the protected daemon")?;
-            if std::env::args_os().any(|arg| arg == "--pam-verifier") {
-                super::pam_verifier::identify(&process)?
-            } else {
-                super::identity_service::identify(process).await?
-            }
+            identify_protected(process).await?
         }
         Err(err) => return Err(err).context("stat D-Bus peer executable"),
     };

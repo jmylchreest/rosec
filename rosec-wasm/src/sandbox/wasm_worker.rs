@@ -40,6 +40,7 @@ const HOST_CALL_TIMEOUT: Duration = Duration::from_secs(185);
 #[derive(Default)]
 struct Control {
     generation: u64,
+    closing: bool,
     preserve_for_lock: bool,
     // A successful lock can hand off a session across guest recreation.
     resume_session: Option<ResumeSession>,
@@ -94,7 +95,8 @@ type CallFn = Box<dyn FnOnce(&mut Plugin, &mut bool) + Send + 'static>;
 /// available. The async caller (WasmProvider::new) waits for these on
 /// the init oneshot before returning to its caller.
 pub(crate) struct WasmInitOutputs {
-    pub capabilities: &'static [rosec_core::Capability],
+    pub supports_cache_abi: bool,
+    pub capabilities: Vec<rosec_core::Capability>,
     pub attribute_descriptors: &'static [rosec_core::AttributeDescriptor],
     pub auth_fields: &'static [rosec_core::AuthField],
     pub registration_info: Option<rosec_core::RegistrationInfo>,
@@ -115,7 +117,9 @@ pub(crate) struct WasmWorker {
 
 impl Drop for WasmWorker {
     fn drop(&mut self) {
-        self.invalidate();
+        let mut control = self.control.lock().unwrap_or_else(|e| e.into_inner());
+        control.closing = true;
+        self.invalidate_locked(&mut control);
     }
 }
 
@@ -205,7 +209,7 @@ impl WasmWorker {
         T: Send + 'static,
         F: FnOnce(&mut Plugin) -> (Result<T, ProviderError>, CallOutcome) + Send + 'static,
     {
-        self.call_in_generation(None, timeout, f).await
+        self.call_in_generation(None, timeout, f).await?
     }
 
     pub(crate) fn generation(&self) -> u64 {
@@ -223,11 +227,36 @@ impl WasmWorker {
         }
     }
 
+    pub(crate) fn commit_for_generation<T>(
+        &self,
+        generation: u64,
+        f: impl FnOnce() -> Result<T, ProviderError>,
+    ) -> Result<T, ProviderError> {
+        let control = self.control.lock().unwrap_or_else(|e| e.into_inner());
+        if control.generation != generation {
+            return Err(ProviderError::Locked);
+        }
+        f()
+    }
+
     pub(crate) async fn call_for_generation<T, F>(
         &self,
         generation: u64,
         f: F,
     ) -> Result<T, ProviderError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Plugin) -> (Result<T, ProviderError>, CallOutcome) + Send + 'static,
+    {
+        self.dispatch_for_generation(generation, f).await?
+    }
+
+    /// The outer error confirms the guest call never started.
+    pub(crate) async fn dispatch_for_generation<T, F>(
+        &self,
+        generation: u64,
+        f: F,
+    ) -> Result<Result<T, ProviderError>, ProviderError>
     where
         T: Send + 'static,
         F: FnOnce(&mut Plugin) -> (Result<T, ProviderError>, CallOutcome) + Send + 'static,
@@ -241,7 +270,7 @@ impl WasmWorker {
         expected: Option<u64>,
         timeout: Duration,
         f: F,
-    ) -> Result<T, ProviderError>
+    ) -> Result<Result<T, ProviderError>, ProviderError>
     where
         T: Send + 'static,
         F: FnOnce(&mut Plugin) -> (Result<T, ProviderError>, CallOutcome) + Send + 'static,
@@ -282,7 +311,7 @@ impl WasmWorker {
                 if outcome == CallOutcome::PluginCallFailed {
                     *needs_recreate = true;
                 }
-                let _ = reply_tx.send(result);
+                let _ = reply_tx.send(Ok(result));
             }))
             .map_err(|e| {
                 ProviderError::Unavailable(match e {
@@ -298,15 +327,15 @@ impl WasmWorker {
                 guard.armed = false;
                 result
             }
-            Ok(Err(_)) => Err(ProviderError::Unavailable(format!(
+            Ok(Err(_)) => Ok(Err(ProviderError::Unavailable(format!(
                 "wasm worker '{}' dropped reply",
                 self.label
-            ))),
-            Err(_) => Err(ProviderError::Unavailable(format!(
+            )))),
+            Err(_) => Ok(Err(ProviderError::Unavailable(format!(
                 "wasm worker '{}' did not reply within {}s",
                 self.label,
                 timeout.as_secs()
-            ))),
+            )))),
         }
     }
 
@@ -314,6 +343,18 @@ impl WasmWorker {
     /// if the queue is full, the next request must use a fresh locked instance.
     pub(crate) fn invalidate(&self) {
         let mut c = self.control.lock().unwrap_or_else(|e| e.into_inner());
+        self.invalidate_locked(&mut c);
+    }
+
+    pub(crate) fn invalidate_for_remote_logout(&self, fence: impl FnOnce(u64)) -> u64 {
+        let mut c = self.control.lock().unwrap_or_else(|e| e.into_inner());
+        c.resume_session = None;
+        self.invalidate_locked(&mut c);
+        fence(c.generation);
+        c.generation
+    }
+
+    fn invalidate_locked(&self, c: &mut Control) {
         c.generation = c.generation.wrapping_add(1);
         c.preserve_for_lock = false;
         let _ = self.wake.try_send(());
@@ -361,13 +402,14 @@ impl WasmWorker {
         .await
     }
 
-    pub(crate) async fn unlock(
+    pub(crate) async fn dispatch_unlock(
         &self,
         generation: u64,
         mut request: UnlockRequest,
-    ) -> Result<SimpleResponse, ProviderError> {
+        resume: bool,
+    ) -> Result<Result<SimpleResponse, ProviderError>, ProviderError> {
         let control = Arc::clone(&self.control);
-        self.call_for_generation(generation, move |plugin| {
+        self.dispatch_for_generation(generation, move |plugin| {
             {
                 let mut c = control.lock().unwrap_or_else(|e| e.into_inner());
                 if c.generation != generation {
@@ -375,7 +417,8 @@ impl WasmWorker {
                 }
                 // Refresh may rotate the credential, so submit it at most once.
                 let session = c.resume_session.take();
-                if request.registration_fields.is_none() && request.auth_fields.is_none() {
+                if resume && request.registration_fields.is_none() && request.auth_fields.is_none()
+                {
                     request.resume_session = session;
                 }
             }
@@ -512,6 +555,8 @@ fn worker_thread_main(
     // 3. Eager metadata queries — once at startup, results outlive the
     // Plugin via Box::leak in the query helpers.
     let outputs = WasmInitOutputs {
+        supports_cache_abi: plugin.function_exists("export_cache")
+            && plugin.function_exists("restore_cache"),
         capabilities: query_capabilities(&mut plugin, &config.id),
         attribute_descriptors: query_attribute_descriptors(&mut plugin, &config.id),
         auth_fields: query_auth_fields(&mut plugin, &config.id),
@@ -658,6 +703,9 @@ fn main_loop(
 
         let (current, preserve) = {
             let mut c = control.lock().unwrap_or_else(|e| e.into_inner());
+            if c.closing {
+                return;
+            }
             let preserve = c.preserve_for_lock;
             c.preserve_for_lock = false;
             (c.generation, preserve)
@@ -679,6 +727,7 @@ fn main_loop(
                 let mut needs_recreate = false;
                 run_call(&mut plugin, call, &mut needs_recreate, label);
                 if needs_recreate
+                    && !control.lock().unwrap_or_else(|e| e.into_inner()).closing
                     && recreate_in_place(&mut plugin, &mut watch_rx, guest, config, label).is_err()
                 {
                     return;
@@ -1110,6 +1159,287 @@ mod tests {
     }
 
     #[test]
+    fn login_password_restores_a_fresh_snapshot_without_guest_authentication() {
+        use crate::cache::{self, StoreKind};
+        use rosec_core::{Capability, LoginPasswordSlotAction, Provider, UnlockInput};
+        use std::time::SystemTime;
+
+        cache::tests::with_tmp_home(|| {
+            tokio::runtime::Runtime::new().unwrap().block_on(async {
+                let mut config = cache_fixture_config(false);
+                config.kind = "bitwarden-pm".into();
+                config
+                    .options
+                    .insert("email".into(), "alice@example.test".into());
+                config
+                    .options
+                    .insert("device_id".into(), "test-device".into());
+                let mut wat = String::from_utf8((*config.wasm_bytes).clone()).unwrap();
+                wat.pop();
+                wat.push_str(r#"(func (export "lock") (result i32) call $yes i32.const 0))"#);
+                config.wasm_bytes = Arc::new(wat.into_bytes());
+
+                let provider = crate::enrollment::fixture_provider(config.clone());
+                let cache_id = provider.cache_id().to_owned();
+                assert!(provider.capabilities().contains(&Capability::LoginPassword));
+                assert!(provider.login_password_slot().unwrap().is_none());
+                let primary = || UnlockInput::Password("primary".to_string().into());
+
+                let handle = provider
+                    .authenticate_login_password_slot(primary(), LoginPasswordSlotAction::Enroll)
+                    .await
+                    .unwrap();
+                let peer = crate::enrollment::fixture_provider(config.clone());
+                peer.unlock(UnlockInput::Password("rotated-primary".to_owned().into()))
+                    .await
+                    .unwrap();
+                assert!(
+                    provider
+                        .enroll_login_password(handle, "login".to_owned().into(), "PAM".into())
+                        .await
+                        .is_err()
+                );
+                let handle = provider
+                    .authenticate_login_password_slot(primary(), LoginPasswordSlotAction::Enroll)
+                    .await
+                    .unwrap();
+                let entry = provider
+                    .enroll_login_password(handle, "login".to_string().into(), "PAM".into())
+                    .await
+                    .unwrap();
+                assert!(
+                    provider
+                        .enroll_login_password(handle, "other".to_string().into(), "PAM".into())
+                        .await
+                        .is_err()
+                );
+                let directory = cache::store_file_path(&cache_id, StoreKind::Vault).unwrap();
+                let wrapper = std::fs::read_dir(directory.parent().unwrap())
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path())
+                    .find(|path| path.extension().is_some_and(|ext| ext == "login-slots"))
+                    .unwrap();
+                let original_wrapper = std::fs::read(&wrapper).unwrap();
+                drop(provider);
+
+                let mut no_auth = config.clone();
+                let wat = String::from_utf8((*config.wasm_bytes).clone())
+                    .unwrap()
+                    .replace(
+                        r#"(export "unlock") (result i32) call $yes i32.const 0"#,
+                        r#"(export "unlock") (result i32) unreachable"#,
+                    );
+                no_auth.wasm_bytes = Arc::new(wat.into_bytes());
+                let reopened = crate::enrollment::fixture_provider(no_auth.clone());
+                assert_eq!(
+                    reopened.login_password_slot().unwrap(),
+                    Some((entry.clone(), "PAM".into()))
+                );
+                assert!(matches!(
+                    reopened
+                        .unlock_with_login_password("wrong".to_string().into())
+                        .await,
+                    Err(ProviderError::AuthFailed)
+                ));
+                let seed = std::path::PathBuf::from(std::env::var_os("XDG_DATA_HOME").unwrap())
+                    .join("rosec/machine-key");
+                let saved = seed.with_extension("backup");
+                std::fs::rename(&seed, &saved).unwrap();
+                assert!(matches!(
+                    reopened
+                        .unlock_with_login_password("login".to_owned().into())
+                        .await,
+                    Err(ProviderError::AuthFailed)
+                ));
+                std::fs::rename(saved, seed).unwrap();
+                reopened
+                    .unlock_with_login_password("login".to_string().into())
+                    .await
+                    .unwrap();
+                reopened
+                    .change_login_password("login".to_string().into(), "new".to_string().into())
+                    .await
+                    .unwrap();
+                assert!(matches!(
+                    reopened
+                        .unlock_with_login_password("login".to_string().into())
+                        .await,
+                    Err(ProviderError::AuthFailed)
+                ));
+                let rotated_wrapper = std::fs::read(&wrapper).unwrap();
+                std::fs::write(&wrapper, &original_wrapper).unwrap();
+                let recovered = crate::enrollment::fixture_provider(no_auth.clone());
+                assert!(recovered.login_password_slot().unwrap().is_none());
+                assert!(matches!(
+                    recovered
+                        .unlock_with_login_password("login".to_owned().into())
+                        .await,
+                    Err(ProviderError::NotFound)
+                ));
+                std::fs::write(&wrapper, &rotated_wrapper).unwrap();
+                drop(reopened);
+
+                let machine = rosec_core::machine_key::load_or_create().unwrap();
+                let key = cache::derive_cache_key(&machine, "primary", &cache_id).unwrap();
+                let old = SystemTime::now() - Duration::from_secs(20 * 86_400);
+                cache::write_store_file_at(&cache_id, &key, b"dmF1bHQ=", StoreKind::Vault, old)
+                    .unwrap();
+                let restarted = crate::enrollment::fixture_provider(no_auth.clone());
+                let error = restarted
+                    .unlock_with_login_password("new".to_string().into())
+                    .await
+                    .unwrap_err();
+                assert!(error.to_string().contains("offline cache expired"));
+                assert!(restarted.login_password_slot().unwrap().is_some());
+                drop(restarted);
+
+                no_auth.offline_cache = false;
+                let disabled = crate::enrollment::fixture_provider(no_auth);
+                assert!(!disabled.capabilities().contains(&Capability::LoginPassword));
+                assert!(matches!(
+                    disabled
+                        .unlock_with_login_password("new".to_string().into())
+                        .await,
+                    Err(ProviderError::NotSupported)
+                ));
+                drop(disabled);
+
+                let snapshot = cache::store_file_path(&cache_id, StoreKind::Vault).unwrap();
+                std::fs::remove_file(&snapshot).unwrap();
+                std::fs::create_dir(&snapshot).unwrap();
+                let provider = crate::enrollment::fixture_provider(config.clone());
+                provider.unlock(primary()).await.unwrap();
+                let lock_events = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                provider
+                    .set_event_callbacks(rosec_core::ProviderCallbacks {
+                        on_locked: Some(Arc::new({
+                            let lock_events = Arc::clone(&lock_events);
+                            move || {
+                                lock_events.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            }
+                        })),
+                        ..Default::default()
+                    })
+                    .unwrap();
+                let error = provider
+                    .authenticate_login_password_slot(primary(), LoginPasswordSlotAction::Enroll)
+                    .await
+                    .unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains("Could not write a fresh offline snapshot")
+                );
+                assert_eq!(lock_events.load(std::sync::atomic::Ordering::Relaxed), 1);
+                assert!(provider.login_password_slot().unwrap().is_some());
+
+                let handle = provider
+                    .authenticate_login_password_slot(primary(), LoginPasswordSlotAction::Remove)
+                    .await
+                    .unwrap();
+                assert!(matches!(
+                    provider
+                        .enroll_login_password(handle, "login".to_string().into(), "PAM".into())
+                        .await,
+                    Err(ProviderError::AuthFailed)
+                ));
+                provider
+                    .remove_login_password(handle, &entry)
+                    .await
+                    .unwrap();
+                assert!(provider.login_password_slot().unwrap().is_none());
+                assert!(snapshot.is_dir());
+                std::fs::remove_dir(&snapshot).unwrap();
+
+                cache::write_store_file_at(
+                    &cache_id,
+                    &key,
+                    b"dmF1bHQ=",
+                    StoreKind::Vault,
+                    SystemTime::now(),
+                )
+                .unwrap();
+                std::fs::write(&wrapper, &rotated_wrapper).unwrap();
+                let restored = crate::enrollment::fixture_provider(config.clone());
+                let error = restored
+                    .unlock_with_login_password("new".to_owned().into())
+                    .await
+                    .unwrap_err();
+                assert!(error.to_string().contains("Local unlock is suspended"));
+                drop(restored);
+
+                let handle = provider
+                    .authenticate_login_password_slot(primary(), LoginPasswordSlotAction::Enroll)
+                    .await
+                    .unwrap();
+                provider.lock().await.unwrap();
+                let error = provider
+                    .enroll_login_password(handle, "login".to_string().into(), "PAM".into())
+                    .await
+                    .unwrap_err();
+                assert!(matches!(
+                    error,
+                    ProviderError::AuthFailed | ProviderError::Locked
+                ));
+
+                let handle = provider
+                    .authenticate_login_password_slot(primary(), LoginPasswordSlotAction::Enroll)
+                    .await
+                    .unwrap();
+                provider
+                    .enroll_login_password(handle, "login".to_string().into(), "PAM".into())
+                    .await
+                    .unwrap();
+                let rotated = provider
+                    .authenticate_login_password_slot(
+                        UnlockInput::Password("rotated-primary".to_owned().into()),
+                        LoginPasswordSlotAction::Enroll,
+                    )
+                    .await
+                    .unwrap();
+                provider
+                    .enroll_login_password(rotated, "login".to_owned().into(), "PAM".into())
+                    .await
+                    .unwrap();
+                provider.lock().await.unwrap();
+                provider
+                    .unlock_with_login_password("login".to_owned().into())
+                    .await
+                    .unwrap();
+                provider.lock_after_remote_logout().await.unwrap();
+                assert!(matches!(
+                    provider
+                        .unlock_with_login_password("login".to_string().into())
+                        .await,
+                    Err(ProviderError::NotFound)
+                ));
+                drop(provider);
+                let restarted = crate::enrollment::fixture_provider(config);
+                assert!(restarted.login_password_slot().unwrap().is_none());
+                assert!(matches!(
+                    restarted
+                        .unlock_with_login_password("login".to_string().into())
+                        .await,
+                    Err(ProviderError::NotFound)
+                ));
+                let grant = restarted
+                    .authenticate_login_password_slot(primary(), LoginPasswordSlotAction::Enroll)
+                    .await
+                    .unwrap();
+                let root = std::path::PathBuf::from(std::env::var_os("XDG_DATA_HOME").unwrap())
+                    .join("fixture.toml");
+                crate::enrollment::detach(&root, restarted.id()).unwrap();
+                assert!(matches!(
+                    restarted
+                        .enroll_login_password(grant, "login".to_owned().into(), "PAM".into())
+                        .await,
+                    Err(ProviderError::Locked)
+                ));
+            });
+        });
+    }
+
+    #[test]
     fn provider_registration_survives_restart_and_rejects_wrong_password() {
         use rosec_core::{Provider, UnlockInput};
         use zeroize::Zeroizing;
@@ -1195,6 +1525,85 @@ mod tests {
                 std::env::remove_var("XDG_DATA_HOME");
             },
         }
+    }
+
+    #[tokio::test]
+    async fn dispatch_distinguishes_a_full_queue_from_a_started_call() {
+        let (worker, _) = WasmWorker::spawn(config()).unwrap();
+        let (entered, entered_rx) = tokio::sync::oneshot::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        assert!(
+            worker
+                .tx
+                .try_send(Box::new(move |_, _| {
+                    let _ = entered.send(());
+                    let _ = release_rx.recv();
+                }))
+                .is_ok()
+        );
+        entered_rx.await.unwrap();
+        for _ in 1..CALL_CHANNEL_CAPACITY {
+            assert!(worker.tx.try_send(Box::new(|_, _| {})).is_ok());
+        }
+        let (drained, drained_rx) = tokio::sync::oneshot::channel();
+        assert!(
+            worker
+                .tx
+                .try_send(Box::new(move |_, _| {
+                    let _ = drained.send(());
+                }))
+                .is_ok()
+        );
+
+        let result = worker
+            .dispatch_for_generation(worker.generation(), |_| (Ok(()), CallOutcome::Clean))
+            .await;
+        let _ = release.send(());
+        assert!(
+            matches!(result, Err(ProviderError::Unavailable(message)) if message.contains("busy"))
+        );
+        drained_rx.await.unwrap();
+
+        let result = worker
+            .dispatch_for_generation(worker.generation(), |_| {
+                (Err::<(), _>(ProviderError::AuthFailed), CallOutcome::Clean)
+            })
+            .await;
+        assert!(matches!(result, Ok(Err(ProviderError::AuthFailed))));
+    }
+
+    #[tokio::test]
+    async fn dispatch_reports_a_discarded_queued_call_as_unstarted() {
+        use std::future::{Future, poll_fn};
+        use std::task::Poll;
+
+        let (worker, _) = WasmWorker::spawn(config()).unwrap();
+        let (entered, entered_rx) = tokio::sync::oneshot::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        assert!(
+            worker
+                .tx
+                .try_send(Box::new(move |_, _| {
+                    let _ = entered.send(());
+                    let _ = release_rx.recv();
+                }))
+                .is_ok()
+        );
+        entered_rx.await.unwrap();
+
+        let queued = worker.dispatch_for_generation::<(), _>(worker.generation(), |_| {
+            panic!("a discarded call reached the guest")
+        });
+        tokio::pin!(queued);
+        poll_fn(|cx| {
+            assert!(queued.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        worker.invalidate();
+        let _ = release.send(());
+
+        assert!(matches!(queued.await, Err(ProviderError::Locked)));
     }
 
     #[tokio::test]

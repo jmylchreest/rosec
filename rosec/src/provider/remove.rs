@@ -5,28 +5,22 @@
 
 use anyhow::Result;
 
-use rosec_core::config_edit;
-
-use crate::{config_path, load_config, prompt_field};
+use crate::{config_path, prompt_field};
 
 use super::expand_tilde;
 
 pub async fn run(id: &str) -> Result<()> {
     let cfg = config_path();
 
-    // Check if this is a local vault with a path — if so, offer to delete the file.
-    let cfg_data = load_config()?;
-    let vault_path = cfg_data
-        .provider
-        .iter()
-        .find(|p| p.id == *id && p.kind == "local")
-        .and_then(|p| p.path.as_deref())
+    let Some(entry) = rosec_wasm::enrollment::detach(&cfg, id)? else {
+        println!("No matching provider '{id}' to remove.");
+        return Ok(());
+    };
+    let vault_path = entry
+        .path
+        .as_deref()
+        .filter(|_| entry.kind == "local")
         .map(expand_tilde);
-
-    config_edit::remove_provider(&cfg, id)?;
-    // Auth-only state must not survive detaching a provider. Vault cache and
-    // vault files have separate retention rules.
-    rosec_wasm::auth_cache::clear(id)?;
     println!("Removed provider '{id}' from {}", cfg.display());
 
     if let Some(ref path) = vault_path

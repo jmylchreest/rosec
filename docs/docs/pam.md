@@ -2,7 +2,7 @@
 
 When an earlier PAM module such as `pam_unix` supplies a password, `pam_rosec.so` starts `rosec-pam-unlock` during authentication. This lets a screen locker such as swaylock unlock the vault without opening a login session. At initial login, the module also saves the password for a second attempt when PAM opens the session, in case `rosecd` was still starting.
 
-The helper connects to the user session bus or, if that bus is unavailable, to rosec’s embedded bus at `$XDG_RUNTIME_DIR/rosec/bus`. It verifies the recipient before handing over the password. During a PAM password change, it uses the same check before sending the old and new passwords to update unlocked local vaults.
+The helper connects to the user session bus or, if that bus is unavailable, to rosec’s embedded bus at `$XDG_RUNTIME_DIR/rosec/bus`. It verifies the recipient before handing over the password. During a PAM password change, it uses the same check before sending the old and new passwords to update unlocked native vaults and enrolled providers.
 
 ## Setup
 
@@ -20,15 +20,73 @@ make -C contrib/pam
 sudo make -C contrib/pam install
 ```
 
-**2.** If your login password differs from your vault master password, add it
-as a wrapping entry:
+**2.** Enroll your Linux login password for each eligible provider you want PAM
+to unlock. The provider must advertise `OfflineCache`, have offline caching
+enabled, and support login-password enrollment. For a native rosec vault, add
+a wrapping entry when its existing vault password differs from your Linux login
+password.
 
 ```bash
-rosec provider add-password <vault-id> --label pam
+# Eligible OfflineCache provider
+rosec provider <id> password add --login-password --label pam
+
+# Native vault
+rosec provider <id> password add --label pam
 ```
 
-Enter your **login password** when prompted. If it matches your vault master
-password, skip this step.
+Before handing over the terminal for cached-provider enrollment or removal, the CLI verifies the installed daemon and pins its D-Bus connection. A hardened daemon requires the system identity service for these commands.
+
+Every enrollment, including replacement, prompts for your primary provider
+credential and verifies it online, even when the provider is already unlocked.
+After writing a fresh offline snapshot, rosec verifies your Linux login password through
+the dedicated `rosec-enroll` PAM service before saving the slot. Its default
+stack uses `pam_unix`. Sites using a directory password should configure this
+service to verify that password. On a password change, place the rosec password
+module after the module that updates the Linux password. Rosec verifies the
+replacement through the same service before rewrapping a cached provider.
+The enrollment applies to this installation. PAM can open a fresh snapshot
+after reboot or screen unlock. A provider that supports session recovery can
+resume sync while its cached session is valid. Use
+`rosec provider <id> password list` to find the slot ID and
+`rosec provider <id> password remove <entry-id>` to remove it.
+
+If the snapshot expires, authenticate with the provider through rosec to
+refresh it. If the provider password used to encrypt the snapshot changes, or
+PAM misses a Linux password change, enroll the Linux login password again.
+Before sync checks the remote session, rosec records the suspension of local
+unlock in the enrollment data. If the check is interrupted after dispatch,
+PAM unlock stays suspended, even if you restore the cached password wrapper
+or a later sync succeeds. Authenticate online and enroll again to restore access.
+The PAM helper uses local unlock operations for native vaults and enrolled
+providers. Install the matching daemon and helper together. Other providers
+use their normal rosec authentication flow.
+
+Enrollment belongs to the root config path and the provider’s account or token
+registration. Replacing a token registration requires fresh enrollment. Disabling a
+provider keeps its enrollment dormant. Removing the entry revokes enrollment
+when the daemon next reads the config. The provider remove and detach commands
+record revocation immediately and can be retried after interruption. If another
+program saves the config during detach, rosec preserves its edit and reports
+the conflict. A subsequent config load recovers an interrupted publication.
+If recovery cannot identify the staged config or confirm a live config file,
+rosec keeps the journal and reports its location so you can recover the document.
+
+Eligible providers write snapshots scoped to the config and account. After
+upgrading from an unscoped cache, authenticate online once to populate the new
+snapshot and enroll any login password you want to use.
+
+A full backup of the rosec data directory includes the installation secret.
+Restoring it with the same config path, account, enrolled password, and a
+usable snapshot can enable local unlock on another machine. A backup taken
+before revocation can restore the earlier enrollment. With a different config
+path or a fresh installation secret, authenticate online and enroll again.
+The enrollment record in the data directory identifies the exact current password
+wrapper and snapshot key. A separate logout record in the rosec data directory
+holds the authorization epoch. Restoring cached files cannot undo a logout.
+When upgrading from a version that kept the epoch in the cache, authenticate
+online and enroll the Linux password again. If neither the logout record nor
+the enrollment owner can identify the configured account, rosecd leaves that
+provider unavailable and retries automatically. Other providers remain available.
 
 **3.** Add rosec to the PAM config for your display manager and screen locker.
 A drop-in snippet is installed at `/etc/pam.d/rosec` — include it from

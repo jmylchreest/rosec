@@ -111,6 +111,8 @@ pub enum Capability {
     /// the host's per-provider `offline_cache` config to be `true` (default).
     /// See [`ProviderEntry::offline_cache`](crate::config::ProviderEntry::offline_cache).
     OfflineCache,
+    /// The host can enroll a Linux login password for this provider's offline cache.
+    LoginPassword,
     /// Provider supports real-time notifications via a host-managed WebSocket.
     ///
     /// The guest implements `get_notification_config` (returns a WebSocket URL +
@@ -143,6 +145,7 @@ impl Capability {
             Self::KeyWrapping => "key wrapping (multiple unlock passwords)",
             Self::PasswordChange => "changing the unlock password",
             Self::OfflineCache => "offline caching",
+            Self::LoginPassword => "Linux login password enrollment",
             Self::Notifications => "real-time notifications",
             Self::Totp => "TOTP code generation",
             Self::MetadataCache => "metadata caching",
@@ -1095,6 +1098,11 @@ pub trait Provider: Send + Sync {
 
     async fn status(&self) -> Result<ProviderStatus, ProviderError>;
 
+    /// Optional display text for a provider waiting on an external condition.
+    fn status_message(&self) -> Option<&'static str> {
+        None
+    }
+
     /// Authenticate this provider with the supplied credentials.
     ///
     /// `UnlockInput::Password(pw)` is the normal unlock path — the password is
@@ -1339,6 +1347,66 @@ pub trait Provider: Send + Sync {
     async fn delete_item(&self, _id: &str) -> Result<(), ProviderError> {
         Err(ProviderError::NotSupported)
     }
+    fn logout_enrollment(&self) -> Option<Arc<dyn LogoutEnrollment>> {
+        None
+    }
+
+    fn login_password_slot(&self) -> Result<Option<(String, String)>, ProviderError> {
+        Err(ProviderError::NotSupported)
+    }
+
+    /// Presence is advisory. Restore checks integrity and freshness under the cache key.
+    fn has_login_password_snapshot(&self) -> bool {
+        false
+    }
+
+    /// Lock in response to a remote logout and revoke any provider-specific local access.
+    async fn lock_after_remote_logout(&self) -> Result<(), ProviderError> {
+        self.lock().await
+    }
+
+    /// Perform online primary authentication. Enrollment also requires a fresh snapshot.
+    /// The authorization is scoped to this instance and to the requested operation.
+    async fn authenticate_login_password_slot(
+        &self,
+        _input: UnlockInput,
+        _action: LoginPasswordSlotAction,
+    ) -> Result<u128, ProviderError> {
+        Err(ProviderError::NotSupported)
+    }
+
+    async fn enroll_login_password(
+        &self,
+        _authorization: u128,
+        _password: Zeroizing<String>,
+        _label: String,
+    ) -> Result<String, ProviderError> {
+        Err(ProviderError::NotSupported)
+    }
+
+    async fn remove_login_password(
+        &self,
+        _authorization: u128,
+        _id: &str,
+    ) -> Result<(), ProviderError> {
+        Err(ProviderError::NotSupported)
+    }
+
+    async fn unlock_with_login_password(
+        &self,
+        _password: Zeroizing<String>,
+    ) -> Result<(), ProviderError> {
+        Err(ProviderError::NotSupported)
+    }
+
+    async fn change_login_password(
+        &self,
+        _old: Zeroizing<String>,
+        _new: Zeroizing<String>,
+    ) -> Result<(), ProviderError> {
+        Err(ProviderError::NotSupported)
+    }
+
     // Key-wrapping / password management (gated behind Capability::KeyWrapping)
 
     /// Add a password (wrapping entry) to this vault.
@@ -1380,6 +1448,22 @@ pub trait Provider: Send + Sync {
         Err(ProviderError::NotSupported)
     }
 }
+
+/// An enrollment can outlive the provider instance that received a logout.
+pub trait LogoutEnrollment: Send + Sync {
+    fn identity(&self) -> &str;
+    fn revoke_local_unlock(&self) -> Result<(), ProviderError>;
+}
+
+/// The slot operation authorized by online primary authentication.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoginPasswordSlotAction {
+    Enroll,
+    Remove,
+}
+
+/// Password management route, enrolled login slots, and snapshot presence.
+pub type PasswordManagementStatus = (String, Vec<(String, String)>, bool);
 
 /// Get the primary secret for an item using type-aware default attribute.
 ///

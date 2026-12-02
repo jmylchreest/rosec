@@ -5,6 +5,33 @@ use std::process::{Child, ExitStatus};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
+#[derive(Clone)]
+pub struct RemoteLogoutSource {
+    id: String,
+    instance: std::sync::Weak<dyn Provider>,
+    enrollment: Option<Arc<dyn rosec_core::LogoutEnrollment>>,
+}
+
+impl RemoteLogoutSource {
+    pub fn new(provider: &Arc<dyn Provider>) -> Self {
+        Self {
+            id: provider.id().to_owned(),
+            instance: Arc::downgrade(provider),
+            enrollment: provider.logout_enrollment(),
+        }
+    }
+
+    fn matches(&self, provider: &Arc<dyn Provider>) -> bool {
+        self.instance.ptr_eq(&Arc::downgrade(provider))
+            || (provider.id() == self.id
+                && self.enrollment.as_ref().is_some_and(|original| {
+                    provider
+                        .logout_enrollment()
+                        .is_some_and(|current| original.identity() == current.identity())
+                }))
+    }
+}
+
 /// Cap how long we'll wait for a prompt subprocess. 120 s is comfortably past
 /// any human interaction window; beyond that the prompt is hung and we kill
 /// it rather than leaking a child + tying up the prompt mutex forever.
@@ -38,8 +65,8 @@ use crate::sync_backoff::SyncBackoff;
 use rosec_core::dedup::is_stale;
 use rosec_core::router::Router;
 use rosec_core::{
-    ATTR_PROVIDER, ATTR_TYPE, Attributes, AutoLockPolicy, Capability, ItemMeta, ItemType, Provider,
-    ProviderError, SecretBytes, UnlockInput, meta_matches_query,
+    ATTR_PROVIDER, ATTR_TYPE, Attributes, AutoLockPolicy, Capability, ItemMeta, ItemType,
+    LoginPasswordSlotAction, Provider, ProviderError, SecretBytes, UnlockInput, meta_matches_query,
 };
 use tracing::{debug, info, warn};
 use zbus::Connection;
@@ -238,10 +265,8 @@ impl ServiceState {
         state_dir: &std::path::Path,
         config_path: &std::path::Path,
     ) -> std::io::Result<std::path::PathBuf> {
-        use sha2::{Digest, Sha256};
         use std::fmt::Write as _;
-        let absolute = std::path::absolute(config_path)?;
-        let key = Sha256::digest(absolute.as_os_str().as_encoded_bytes());
+        let key = rosec_core::config_load::root_path_key(config_path)?;
         let mut name = String::with_capacity(69);
         for byte in key {
             write!(name, "{byte:02x}").expect("writing to a string");
@@ -1497,10 +1522,56 @@ impl ServiceState {
 
     /// Lock all providers and clear auto-lock state.
     pub async fn auto_lock(&self) -> Result<(), FdoError> {
-        for provider in self.providers_ordered() {
-            self.run_on_tokio(async move { provider.lock().await })
-                .await?
-                .map_err(map_provider_error)?;
+        self.auto_lock_ordered(self.providers_ordered(), None).await
+    }
+
+    /// Prioritize the source of a remote logout so other providers cannot delay its lock.
+    pub async fn auto_lock_after_remote_logout(
+        &self,
+        source: &RemoteLogoutSource,
+    ) -> Result<(), FdoError> {
+        let _reload = self.config_reload.lock().await;
+        let mut providers = self.providers_ordered();
+        let Some(index) = providers.iter().position(|p| source.matches(p)) else {
+            if let Some(owner) = &source.enrollment {
+                owner.revoke_local_unlock().map_err(map_provider_error)?;
+            }
+            return Ok(());
+        };
+        providers.swap(0, index);
+        let current = Arc::clone(&providers[0]);
+        self.auto_lock_ordered(providers, Some(&current)).await
+    }
+
+    async fn auto_lock_ordered(
+        &self,
+        providers: Vec<Arc<dyn Provider>>,
+        logout_source: Option<&Arc<dyn Provider>>,
+    ) -> Result<(), FdoError> {
+        let mut errors = Vec::new();
+        for provider in providers {
+            let id = provider.id().to_owned();
+            let remote_logout = logout_source.is_some_and(|source| Arc::ptr_eq(source, &provider));
+            let result = self
+                .run_on_tokio(async move {
+                    if remote_logout {
+                        provider.lock_after_remote_logout().await
+                    } else {
+                        provider.lock().await
+                    }
+                })
+                .await
+                .and_then(|result| result.map_err(map_provider_error));
+            match result {
+                Ok(()) => {
+                    self.clear_provider_unlocked(&id);
+                    self.mark_provider_locked_in_cache(&id);
+                }
+                Err(error) => errors.push(format!("{id}: {error}")),
+            }
+        }
+        if !errors.is_empty() {
+            return Err(FdoError::Failed(errors.join(", ")));
         }
         self.mark_locked();
         // Mark all items in metadata_cache as locked so SearchItems returns
@@ -1645,13 +1716,28 @@ impl ServiceState {
     /// available) can map the result with `map_provider_error`.  Internal daemon
     /// code should match on the typed variants directly.
     pub(crate) async fn try_auth_provider(
-        &self,
+        self: &Arc<Self>,
         provider_id: &str,
         fields: HashMap<String, Zeroizing<String>>,
     ) -> Result<(), ProviderError> {
         let provider = self.provider_by_id(provider_id).ok_or_else(|| {
             ProviderError::Other(anyhow::anyhow!("provider '{provider_id}' not found"))
         })?;
+        self.try_auth_provider_instance(&provider, fields, None)
+            .await
+            .map(|_| ())
+    }
+
+    pub(crate) async fn try_auth_provider_instance(
+        self: &Arc<Self>,
+        provider: &Arc<dyn Provider>,
+        fields: HashMap<String, Zeroizing<String>>,
+        slot_action: Option<LoginPasswordSlotAction>,
+    ) -> Result<Option<u128>, ProviderError> {
+        let provider_id = provider.id();
+        if !self.provider_is_current(provider_id, provider) {
+            return Err(ProviderError::Locked);
+        }
 
         let pw_field = provider.password_field();
         let pw_field_id = pw_field.id;
@@ -1727,11 +1813,100 @@ impl ServiceState {
             }
         };
 
-        provider.unlock(input).await?;
+        let authorization = if let Some(action) = slot_action {
+            Some(
+                provider
+                    .authenticate_login_password_slot(input, action)
+                    .await?,
+            )
+        } else {
+            provider.unlock(input).await?;
+            None
+        };
 
+        if !self.provider_is_current(provider_id, provider) {
+            return Err(ProviderError::Locked);
+        }
         self.mark_provider_unlocked(provider_id);
         self.touch_activity();
+        if slot_action == Some(LoginPasswordSlotAction::Enroll)
+            && let Err(error) = self.refresh_provider_inventory(provider).await
+        {
+            warn!(provider = provider_id, %error, "post-auth cache rebuild failed");
+        }
         info!(provider = %provider_id, "provider authenticated via AuthProvider");
+        Ok(authorization)
+    }
+
+    pub(crate) async fn rotate_cached_login_password(
+        &self,
+        provider: &Arc<dyn Provider>,
+        old: zeroize::Zeroizing<String>,
+        new: zeroize::Zeroizing<String>,
+        verify: impl AsyncFnOnce(&str) -> anyhow::Result<()>,
+    ) -> Result<(), FdoError> {
+        verify(&new)
+            .await
+            .map_err(|e| FdoError::Failed(e.to_string()))?;
+        if !self.provider_is_current(provider.id(), provider) {
+            return Err(FdoError::Failed(
+                "Provider was replaced during password change".into(),
+            ));
+        }
+        provider
+            .change_login_password(old, new)
+            .await
+            .map_err(|error| FdoError::Failed(error.to_string()))
+    }
+
+    pub(crate) fn provider_is_current(&self, id: &str, provider: &Arc<dyn Provider>) -> bool {
+        self.provider_by_id(id)
+            .is_some_and(|current| Arc::ptr_eq(&current, provider))
+    }
+
+    pub(crate) async fn finish_local_unlock(
+        self: &Arc<Self>,
+        id: &str,
+        provider: &Arc<dyn Provider>,
+    ) -> Result<(), FdoError> {
+        if !self.provider_is_current(id, provider) {
+            return Err(FdoError::Failed(
+                "Provider was replaced during unlock".into(),
+            ));
+        }
+        let cached_provider = provider.capabilities().contains(&Capability::LoginPassword);
+        if cached_provider {
+            // The provider owns lock publication so a completed restore cannot
+            // overwrite a subsequent remote lock in the shared inventory.
+            self.locks.mark_provider_unlocked(id);
+        } else {
+            self.mark_provider_unlocked(id);
+        }
+        self.touch_activity();
+        if let Err(error) = self.refresh_provider_inventory(provider).await {
+            warn!(provider = id, %error, "post-unlock cache rebuild failed");
+        }
+        if cached_provider {
+            if !self.provider_is_current(id, provider) {
+                return Err(FdoError::Failed(
+                    "Provider was replaced during unlock".into(),
+                ));
+            }
+            if provider.status().await.map_err(map_provider_error)?.locked {
+                self.clear_provider_unlocked(id);
+                return Err(map_provider_error(ProviderError::Locked));
+            }
+            let state = Arc::clone(self);
+            let id = id.to_owned();
+            let provider = Arc::clone(provider);
+            tokio::spawn(async move {
+                if state.provider_is_current(&id, &provider)
+                    && let Err(error) = state.try_sync_provider(&id).await
+                {
+                    debug!(provider = id, %error, "post-unlock sync unavailable");
+                }
+            });
+        }
         Ok(())
     }
 
@@ -2362,16 +2537,8 @@ impl ServiceState {
     async fn refresh_cache_inner(self: &Arc<Self>) -> Result<usize, FdoError> {
         let _refresh = self.events.refresh_guard().await;
         let epoch = self.events.begin_refresh();
-        let outcomes = self.fetch_entries().await?;
-        self.events.commit_refresh(epoch, outcomes, |inventory| {
-            if self.collections().legacy {
-                self.router
-                    .dedup(inventory.items(), &self.registry.order_snapshot())
-            } else {
-                // Global deduplication could hide the only copy visible in another collection.
-                inventory.items()
-            }
-        });
+        let outcomes = self.fetch_entries(self.providers_ordered()).await?;
+        self.commit_cache_refresh(epoch, outcomes);
         self.register_current_items().await?;
         self.update_cache_time()?;
         Ok(self
@@ -2382,9 +2549,46 @@ impl ServiceState {
             .len())
     }
 
-    async fn fetch_entries(&self) -> Result<Vec<(String, RefreshOutcome)>, FdoError> {
+    pub(crate) async fn refresh_provider_inventory(
+        self: &Arc<Self>,
+        provider: &Arc<dyn Provider>,
+    ) -> Result<(), FdoError> {
+        // The epoch rejects stale results without waiting for a full refresh.
+        for _ in 0..2 {
+            let epoch = self.events.begin_refresh();
+            if !self.provider_is_current(provider.id(), provider) {
+                return Err(FdoError::Failed(
+                    "Provider was replaced during refresh".into(),
+                ));
+            }
+            let outcomes = self.fetch_entries([Arc::clone(provider)]).await?;
+            if self.commit_cache_refresh(epoch, outcomes) {
+                return self.register_current_items().await;
+            }
+        }
+        Err(FdoError::Failed(
+            "Inventory changed during provider refresh".into(),
+        ))
+    }
+
+    fn commit_cache_refresh(&self, epoch: u64, outcomes: Vec<(String, RefreshOutcome)>) -> bool {
+        self.events.commit_refresh(epoch, outcomes, |inventory| {
+            if self.collections().legacy {
+                self.router
+                    .dedup(inventory.items(), &self.registry.order_snapshot())
+            } else {
+                // Global deduplication could hide the only copy visible in another collection.
+                inventory.items()
+            }
+        })
+    }
+
+    async fn fetch_entries(
+        &self,
+        providers: impl IntoIterator<Item = Arc<dyn Provider>>,
+    ) -> Result<Vec<(String, RefreshOutcome)>, FdoError> {
         let mut outcomes = Vec::new();
-        for provider in self.providers_ordered() {
+        for provider in providers {
             let bid = provider.id().to_string();
             // Honour the circuit breaker: a provider with repeated failures
             // is skipped until its quarantine window elapses, sparing the
@@ -2993,11 +3197,28 @@ mod tests {
     }
 
     #[derive(Debug)]
+    struct MockEnrollment {
+        id: &'static str,
+        revoked: AtomicBool,
+    }
+
+    impl rosec_core::LogoutEnrollment for MockEnrollment {
+        fn identity(&self) -> &str {
+            self.id
+        }
+        fn revoke_local_unlock(&self) -> Result<(), ProviderError> {
+            self.revoked.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[derive(Debug)]
     struct MockProvider {
         items: Vec<ItemMeta>,
         id: String,
         caps: &'static [Capability],
         sync: Option<Arc<MockSync>>,
+        enrollment: Option<Arc<MockEnrollment>>,
     }
 
     impl MockProvider {
@@ -3007,6 +3228,7 @@ mod tests {
                 id: "mock".to_string(),
                 caps: &[],
                 sync: None,
+                enrollment: None,
             }
         }
 
@@ -3018,6 +3240,7 @@ mod tests {
                 id: id.to_string(),
                 caps,
                 sync: None,
+                enrollment: None,
             }
         }
 
@@ -3028,6 +3251,7 @@ mod tests {
                 id: id.to_string(),
                 caps: &[Capability::Sync],
                 sync: Some(Arc::clone(&sync)),
+                enrollment: None,
             });
             (provider, sync)
         }
@@ -3037,6 +3261,19 @@ mod tests {
     impl Provider for MockProvider {
         fn id(&self) -> &str {
             &self.id
+        }
+
+        fn logout_enrollment(&self) -> Option<Arc<dyn rosec_core::LogoutEnrollment>> {
+            self.enrollment
+                .as_ref()
+                .map(|e| Arc::clone(e) as Arc<dyn rosec_core::LogoutEnrollment>)
+        }
+
+        async fn lock_after_remote_logout(&self) -> Result<(), ProviderError> {
+            if let Some(owner) = self.logout_enrollment() {
+                owner.revoke_local_unlock()?;
+            }
+            self.lock().await
         }
 
         fn capabilities(&self) -> &'static [Capability] {
@@ -3064,11 +3301,30 @@ mod tests {
             })
         }
 
+        async fn change_login_password(
+            &self,
+            old: zeroize::Zeroizing<String>,
+            new: zeroize::Zeroizing<String>,
+        ) -> Result<(), ProviderError> {
+            assert_eq!(old.as_str(), "old-linux");
+            assert_eq!(new.as_str(), "new-linux");
+            Ok(())
+        }
+
         async fn unlock(&self, _input: UnlockInput) -> Result<(), ProviderError> {
             if let Some(sync) = &self.sync {
                 sync.locked.store(false, Ordering::SeqCst);
             }
             Ok(())
+        }
+
+        async fn authenticate_login_password_slot(
+            &self,
+            input: UnlockInput,
+            _action: LoginPasswordSlotAction,
+        ) -> Result<u128, ProviderError> {
+            self.unlock(input).await?;
+            Ok(1)
         }
 
         async fn lock(&self) -> Result<(), ProviderError> {
@@ -3197,6 +3453,172 @@ mod tests {
             conn,
             tokio::runtime::Handle::current(),
         ))
+    }
+
+    #[tokio::test]
+    async fn cached_rotation_requires_the_verified_replacement() {
+        let provider: Arc<dyn Provider> = Arc::new(MockProvider::configured(
+            "cached",
+            &[Capability::LoginPassword],
+        ));
+        let state = state_with(vec![Arc::clone(&provider)]).await;
+        async fn verify(password: &str) -> anyhow::Result<()> {
+            anyhow::ensure!(password == "new-linux", "PAM rejected replacement");
+            Ok(())
+        }
+        for (replacement, accepted) in [("unrelated", false), ("new-linux", true)] {
+            let result = state
+                .rotate_cached_login_password(
+                    &provider,
+                    "old-linux".to_owned().into(),
+                    replacement.to_owned().into(),
+                    verify,
+                )
+                .await;
+            assert_eq!(result.is_ok(), accepted);
+        }
+    }
+
+    #[tokio::test]
+    async fn queued_logout_survives_reload_without_locking_another_enrollment() {
+        for same in [true, false] {
+            let owner = Arc::new(MockEnrollment {
+                id: "first",
+                revoked: AtomicBool::new(false),
+            });
+            let original: Arc<dyn Provider> = Arc::new(MockProvider {
+                enrollment: Some(Arc::clone(&owner)),
+                ..MockProvider::configured("work", &[])
+            });
+            let source = RemoteLogoutSource::new(&original);
+            let state = state_with(vec![Arc::clone(&original)]).await;
+            assert!(state.hotreload_remove_provider("work").await);
+            drop(original);
+            assert!(source.instance.upgrade().is_none());
+            let current = if same {
+                Arc::clone(&owner)
+            } else {
+                Arc::new(MockEnrollment {
+                    id: "new",
+                    revoked: AtomicBool::new(false),
+                })
+            };
+            let locks = Arc::new(MockSync::default());
+            let replacement: Arc<dyn Provider> = Arc::new(MockProvider {
+                enrollment: Some(Arc::clone(&current)),
+                sync: Some(Arc::clone(&locks)),
+                ..MockProvider::configured("work", &[])
+            });
+            state.hotreload_add_provider(replacement);
+            state.auto_lock_after_remote_logout(&source).await.unwrap();
+            assert!(owner.revoked.load(Ordering::SeqCst));
+            assert_eq!(current.revoked.load(Ordering::SeqCst), same);
+            assert_eq!(locks.lock_calls.load(Ordering::SeqCst), usize::from(same));
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_logout_attempts_every_lock_after_errors() {
+        let (source, first) = MockProvider::syncable("source");
+        let (broken, second) = MockProvider::syncable("broken");
+        let (vault, last) = MockProvider::syncable("vault");
+        first.lock_fails.store(true, Ordering::SeqCst);
+        second.lock_fails.store(true, Ordering::SeqCst);
+        let source: Arc<dyn Provider> = source;
+        let state = state_with(vec![broken, vault, Arc::clone(&source)]).await;
+        let error = state
+            .auto_lock_after_remote_logout(&RemoteLogoutSource::new(&source))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("source") && error.contains("broken"));
+        assert!(last.locked.load(Ordering::SeqCst));
+        for control in [&first, &second, &last] {
+            assert_eq!(control.lock_calls.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn login_slot_authentication_rejects_a_replaced_provider_instance() {
+        let (original, _) = MockProvider::syncable("mock");
+        let original: Arc<dyn Provider> = original;
+        let state = state_with(vec![Arc::clone(&original)]).await;
+        assert!(state.hotreload_remove_provider("mock").await);
+        let (replacement, _) = MockProvider::syncable("mock");
+        replacement.lock().await.unwrap();
+        let replacement: Arc<dyn Provider> = replacement;
+        state.hotreload_add_provider(Arc::clone(&replacement));
+
+        let fields = HashMap::from([(
+            original.password_field().id.to_owned(),
+            Zeroizing::new("fixture password".to_owned()),
+        )]);
+        let result = state
+            .try_auth_provider_instance(&original, fields, Some(LoginPasswordSlotAction::Enroll))
+            .await;
+
+        assert!(matches!(result, Err(ProviderError::Locked)));
+        assert!(original.status().await.unwrap().locked);
+        assert!(replacement.status().await.unwrap().locked);
+    }
+
+    #[tokio::test]
+    async fn login_slot_authentication_populates_search_before_enrollment() {
+        let provider: Arc<dyn Provider> = Arc::new(MockProvider {
+            caps: &[Capability::LoginPassword],
+            ..MockProvider::new(vec![meta("new-item", "New item", false)])
+        });
+        let state = state_with(vec![Arc::clone(&provider)]).await;
+        let query = HashMap::new();
+        assert!(state.search_items_partition(&query).unwrap().0.is_empty());
+
+        let fields = HashMap::from([(
+            provider.password_field().id.to_owned(),
+            Zeroizing::new("fixture password".to_owned()),
+        )]);
+        let _full_refresh = state.events.refresh_guard().await;
+        let authorization = tokio::time::timeout(
+            Duration::from_secs(1),
+            state.try_auth_provider_instance(
+                &provider,
+                fields,
+                Some(LoginPasswordSlotAction::Enroll),
+            ),
+        )
+        .await
+        .expect("enrollment refresh must not wait for the global refresh guard")
+        .unwrap();
+
+        assert!(authorization.is_some());
+        let (unlocked, locked) = state.search_items_partition(&query).unwrap();
+        assert_eq!(unlocked.len(), 1);
+        assert!(locked.is_empty());
+    }
+
+    #[tokio::test]
+    async fn pam_restore_publishes_only_the_unlocked_provider_without_waiting_for_global_refresh() {
+        let provider: Arc<dyn Provider> = Arc::new(MockProvider {
+            caps: &[Capability::LoginPassword],
+            ..MockProvider::new(vec![meta("pam-item", "PAM item", false)])
+        });
+        let unrelated: Arc<dyn Provider> = Arc::new(MockProvider {
+            id: "unrelated".into(),
+            ..MockProvider::new(vec![meta("unrelated-item", "Unrelated item", false)])
+        });
+        let state = state_with(vec![unrelated, Arc::clone(&provider)]).await;
+        let _full_refresh = state.events.refresh_guard().await;
+
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            state.finish_local_unlock(provider.id(), &provider),
+        )
+        .await
+        .expect("PAM restore must not wait for the global refresh guard")
+        .unwrap();
+
+        let (unlocked, locked) = state.search_items_partition(&HashMap::new()).unwrap();
+        assert_eq!(unlocked, vec![state.item_path(provider.id(), "pam-item")]);
+        assert!(locked.is_empty());
     }
 
     #[tokio::test]

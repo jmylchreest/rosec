@@ -56,8 +56,19 @@ fn fixture() -> (Value, Value) {
     (login, sync)
 }
 
+#[test]
+fn cli_enrollment_fixture_matches_bitwarden_responses() {
+    let (login, sync) = fixture();
+    let responses: Value = serde_json::from_str(include_str!(
+        "../../tests/support/bitwarden-enrollment.json"
+    ))
+    .unwrap();
+    assert_eq!(responses, json!({ "login": login, "sync": sync }));
+}
+
 enum Reply {
     Json(u16, Value),
+    JsonAfter(u16, Value, Box<dyn FnOnce(u16) + Send>),
     Disconnect,
     Partial,
     StallHeaders(Value),
@@ -104,6 +115,7 @@ fn initial_steps(login: Value, sync: &Value) -> VecDeque<Step> {
 
 struct Server {
     url: String,
+    port: u16,
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -112,7 +124,9 @@ impl Server {
     fn new(mut steps: VecDeque<Step>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
+        let address = listener.local_addr().unwrap();
+        let url = format!("http://{address}");
+        let port = address.port();
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = Arc::clone(&stop);
         let thread = std::thread::spawn(move || {
@@ -154,8 +168,15 @@ impl Server {
                         .unwrap()
                         .contains(step.body_contains)
                 );
-                match step.reply {
-                    Reply::Json(status, body) => {
+                let reply = match step.reply {
+                    Reply::JsonAfter(status, body, before_reply) => {
+                        before_reply(port);
+                        Reply::Json(status, body)
+                    }
+                    reply => reply,
+                };
+                match reply {
+                    Reply::Json(status, body) | Reply::JsonAfter(status, body, _) => {
                         let body = body.to_string();
                         write!(socket, "HTTP/1.1 {status} Fixture\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
                     }
@@ -196,6 +217,7 @@ impl Server {
         });
         Self {
             url,
+            port,
             stop,
             thread: Some(thread),
         }
@@ -212,7 +234,27 @@ impl Drop for Server {
     }
 }
 
-fn fixture_provider(server: &Server) -> WasmProvider {
+fn fixture_provider_id(port: u16) -> String {
+    format!("bitwarden-sync-fixture-{port}")
+}
+
+fn fixture_provider(server: &Server, offline_cache: bool) -> WasmProvider {
+    let mut provider = build_fixture_provider(server, offline_cache);
+    provider.readiness_probes.clear();
+    if offline_cache {
+        assert!(provider.capabilities().contains(&Capability::LoginPassword));
+        provider.capabilities = &[
+            Capability::Sync,
+            Capability::OfflineCache,
+            Capability::LoginPassword,
+        ];
+    } else {
+        provider.capabilities = &[Capability::Sync];
+    }
+    provider
+}
+
+fn build_fixture_provider(server: &Server, offline_cache: bool) -> WasmProvider {
     let wasm = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../rosec-bitwarden-pm/target/wasm32-wasip1/release/rosec_bitwarden_pm.wasm");
     let wasm_bytes =
@@ -225,8 +267,8 @@ fn fixture_provider(server: &Server) -> WasmProvider {
         serde_json::from_slice(&probe.call::<_, Vec<u8>>("plugin_manifest", ()).unwrap()).unwrap();
     assert_eq!(manifest["kind"], "bitwarden-pm");
     drop(probe);
-    let mut provider = WasmProvider::new(WasmProviderConfig {
-        id: "bitwarden-sync-fixture".into(),
+    let config = WasmProviderConfig {
+        id: fixture_provider_id(server.port),
         name: "Fixture".into(),
         kind: "bitwarden-pm".into(),
         wasm_path: wasm.display().to_string(),
@@ -245,16 +287,17 @@ fn fixture_provider(server: &Server) -> WasmProvider {
                 json!("00000000-0000-0000-0000-000000000001"),
             ),
         ]),
-        offline_cache: false,
+        offline_cache,
         cache: Default::default(),
         tls_mode: rosec_core::config::TlsMode::Bundled,
         tls_mode_probe: rosec_core::config::TlsMode::Bundled,
         unlock_timeout_secs: 30,
-    })
-    .unwrap();
-    provider.readiness_probes.clear();
-    provider.capabilities = &[Capability::Sync];
-    provider
+    };
+    if offline_cache {
+        crate::enrollment::fixture_provider(config)
+    } else {
+        WasmProvider::new(config).unwrap()
+    }
 }
 
 async fn unlock(provider: &WasmProvider) {
@@ -266,7 +309,7 @@ async fn unlock(provider: &WasmProvider) {
 }
 
 async fn unlocked(server: &Server) -> WasmProvider {
-    let provider = fixture_provider(server);
+    let provider = fixture_provider(server, false);
     unlock(&provider).await;
     provider
 }
@@ -278,6 +321,223 @@ async fn assert_accessible(provider: &WasmProvider) {
         .await
         .unwrap();
     assert_eq!(secret.as_slice(), b"fixture-secret");
+}
+
+#[test]
+#[ignore = "requires the compiled Bitwarden PM WASM guest; run in provider CI"]
+fn bitwarden_sync_online_auth_survives_unavailable_enrollment_storage() {
+    crate::cache::tests::with_tmp_home(|| {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let (login, sync) = fixture();
+            let root = crate::cache::data_directory().unwrap();
+            let restore_root = root.clone();
+            let saved = Arc::new(std::sync::OnceLock::<(
+                crate::enrollment::Enrollment,
+                [u8; 32],
+            )>::new());
+            let checking = Arc::clone(&saved);
+            let mut steps = initial_steps(login, &sync);
+            steps.push_back(sync_step(Reply::Json(401, json!({}))));
+            steps.push_back(refresh_step(Reply::JsonAfter(
+                400,
+                json!({"error":"invalid_grant"}),
+                Box::new(move |_| {
+                    // Repair the owner before the host has received the rejection.
+                    std::fs::remove_file(restore_root.join("enrollments")).unwrap();
+                    std::fs::rename(
+                        restore_root.join("saved-enrollments"),
+                        restore_root.join("enrollments"),
+                    )
+                    .unwrap();
+                    let (owner, tag) = checking.get().unwrap();
+                    assert!(owner.require_active(*tag).is_err());
+                    assert!(owner.authorization().is_err());
+                }),
+            )));
+            let server = Server::new(steps);
+            let existing = build_fixture_provider(&server, true);
+            let owner = existing.slot_owner().unwrap();
+            let (rev, epoch) = owner.authorization().unwrap();
+            let slot = crate::cache::login_slot::LoginSlot::wrap(
+                &owner.binding,
+                &[1; 32],
+                b"linux",
+                crate::cache::derive_cache_key(&[1; 32], PASSWORD, &owner.cache_id).unwrap(),
+                "id".into(),
+                "PAM".into(),
+            )
+            .unwrap();
+            let tag = slot.tag;
+            owner.save_slot(rev, epoch, slot).unwrap();
+            saved.set((owner.clone(), tag)).unwrap();
+            let pending = owner.authorization().unwrap();
+            std::fs::rename(root.join("enrollments"), root.join("saved-enrollments")).unwrap();
+            std::fs::write(root.join("enrollments"), "unavailable").unwrap();
+            let mut provider = build_fixture_provider(&server, true);
+            let receipt = provider
+                .logout_enrollment()
+                .expect("degraded logout identity");
+            assert_eq!(
+                receipt.identity(),
+                existing.logout_enrollment().unwrap().identity()
+            );
+            provider.readiness_probes.clear();
+            assert!(!provider.capabilities().contains(&Capability::LoginPassword));
+            assert!(!provider.offline_cache_enabled());
+            provider.capabilities = &[Capability::Sync, Capability::OfflineCache];
+            unlock(&provider).await;
+            let vault =
+                crate::cache::store_file_path(provider.cache_id(), crate::cache::StoreKind::Vault)
+                    .unwrap();
+            assert!(!vault.exists());
+            assert!(matches!(
+                provider.sync().await,
+                Err(ProviderError::AuthFailed)
+            ));
+            drop(provider);
+            let restarted = build_fixture_provider(&server, true);
+            assert!(restarted.slot_owner().unwrap().require_active(tag).is_err());
+            assert!(owner.remove_slot(pending.0, Some(pending.1)).is_err());
+        });
+    });
+}
+
+#[test]
+#[ignore = "requires the compiled Bitwarden PM WASM guest; run in provider CI"]
+fn bitwarden_sync_enrollment_requires_fresh_primary_authentication() {
+    use rosec_core::LoginPasswordSlotAction;
+
+    crate::cache::tests::with_tmp_home(|| {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let (login, sync) = fixture();
+            let mut steps = initial_steps(login.clone(), &sync);
+            steps.push_back(Step {
+                path: "/identity/accounts/prelogin",
+                body_contains: EMAIL,
+                reply: Reply::Json(200, json!({"kdf": 0, "kdfIterations": 1})),
+            });
+            steps.push_back(Step {
+                path: "/identity/connect/token",
+                body_contains: "grant_type=password",
+                reply: Reply::Json(400, json!({"error": "invalid_grant"})),
+            });
+            steps.extend(initial_steps(login.clone(), &sync));
+            steps.extend(initial_steps(login, &sync));
+
+            let server = Server::new(steps);
+            let provider = fixture_provider(&server, true);
+            let published = Arc::new(AtomicBool::new(false));
+            let unlocked = Arc::clone(&published);
+            let locked = Arc::clone(&published);
+            provider
+                .set_event_callbacks(ProviderCallbacks {
+                    on_unlocked: Some(Arc::new(move || unlocked.store(true, Ordering::SeqCst))),
+                    on_locked: Some(Arc::new(move || locked.store(false, Ordering::SeqCst))),
+                    ..Default::default()
+                })
+                .unwrap();
+            unlock(&provider).await;
+            assert!(published.load(Ordering::SeqCst));
+            let action = LoginPasswordSlotAction::Enroll;
+            assert!(
+                provider
+                    .authenticate_login_password_slot(
+                        UnlockInput::Password("incorrect".to_owned().into()),
+                        action
+                    )
+                    .await
+                    .is_err()
+            );
+            assert!(!published.load(Ordering::SeqCst));
+            assert!(provider.status().await.unwrap().locked);
+            assert!(provider.login_password_slot().unwrap().is_none());
+
+            unlock(&provider).await;
+            provider.lock().await.unwrap();
+            let grant = provider
+                .authenticate_login_password_slot(
+                    UnlockInput::Password(PASSWORD.to_owned().into()),
+                    action,
+                )
+                .await
+                .unwrap();
+            provider
+                .enroll_login_password(grant, "linux-password".to_owned().into(), "PAM".into())
+                .await
+                .unwrap();
+        });
+    });
+}
+
+#[test]
+#[ignore = "requires the compiled Bitwarden PM WASM guest; run in provider CI"]
+fn bitwarden_sync_primary_unlock_rechecks_owner_after_authentication() {
+    crate::cache::tests::with_tmp_home(|| {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let (login, sync) = fixture();
+            let mut steps = initial_steps(login, &sync);
+            let config = std::path::PathBuf::from(std::env::var_os("XDG_DATA_HOME").unwrap())
+                .join("fixture.toml");
+            steps.back_mut().unwrap().reply = Reply::JsonAfter(
+                200,
+                sync,
+                Box::new(move |port| {
+                    assert!(
+                        crate::enrollment::detach(&config, &fixture_provider_id(port))
+                            .unwrap()
+                            .is_some()
+                    );
+                }),
+            );
+            let server = Server::new(steps);
+            let provider = fixture_provider(&server, true);
+            assert!(
+                provider
+                    .unlock(UnlockInput::Password(PASSWORD.to_owned().into()))
+                    .await
+                    .is_err()
+            );
+            assert!(provider.status().await.unwrap().locked);
+        });
+    });
+}
+
+#[test]
+#[ignore = "requires the compiled Bitwarden PM WASM guest; run in provider CI"]
+fn bitwarden_sync_primary_offline_unlock_fails_after_detach() {
+    use std::future::{Future, poll_fn};
+    use std::task::Poll;
+
+    crate::cache::tests::with_tmp_home(|| {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let (login, sync) = fixture();
+            let server = Server::new(initial_steps(login, &sync));
+            let mut provider = fixture_provider(&server, true);
+            unlock(&provider).await;
+            provider.lock().await.unwrap();
+            provider.readiness_probes = vec![crate::protocol::ReadinessProbe::Tcp {
+                host: "unlisted.invalid".into(),
+                port: 443,
+                timeout_secs: 1,
+            }];
+            let attempt = provider.unlock(UnlockInput::Password(PASSWORD.to_owned().into()));
+            tokio::pin!(attempt);
+            poll_fn(|cx| {
+                assert!(attempt.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            let config = std::path::PathBuf::from(std::env::var_os("XDG_DATA_HOME").unwrap())
+                .join("fixture.toml");
+            assert!(
+                crate::enrollment::detach(&config, provider.id())
+                    .unwrap()
+                    .is_some()
+            );
+            assert!(attempt.await.is_err());
+            assert!(provider.status().await.unwrap().locked);
+        });
+    });
 }
 
 #[tokio::test]
@@ -428,4 +688,237 @@ async fn bitwarden_sync_rejected_refresh_requires_unlock() {
         provider.get_secret_attr("fixture-item", "password").await,
         Err(ProviderError::Locked)
     ));
+}
+
+#[test]
+#[ignore = "requires the compiled Bitwarden PM WASM guest; run in provider CI"]
+fn bitwarden_sync_remote_logout_fences_restore_before_waiting_for_cache() {
+    use std::future::{Future, poll_fn};
+    use std::task::Poll;
+
+    use rosec_core::LoginPasswordSlotAction;
+
+    crate::cache::tests::with_tmp_home(|| {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let (login, sync) = fixture();
+            let mut steps = initial_steps(login.clone(), &sync);
+            steps.extend(initial_steps(login, &sync));
+            let server = Server::new(steps);
+            let provider = fixture_provider(&server, true);
+            let grant = provider
+                .authenticate_login_password_slot(
+                    UnlockInput::Password(PASSWORD.to_owned().into()),
+                    LoginPasswordSlotAction::Enroll,
+                )
+                .await
+                .unwrap();
+            provider
+                .enroll_login_password(grant, "linux-password".to_owned().into(), "PAM".into())
+                .await
+                .unwrap();
+            assert_accessible(&provider).await;
+
+            let peer = fixture_provider(&server, true);
+            let sync_owner = provider.slot_owner().unwrap().sync_guard().unwrap();
+            assert!(peer.slot_owner().unwrap().sync_guard().is_err());
+            drop(sync_owner);
+            let change = peer.change_login_password(
+                "linux-password".to_owned().into(),
+                "replacement".to_owned().into(),
+            );
+            tokio::pin!(change);
+            // The slot has been read and password derivation is running.
+            poll_fn(|cx| {
+                assert!(change.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            let cache_operation = provider.cache_operation.lock().await;
+            let interrupted = provider
+                .slot_owner()
+                .unwrap()
+                .begin_session_check(None)
+                .unwrap();
+            let generation = provider.worker.generation();
+            let machine = rosec_core::machine_key::load_or_create().unwrap();
+            let key =
+                crate::cache::derive_cache_key(&machine, PASSWORD, provider.cache_id()).unwrap();
+            let version = SlotVersion {
+                revision: provider.slot_owner().unwrap().revision().unwrap(),
+                tag: provider.read_login_slot().unwrap().unwrap().tag,
+            };
+            let logout = provider.lock_after_remote_logout();
+            tokio::pin!(logout);
+            poll_fn(|cx| {
+                assert!(logout.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+
+            assert!(provider.status().await.unwrap().locked);
+            assert!(matches!(
+                provider
+                    .unlock_from_cache(generation, Some((key, version)))
+                    .await,
+                Err(ProviderError::Locked)
+            ));
+            assert!(provider.login_password_slot().unwrap().is_some());
+
+            // A new provider has no access to the old provider's in-memory revocation.
+            provider
+                .slot_owner()
+                .unwrap()
+                .finish_session_check(interrupted)
+                .unwrap();
+            let restarted = fixture_provider(&server, true);
+            assert!(restarted.login_password_slot().unwrap().is_some());
+            let error = restarted
+                .unlock_with_login_password("linux-password".to_owned().into())
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("Local unlock is suspended"));
+            drop(restarted);
+
+            drop(cache_operation);
+            logout.await.unwrap();
+            assert!(change.await.is_err());
+            assert!(peer.login_password_slot().unwrap().is_none());
+            assert!(provider.login_password_slot().unwrap().is_none());
+
+            let grant = peer
+                .authenticate_login_password_slot(
+                    UnlockInput::Password(PASSWORD.to_owned().into()),
+                    LoginPasswordSlotAction::Enroll,
+                )
+                .await
+                .unwrap();
+            peer.enroll_login_password(grant, "replacement".to_owned().into(), "PAM".into())
+                .await
+                .unwrap();
+            provider
+                .unlock_with_login_password("replacement".to_owned().into())
+                .await
+                .unwrap();
+            assert_accessible(&provider).await;
+        });
+    });
+}
+
+#[test]
+#[ignore = "requires the compiled Bitwarden PM WASM guest; run in provider CI"]
+fn bitwarden_sync_revoked_login_password_stays_blocked_when_slot_deletion_fails() {
+    use crate::cache::{self, StoreKind};
+    use rosec_core::LoginPasswordSlotAction;
+
+    cache::tests::with_tmp_home(|| {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let (login, sync) = fixture();
+            let mut steps = initial_steps(login, &sync);
+            let (send, enrolled) = std::sync::mpsc::sync_channel::<(
+                std::path::PathBuf,
+                Arc<crate::enrollment::Enrollment>,
+                [u8; 32],
+            )>(1);
+            steps.push_back(sync_step(Reply::Json(401, json!({}))));
+            steps.push_back(refresh_step(Reply::JsonAfter(
+                400,
+                json!({"error": "invalid_grant"}),
+                Box::new(move |_| {
+                    let (slot, owner, tag) = enrolled.recv().unwrap();
+                    assert!(owner.require_active(tag).is_err());
+                    std::fs::rename(&slot, slot.with_extension("saved-slot")).unwrap();
+                    std::fs::create_dir(slot).unwrap();
+                }),
+            )));
+            let server = Server::new(steps);
+            let provider = fixture_provider(&server, true);
+            let slot = cache::store_file_path(provider.storage_id(), StoreKind::Vault)
+                .unwrap()
+                .with_extension("login-slots");
+            let grant = provider
+                .authenticate_login_password_slot(
+                    UnlockInput::Password(PASSWORD.to_owned().into()),
+                    LoginPasswordSlotAction::Enroll,
+                )
+                .await
+                .unwrap();
+            provider
+                .enroll_login_password(grant, "linux-password".to_owned().into(), "PAM".into())
+                .await
+                .unwrap();
+
+            let owner = provider.enrollment.as_ref().unwrap();
+            let tag = provider.read_login_slot().unwrap().unwrap().tag;
+            owner.require_active(tag).unwrap();
+            send.send((slot.clone(), Arc::clone(owner), tag)).unwrap();
+            assert!(matches!(
+                provider.sync().await,
+                Err(ProviderError::AuthFailed)
+            ));
+            drop(provider);
+            std::fs::remove_dir(&slot).unwrap();
+            std::fs::rename(slot.with_extension("saved-slot"), &slot).unwrap();
+            let restarted = fixture_provider(&server, true);
+            assert!(restarted.login_password_slot().unwrap().is_some());
+            let error = restarted
+                .unlock_with_login_password("linux-password".to_owned().into())
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("Local unlock is suspended"));
+        });
+    });
+}
+
+#[test]
+#[ignore = "requires the compiled Bitwarden PM WASM guest; run in provider CI"]
+fn bitwarden_sync_login_password_recovers_session_and_clears_revoked_slot() {
+    crate::cache::tests::with_tmp_home(|| {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let (login, sync) = fixture();
+            let mut steps = initial_steps(login, &sync);
+            steps.push_back(sync_step(Reply::Json(401, json!({}))));
+            steps.push_back(refresh_step(Reply::Json(
+                200,
+                json!({"access_token": "fresh"}),
+            )));
+            steps.push_back(sync_step(Reply::Json(200, sync)));
+            steps.push_back(sync_step(Reply::Json(401, json!({}))));
+            steps.push_back(refresh_step(Reply::Json(
+                400,
+                json!({"error": "invalid_grant"}),
+            )));
+            let server = Server::new(steps);
+
+            let provider = fixture_provider(&server, true);
+            let grant = provider
+                .authenticate_login_password_slot(
+                    UnlockInput::Password(PASSWORD.to_owned().into()),
+                    rosec_core::LoginPasswordSlotAction::Enroll,
+                )
+                .await
+                .unwrap();
+            provider
+                .enroll_login_password(grant, "linux-password".to_owned().into(), "PAM".into())
+                .await
+                .unwrap();
+            drop(provider);
+
+            let provider = fixture_provider(&server, true);
+            provider
+                .unlock_with_login_password("linux-password".to_owned().into())
+                .await
+                .unwrap();
+            assert!(provider.status().await.unwrap().cached);
+            assert_accessible(&provider).await;
+            provider.sync().await.unwrap();
+            assert!(!provider.status().await.unwrap().cached);
+            assert_accessible(&provider).await;
+
+            assert!(matches!(
+                provider.sync().await,
+                Err(ProviderError::AuthFailed)
+            ));
+            assert!(provider.login_password_slot().unwrap().is_none());
+        });
+    });
 }

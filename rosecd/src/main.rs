@@ -1,15 +1,16 @@
 #[cfg(feature = "private-socket")]
 mod bus;
+mod deferred_provider;
 mod fido2;
 mod fido2_ceremony;
 mod ssh;
 mod totp;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use notify::Watcher;
 use rosec_core::config::Config;
 use rosec_core::router::{Router, RouterConfig};
@@ -65,7 +66,11 @@ async fn run() -> Result<()> {
     // spawns it to mount the SSH and TOTP FUSE filesystems.
     rosec_core::sandbox::harden_setuid_capable();
 
-    let config = load_config(&config_path)?;
+    let mut config = load_config(&config_path)?;
+    rosec_core::config::check_local_vault_path_conflicts(&config).map_err(anyhow::Error::msg)?;
+    if let Err(error) = rosec_wasm::enrollment::reconcile(&config_path, &mut config) {
+        tracing::warn!(%error, "will retry provider enrollment cleanup");
+    }
     tracing::info!("loaded config from {}", config_path.display());
     tracing::info!(
         "local vaults: {}, external providers: {}",
@@ -87,7 +92,11 @@ async fn run() -> Result<()> {
     let router = Arc::new(Router::new(router_config));
     let sessions = Arc::new(SessionManager::new());
 
-    let providers: Vec<Arc<dyn Provider>> = build_providers(&config, &plugin_registry).await?;
+    let mut loader = ProviderLoader {
+        registry: plugin_registry,
+        pending_enrollments: HashMap::new(),
+    };
+    let providers = build_providers(&config_path, &config, &mut loader).await?;
 
     let return_attr_map: std::collections::HashMap<String, Vec<String>> = config
         .provider
@@ -351,7 +360,6 @@ async fn run() -> Result<()> {
         let watch_ssh = ssh_manager.clone();
         let watch_totp = totp_manager.clone();
         let watch_fido2 = fido2_registry.clone();
-        let watch_registry = plugin_registry;
         tokio::spawn(async move {
             if let Err(e) = config_watcher(
                 watch_state,
@@ -360,7 +368,7 @@ async fn run() -> Result<()> {
                 watch_ssh,
                 watch_totp,
                 watch_fido2,
-                watch_registry,
+                loader,
             )
             .await
             {
@@ -1209,7 +1217,7 @@ fn wire_provider_callbacks(
         let sync_state = Arc::clone(state);
         let lock_state = Arc::clone(state);
         let nudge_sync_id = provider_id.clone();
-        let nudge_lock_id = provider_id.clone();
+        let logout_source = rosec_secret_service::state::RemoteLogoutSource::new(&provider);
 
         let callbacks = ProviderCallbacks {
             on_unlocked: Some(Arc::new(move || {
@@ -1313,10 +1321,10 @@ fn wire_provider_callbacks(
             })),
             on_remote_lock_nudge: Some(Arc::new(move || {
                 let s = Arc::clone(&lock_state);
-                let id = nudge_lock_id.clone();
+                let source = logout_source.clone();
                 tokio::spawn(async move {
-                    if let Err(e) = s.auto_lock().await {
-                        tracing::warn!(provider = %id, error = %e, "remote nudge: auto-lock failed");
+                    if let Err(error) = s.auto_lock_after_remote_logout(&source).await {
+                        tracing::warn!(%error, "remote nudge: auto-lock failed");
                     }
                 });
             })),
@@ -1329,14 +1337,42 @@ fn wire_provider_callbacks(
     state.events.wake();
 }
 
+struct ProviderLoader {
+    registry: rosec_wasm::PluginRegistry,
+    pending_enrollments: HashMap<String, rosec_wasm::enrollment::EnrollmentUnavailable>,
+}
+
+impl ProviderLoader {
+    async fn build(
+        &mut self,
+        path: &std::path::Path,
+        entry: &rosec_core::config::ProviderEntry,
+    ) -> Result<Arc<dyn Provider>> {
+        let result = build_single_provider(path, entry, &self.registry).await;
+        self.pending_enrollments.remove(&entry.id);
+        match result {
+            Ok(provider) => Ok(provider),
+            Err(error) => match error.downcast::<rosec_wasm::enrollment::EnrollmentUnavailable>() {
+                Ok(pending) => {
+                    tracing::warn!(provider = %entry.id, %pending, "provider enrollment unavailable; will retry");
+                    self.pending_enrollments.insert(entry.id.clone(), pending);
+                    Ok(Arc::new(deferred_provider::DeferredProvider::new(entry)))
+                }
+                Err(other) => Err(other),
+            },
+        }
+    }
+}
+
 /// Build all configured providers, in order.
 ///
 /// Local vaults (`kind = "local"`) and external providers (`kind = "bitwarden-pm"`,
 /// `"bitwarden-sm"`, etc.) are built from the unified `[[provider]]` config entries.
 /// Both go through the same `Provider` trait.
 async fn build_providers(
+    config_path: &std::path::Path,
     config: &Config,
-    plugin_registry: &rosec_wasm::PluginRegistry,
+    loader: &mut ProviderLoader,
 ) -> Result<Vec<Arc<dyn Provider>>> {
     if config.provider.is_empty() {
         tracing::warn!("no providers configured");
@@ -1368,7 +1404,7 @@ async fn build_providers(
                 );
                 providers.push(provider);
             }
-            _ => match build_single_provider(entry, plugin_registry).await {
+            _ => match loader.build(config_path, entry).await {
                 Ok(provider) => {
                     tracing::info!(
                         provider_id = %entry.id,
@@ -1469,7 +1505,7 @@ async fn config_watcher(
     ssh_manager: Option<Arc<ssh::SshManager>>,
     totp_manager: Option<Arc<totp::TotpManager>>,
     fido2_registry: Option<Arc<fido2::Fido2Registry>>,
-    mut plugin_registry: rosec_wasm::PluginRegistry,
+    mut loader: ProviderLoader,
 ) -> anyhow::Result<()> {
     use tokio::sync::mpsc;
 
@@ -1518,10 +1554,17 @@ async fn config_watcher(
     let mut known: Vec<(String, String)> = fingerprint_providers(&initial_config);
     let mut known_config = serde_json::to_value(&initial_config)?;
 
+    let mut retry_cleanup = true;
     loop {
-        if rx.recv().await.is_none() {
+        if retry_cleanup || !loader.pending_enrollments.is_empty() {
+            tokio::select! {
+                event = rx.recv() => if event.is_none() { break; },
+                _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
+            }
+        } else if rx.recv().await.is_none() {
             break;
         }
+        retry_cleanup = false;
 
         // Debounce: drain any additional events that arrive within 500 ms.
         while let Ok(Some(())) =
@@ -1530,13 +1573,20 @@ async fn config_watcher(
 
         // An atomic replacement may briefly remove the root config. Keep the
         // running configuration until its replacement is available.
+        if !config_path.exists()
+            && let Err(error) = rosec_core::config_edit::recover_detach(&config_path)
+        {
+            tracing::warn!(%error, "could not recover interrupted config edit");
+            retry_cleanup = true;
+            continue;
+        }
         if !config_path.exists() {
             tracing::debug!("config file removed, skipping reload");
             continue;
         }
 
         let _reload = state.config_reload.lock().await;
-        let new_config = match load_config(&config_path) {
+        let mut new_config = match load_config(&config_path) {
             Ok(c) => c,
             Err(e) => {
                 tracing::warn!(
@@ -1572,11 +1622,43 @@ async fn config_watcher(
             continue;
         }
 
+        if let Err(error) = rosec_wasm::enrollment::reconcile(&config_path, &mut new_config) {
+            tracing::warn!(%error, "will retry provider enrollment cleanup");
+            retry_cleanup = true;
+        }
         // Build fingerprints for the new config.
         let new_fingerprints = fingerprint_providers(&new_config);
 
         let config_value = serde_json::to_value(&new_config)?;
-        if config_value == known_config && new_fingerprints == known {
+        // Changed entries are constructed with their new account information below.
+        loader.pending_enrollments.retain(|id, _| {
+            new_fingerprints
+                .iter()
+                .any(|new| &new.0 == id && known.contains(new))
+        });
+        let stale_enrollments: HashSet<&str> = new_config
+            .provider
+            .iter()
+            .filter(|entry| entry.enabled)
+            .filter_map(|entry| {
+                if let Some(pending) = loader.pending_enrollments.get(&entry.id) {
+                    return pending
+                        .ready_to_retry(&config_path, entry)
+                        .then_some(entry.id.as_str());
+                }
+                if retry_cleanup {
+                    return None;
+                }
+                let provider = state.provider_by_id(&entry.id)?;
+                matches!(
+                    provider.login_password_slot(),
+                    Err(rosec_core::ProviderError::Locked)
+                )
+                .then_some(entry.id.as_str())
+            })
+            .collect();
+        if config_value == known_config && new_fingerprints == known && stale_enrollments.is_empty()
+        {
             tracing::debug!("config unchanged, no reload needed");
             continue;
         }
@@ -1584,14 +1666,16 @@ async fn config_watcher(
         tracing::info!(path = %config_path.display(), "config changed, hot-reloading providers");
 
         reconcile_providers(
+            &config_path,
             &state,
             &known,
             &new_fingerprints,
+            &stale_enrollments,
             &new_config,
             &ssh_manager,
             &totp_manager,
             &fido2_registry,
-            &mut plugin_registry,
+            &mut loader,
         )
         .await;
 
@@ -1639,14 +1723,16 @@ fn update_config_watches(
 /// happens.
 #[allow(clippy::too_many_arguments)]
 async fn reconcile_providers(
+    config_path: &std::path::Path,
     state: &Arc<rosec_secret_service::ServiceState>,
     known: &[(String, String)],
     new_fingerprints: &[(String, String)],
+    stale_enrollments: &HashSet<&str>,
     new_config: &Config,
     ssh_manager: &Option<Arc<ssh::SshManager>>,
     totp_manager: &Option<Arc<totp::TotpManager>>,
     fido2_registry: &Option<Arc<fido2::Fido2Registry>>,
-    plugin_registry: &mut rosec_wasm::PluginRegistry,
+    loader: &mut ProviderLoader,
 ) {
     let known_ids: HashSet<&str> = known.iter().map(|(id, _)| id.as_str()).collect();
     let known_map: std::collections::HashMap<&str, &str> = known
@@ -1659,22 +1745,24 @@ async fn reconcile_providers(
         .collect();
 
     for id in &known_ids {
-        let changed = new_map
-            .get(id)
-            .is_none_or(|new_fp| known_map.get(id) != Some(new_fp));
-        if changed {
-            // Revoke derived material before awaiting the old instance's lock.
-            if let Some(sm) = ssh_manager {
-                sm.remove_provider(id);
-            }
-            if let Some(tm) = totp_manager {
-                tm.remove_provider(id);
-            }
-            if let Some(fr) = fido2_registry {
-                fr.remove_provider(id);
-            }
+        let changed = stale_enrollments.contains(id)
+            || new_map
+                .get(id)
+                .is_none_or(|new_fp| known_map.get(id) != Some(new_fp));
+        if !changed {
+            continue;
         }
-        if changed && state.hotreload_remove_provider(id).await {
+        // Revoke derived material before awaiting the old instance's lock.
+        if let Some(sm) = ssh_manager {
+            sm.remove_provider(id);
+        }
+        if let Some(tm) = totp_manager {
+            tm.remove_provider(id);
+        }
+        if let Some(fr) = fido2_registry {
+            fr.remove_provider(id);
+        }
+        if state.hotreload_remove_provider(id).await {
             tracing::info!(provider_id = id, "hot-reload: removed provider");
             if let Some(sm) = ssh_manager {
                 sm.remove_provider(id);
@@ -1688,11 +1776,11 @@ async fn reconcile_providers(
             || known_map
                 .get(id)
                 .is_some_and(|old_fp| new_map.get(id).is_some_and(|new_fp| old_fp != new_fp));
-        is_new_or_changed && entry.kind != "local" && !plugin_registry.contains_kind(&entry.kind)
+        is_new_or_changed && entry.kind != "local" && !loader.registry.contains_kind(&entry.kind)
     });
     if needs_rescan {
         tracing::info!("hot-reload: re-scanning WASM plugins for new provider kinds");
-        *plugin_registry = rosec_wasm::discovery::scan_plugins(
+        loader.registry = rosec_wasm::discovery::scan_plugins(
             new_config.service.wasm_prefer,
             new_config.service.wasm_verify,
             &new_config.service.wasm_trusted_key,
@@ -1706,7 +1794,7 @@ async fn reconcile_providers(
         let is_changed = known_map
             .get(id)
             .is_some_and(|old_fp| new_map.get(id).is_some_and(|new_fp| old_fp != new_fp));
-        if !(is_new || is_changed) {
+        if !(is_new || is_changed || stale_enrollments.contains(id)) {
             continue;
         }
         if !entry.enabled {
@@ -1720,7 +1808,7 @@ async fn reconcile_providers(
                 tracing::info!(vault_id = id, "hot-reload: added vault");
                 true
             }
-            _ => match build_single_provider(entry, plugin_registry).await {
+            _ => match loader.build(config_path, entry).await {
                 Ok(provider) => {
                     state.hotreload_add_provider(provider);
                     tracing::info!(provider_id = id, "hot-reload: added provider");
@@ -1837,6 +1925,7 @@ async fn log_non_provider_section_changes(
 /// All providers are returned locked; the daemon unlocks them via `AuthProvider`
 /// D-Bus calls once the user supplies credentials interactively.
 async fn build_single_provider(
+    config_path: &std::path::Path,
     entry: &rosec_core::config::ProviderEntry,
     plugin_registry: &rosec_wasm::PluginRegistry,
 ) -> anyhow::Result<Arc<dyn Provider>> {
@@ -1937,8 +2026,12 @@ async fn build_single_provider(
             };
 
             Ok(Arc::new(
-                rosec_wasm::WasmProvider::new(wasm_config)
-                    .map_err(|e| anyhow::anyhow!("plugin provider '{}': {e}", entry.id))?,
+                rosec_wasm::WasmProvider::new_for_config(wasm_config, config_path, entry)
+                    .map_err(|error| match error {
+                        rosec_core::ProviderError::Other(cause) => cause,
+                        other => other.into(),
+                    })
+                    .with_context(|| format!("plugin provider '{}'", entry.id))?,
             ))
         }
         other => anyhow::bail!("unknown provider kind '{other}'"),
@@ -2052,6 +2145,7 @@ fn default_config_path() -> PathBuf {
 }
 
 fn load_config(path: &PathBuf) -> Result<Config> {
+    rosec_core::config_edit::recover_detach(path)?;
     if !path.exists() {
         tracing::warn!(
             "config file not found at {}, using defaults",

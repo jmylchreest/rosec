@@ -4,13 +4,14 @@
 
 use anyhow::Result;
 
-use rosec_core::config_edit;
-
 use crate::config_path;
 
 pub async fn run(id: &str) -> Result<()> {
     let cfg = config_path();
-    config_edit::remove_provider(&cfg, id)?;
+    if rosec_wasm::enrollment::detach(&cfg, id)?.is_none() {
+        println!("No matching provider '{id}' to detach.");
+        return Ok(());
+    }
     println!("Detached vault '{id}' from {}", cfg.display());
     println!(
         "The vault file was NOT deleted. Use `rosec provider remove` to also delete the file."

@@ -3,8 +3,7 @@
 use anyhow::Result;
 
 use crate::{
-    ColSpec, ProviderEntry, conn, fit_columns, load_config, render_provider_table, terminal_width,
-    trunc,
+    ColSpec, conn, fit_columns, load_config, render_provider_table, terminal_width, trunc,
 };
 
 pub async fn run() -> Result<()> {
@@ -27,9 +26,7 @@ pub async fn run() -> Result<()> {
             "org.rosec.Daemon",
         )
         .await
-        && let Ok(entries) = proxy
-            .call::<_, _, Vec<ProviderEntry>>("ProviderList", &())
-            .await
+        && let Ok(entries) = crate::provider_status_entries(&proxy).await
     {
         if entries.is_empty() && disabled.is_empty() {
             println!("No providers configured. Run `rosec provider add <kind>` to add one.");

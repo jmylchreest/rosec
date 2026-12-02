@@ -129,7 +129,10 @@ fn prepare(mut cli: Cli) -> Result<Prepared, clap::Error> {
                         ProviderRequest {
                             id: a.id,
                             operation: ProviderOperation::Password {
-                                action: PasswordOperation::Add { label: a.label },
+                                action: PasswordOperation::Add {
+                                    label: a.label,
+                                    login_password: a.login_password,
+                                },
                             },
                         },
                     ),
@@ -230,6 +233,10 @@ mod tests {
                 vec![
                     "provider", "personal", "password", "add", "--label", "laptop",
                 ],
+            ),
+            (
+                vec!["provider", "add-password", "work", "--login-password"],
+                vec!["provider", "work", "password", "add", "--login-password"],
             ),
             (
                 vec!["provider", "remove-password", "personal", "entry"],

@@ -67,6 +67,19 @@ jobs:
         if: matrix.provider == 'rosec-bitwarden-pm'
         working-directory: .
         run: cargo test -p rosec-wasm --locked bitwarden_sync -- --ignored
+      - name: Verify mixed-provider enrollment recovery
+        if: matrix.provider == 'rosec-bitwarden-pm'
+        working-directory: .
+        run: |
+          cargo build --locked --bin rosecd --bin rosec
+          bash tests/enrollment_recovery.sh
+      - name: Test PAM handoff and offline cache enrollment through the installed CLI
+        if: matrix.provider == 'rosec-bitwarden-pm' && runner.environment == 'github-hosted'
+        working-directory: .
+        run: |
+          sudo apt-get update && sudo apt-get install -y libpam0g-dev pamtester bubblewrap iproute2
+          cargo build --locked --bin rosecd --bin rosec --bin rosec-pam-unlock
+          sudo bash tests/pam_handoff.sh target/debug
       - name: Verify Proton Pass production isolation
         if: matrix.provider == 'rosec-protonpass'
         run: PROTONPASS_WASM="$PWD/target/wasm32-wasip1/release/rosec_protonpass.wasm" cargo run --locked --example probe -- --check-production

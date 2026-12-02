@@ -3,6 +3,8 @@
 //! Uses `toml_edit` so that existing comments, formatting, and unrelated
 //! sections are left untouched when adding or removing provider entries.
 
+mod detach;
+
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
@@ -41,11 +43,13 @@ pub fn assign_collection_alias(
     Ok(removed)
 }
 
-/// Hold across a collection read, edit and write to serialize CLI and D-Bus writers.
-pub fn lock_collection_config(config_path: &Path) -> Result<std::fs::File> {
+pub use lock_config as lock_collection_config;
+
+/// Serialize config edits across CLI and daemon processes.
+pub fn lock_config(config_path: &Path) -> Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
 
-    let path = collection_edit_path(config_path)?;
+    let path = config_edit_path(config_path)?;
     let parent = path.parent().context("config path has no parent")?;
     std::fs::create_dir_all(parent)?;
     let lock = std::fs::OpenOptions::new()
@@ -55,16 +59,39 @@ pub fn lock_collection_config(config_path: &Path) -> Result<std::fs::File> {
         .mode(0o600)
         .open(path.with_extension("collection.lock"))?;
     lock.lock()?;
+    detach::recover(&path)?;
     Ok(lock)
 }
 
-fn collection_edit_path(config_path: &Path) -> Result<std::path::PathBuf> {
-    let path = std::path::absolute(config_path)?;
-    if path.exists() {
-        Ok(path.canonicalize()?)
-    } else {
-        Ok(path)
+fn config_edit_path(config_path: &Path) -> Result<std::path::PathBuf> {
+    let mut path = std::path::absolute(config_path)?;
+    // A symlink target can be temporarily absent during conflict repair.
+    for _ in 0..40 {
+        match path.canonicalize() {
+            Ok(target) => return Ok(target),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                match std::fs::read_link(&path) {
+                    Ok(link) => {
+                        path = path
+                            .parent()
+                            .context("missing config directory")?
+                            .join(link)
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(path),
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            Err(error) => return Err(error.into()),
+        }
     }
+    bail!("too many config symlinks")
+}
+
+pub fn recover_detach(config_path: &Path) -> Result<()> {
+    if detach::needs_recovery(&config_edit_path(config_path)?)? {
+        drop(lock_config(config_path)?);
+    }
+    Ok(())
 }
 
 /// Write the effective collection list as a root-level override of included lists.
@@ -119,7 +146,7 @@ pub fn write_collections(
         doc["all_collection_label"] = value(label);
     }
 
-    let path = collection_edit_path(config_path)?;
+    let path = config_edit_path(config_path)?;
     let parent = path.parent().context("config path has no parent")?;
     std::fs::create_dir_all(parent)?;
     let updated = doc.to_string();
@@ -132,6 +159,90 @@ pub fn write_collections(
     temp.as_file().sync_all()?;
     temp.persist(&path)
         .with_context(|| format!("failed to update {}", path.display()))?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn access_acl(source: &std::fs::File) -> Result<Option<Vec<u8>>> {
+    use rustix::fs::{fgetxattr, fgetxattr_query};
+    use rustix::io::Errno;
+    let name = "system.posix_acl_access";
+    match fgetxattr_query(source, name) {
+        Ok(size) => {
+            let mut acl = vec![0; size];
+            let len = fgetxattr(source, name, acl.as_mut_slice())?;
+            acl.truncate(len);
+            Ok(Some(acl))
+        }
+        Err(Errno::NODATA | Errno::NOTSUP) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn copy_access_acl(source: &std::fs::File, destination: &std::fs::File) -> Result<()> {
+    use rustix::fs::{XattrFlags, fremovexattr, fsetxattr};
+    use rustix::io::Errno;
+    let name = "system.posix_acl_access";
+    match access_acl(source)? {
+        Some(acl) => fsetxattr(destination, name, &acl, XattrFlags::empty())?,
+        None => match fremovexattr(destination, name) {
+            Ok(()) | Err(Errno::NODATA | Errno::NOTSUP) => (),
+            Err(error) => return Err(error.into()),
+        },
+    }
+    Ok(())
+}
+
+fn prepare_doc(
+    config_path: &Path,
+    data: &str,
+    source: Option<std::fs::File>,
+) -> Result<(std::path::PathBuf, tempfile::NamedTempFile)> {
+    use std::io::Write;
+    use std::os::unix::fs::{MetadataExt, fchown};
+    let path = config_edit_path(config_path)?;
+    let parent = path.parent().context("config path has no parent")?;
+    std::fs::create_dir_all(parent)?;
+    anyhow::ensure!(
+        data.len() as u64 <= crate::config_load::MAX_FILE_BYTES,
+        "updated configuration exceeds 1 MiB"
+    );
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    tmp.write_all(data.as_bytes())?;
+    match source.map_or_else(|| std::fs::OpenOptions::new().write(true).open(&path), Ok) {
+        Ok(existing) => {
+            let metadata = existing.metadata()?;
+            anyhow::ensure!(metadata.is_file(), "config must be a regular file");
+            let new = tmp.as_file().metadata()?;
+            if (metadata.uid(), metadata.gid()) != (new.uid(), new.gid()) {
+                fchown(tmp.as_file(), Some(metadata.uid()), Some(metadata.gid()))?;
+            }
+            #[cfg(target_os = "linux")]
+            copy_access_acl(&existing, tmp.as_file())?;
+            tmp.as_file().set_permissions(metadata.permissions())?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            anyhow::ensure!(
+                std::fs::symlink_metadata(&path).is_err(),
+                "config symlink target missing"
+            );
+        }
+        Err(e) => return Err(e.into()),
+    }
+    tmp.as_file().sync_all()?;
+    Ok((path, tmp))
+}
+
+fn write_doc(config_path: &Path, raw: &str, doc: &DocumentMut) -> Result<()> {
+    let (path, tmp) = prepare_doc(config_path, &doc.to_string(), None)?;
+    let parent = path.parent().context("missing config directory")?;
+    anyhow::ensure!(
+        config_edit_path(config_path)? == path && read_or_empty(&path)? == raw,
+        "configuration changed during edit; retry"
+    );
+    tmp.persist(path.as_path())?;
+    std::fs::File::open(parent)?.sync_all()?;
     Ok(())
 }
 
@@ -150,6 +261,7 @@ pub fn add_provider(
     kind: &str,
     options: &[(String, String)],
 ) -> Result<()> {
+    let _lock = lock_config(config_path)?;
     let raw = read_or_empty(config_path)?;
     let mut doc: DocumentMut = raw.parse().context("failed to parse config as TOML")?;
 
@@ -197,6 +309,13 @@ pub fn add_provider(
         entry["options"] = Item::Table(opts);
     }
 
+    if doc
+        .get("provider")
+        .and_then(Item::as_array)
+        .is_some_and(|array| array.is_empty())
+    {
+        doc.remove("provider");
+    }
     let providers = doc
         .entry("provider")
         .or_insert_with(|| Item::ArrayOfTables(toml_edit::ArrayOfTables::new()))
@@ -205,7 +324,7 @@ pub fn add_provider(
 
     providers.push(entry);
 
-    write_doc(config_path, &doc)
+    write_doc(config_path, &raw, &doc)
 }
 
 /// Remove a `[[provider]]` entry by id.
@@ -213,9 +332,69 @@ pub fn add_provider(
 /// Returns an error if no entry with that id exists.
 pub fn remove_provider(config_path: &Path, id: &str) -> Result<()> {
     let raw = read_or_empty(config_path)?;
-    let mut doc: DocumentMut = raw.parse().context("failed to parse config as TOML")?;
+    let doc = without_provider(config_path, &raw, id)?;
+    write_doc(config_path, &raw, &doc)
+}
+
+/// Remove only the provider validated in this snapshot of the root document.
+pub fn remove_matching_provider(
+    config_path: &Path,
+    expected: &crate::config::ProviderEntry,
+) -> Result<()> {
+    use std::io::Read;
+    let source = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .open(config_path)?;
+    let mut raw = zeroize::Zeroizing::new(String::new());
+    (&source)
+        .take(crate::config_load::MAX_FILE_BYTES + 1)
+        .read_to_string(&mut raw)?;
+    anyhow::ensure!(
+        raw.len() as u64 <= crate::config_load::MAX_FILE_BYTES,
+        "config too large"
+    );
+    let before = detach::fingerprint(&source, raw.as_bytes())?;
+    let root: crate::config::Config = toml::from_str(&raw)
+        .map_err(|_| anyhow::anyhow!("invalid root config (values omitted)"))?;
+    let current = root
+        .provider
+        .iter()
+        .find(|entry| entry.id == expected.id)
+        .context("provider disappeared from root config during detach")?;
+    anyhow::ensure!(
+        serde_json::to_value(current)? == serde_json::to_value(expected)?,
+        "provider changed during detach; retry"
+    );
+    let updated = without_provider(config_path, &raw, &expected.id)?.to_string();
+    let (path, tmp) = prepare_doc(config_path, &updated, Some(source))?;
+    anyhow::ensure!(
+        config_edit_path(config_path)? == path,
+        "config target changed during detach"
+    );
+    detach::publish(&path, before, &updated, tmp)?;
+    anyhow::ensure!(
+        config_edit_path(config_path)? == path,
+        "config target changed during detach"
+    );
+    Ok(())
+}
+
+pub fn check_provider_removable(config_path: &Path, id: &str) -> Result<()> {
+    without_provider(config_path, &read_or_empty(config_path)?, id).with_context(|| format!("provider '{id}' must be removable from the root config; edit the defining include for an inherited provider"))?;
+    std::fs::OpenOptions::new().write(true).open(config_path)?;
+    Ok(())
+}
+
+fn without_provider(config_path: &Path, raw: &str, id: &str) -> Result<DocumentMut> {
+    let mut doc: DocumentMut = raw
+        .parse()
+        .map_err(|_| anyhow::anyhow!("invalid root config (values omitted)"))?;
     remove_array_entry(&mut doc, "provider", id, config_path)?;
-    write_doc(config_path, &doc)
+    if doc.contains_key("include") && !doc.contains_key("provider") {
+        doc["provider"] = value(toml_edit::Array::new());
+    }
+    Ok(doc)
 }
 
 /// Enable or disable a `[[provider]]` entry by id.
@@ -224,6 +403,7 @@ pub fn remove_provider(config_path: &Path, id: &str) -> Result<()> {
 /// (it defaults to true when absent), keeping the common case clean.
 /// When `false`, the field is set explicitly.
 pub fn set_provider_enabled(config_path: &Path, id: &str, enabled: bool) -> Result<()> {
+    let _lock = lock_config(config_path)?;
     let raw = read_or_empty(config_path)?;
     let mut doc: DocumentMut = raw.parse().context("failed to parse config as TOML")?;
 
@@ -253,7 +433,7 @@ pub fn set_provider_enabled(config_path: &Path, id: &str, enabled: bool) -> Resu
         table["enabled"] = value(false);
     }
 
-    write_doc(config_path, &doc)
+    write_doc(config_path, &raw, &doc)
 }
 
 /// Return the known required option keys for a given provider kind.
@@ -294,6 +474,7 @@ pub fn set_value(config_path: &Path, key: &str, value_str: &str) -> Result<()> {
         .split_once('.')
         .with_context(|| format!("key must be 'section.field', got: {key}"))?;
 
+    let _lock = lock_config(config_path)?;
     let raw = read_or_empty(config_path)?;
     let mut doc: DocumentMut = raw.parse().context("failed to parse config as TOML")?;
 
@@ -310,7 +491,7 @@ pub fn set_value(config_path: &Path, key: &str, value_str: &str) -> Result<()> {
     let item = parse_toml_value(value_str);
     table[field] = item;
 
-    write_doc(config_path, &doc)
+    write_doc(config_path, &raw, &doc)
 }
 
 /// Parse a string into a `toml_edit::Item`, choosing the most specific type.
@@ -405,27 +586,6 @@ fn read_or_empty(path: &Path) -> Result<String> {
     }
 }
 
-fn write_doc(path: &Path, doc: &DocumentMut) -> Result<()> {
-    use std::os::unix::fs::OpenOptionsExt;
-
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create directory {}", parent.display()))?;
-    }
-
-    // Write with mode 0o600 on creation so the file is never world- or
-    // group-readable regardless of the process umask.  If the file already
-    // exists its permissions are left unchanged.
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)
-        .and_then(|mut f| std::io::Write::write_all(&mut f, doc.to_string().as_bytes()))
-        .with_context(|| format!("failed to write {}", path.display()))
-}
-
 /// Iterate over the provider IDs present in a parsed config document.
 pub fn provider_ids(doc: &DocumentMut) -> impl Iterator<Item = &str> {
     doc.get("provider")
@@ -443,6 +603,93 @@ mod tests {
 
     fn tmp() -> TempDir {
         tempfile::tempdir().unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn atomic_edit_preserves_extended_access_acl() {
+        use rustix::fs::{XattrFlags, fgetxattr, fsetxattr};
+        let dir = tmp();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[[provider]]\nid='work'\nkind='local'\n").unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        let name = "system.posix_acl_access";
+        // Linux ACL version 2 with one named user and a restricted owning group.
+        let mut acl = 2u32.to_le_bytes().to_vec();
+        for (tag, perms, id) in [
+            (1u16, 6u16, u32::MAX),
+            (2, 4, 45678),
+            (4, 0, u32::MAX),
+            (16, 4, u32::MAX),
+            (32, 0, u32::MAX),
+        ] {
+            acl.extend(tag.to_le_bytes());
+            acl.extend(perms.to_le_bytes());
+            acl.extend(id.to_le_bytes());
+        }
+        match fsetxattr(&file, name, &acl, XattrFlags::empty()) {
+            Ok(()) => (),
+            Err(rustix::io::Errno::NOTSUP) => return,
+            Err(error) => panic!("could not set fixture ACL: {error}"),
+        }
+        remove_provider(&path, "work").unwrap();
+        let mut actual = vec![0; acl.len()];
+        let len = fgetxattr(
+            std::fs::File::open(path).unwrap(),
+            name,
+            actual.as_mut_slice(),
+        )
+        .unwrap();
+        assert_eq!(&actual[..len], acl.as_slice());
+    }
+
+    #[test]
+    fn concurrent_replacement_survives_detach() {
+        let dir = tmp();
+        let path = dir.path().join("config.toml");
+        let raw = "[[provider]]\nid='work'\nkind='local'\npath='first'\n";
+        fs::write(&path, raw).unwrap();
+        let expected = crate::config_load::load(&path)
+            .unwrap()
+            .config
+            .provider
+            .remove(0);
+        let edit = without_provider(&path, raw, "work").unwrap();
+        let replacement = raw.replace("first", "second");
+        fs::write(&path, &replacement).unwrap();
+        assert!(remove_matching_provider(&path, &expected).is_err());
+        assert!(write_doc(&path, raw, &edit).is_err());
+        assert_eq!(fs::read_to_string(path).unwrap(), replacement);
+    }
+
+    #[test]
+    fn removal_preserves_symlink_mode_and_override_of_included_providers() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = tmp();
+        let target = dir.path().join("actual.toml");
+        let root = dir.path().join("config.toml");
+        let provider = "[[provider]]\nid='work'\nkind='bitwarden-pm'\n";
+        std::fs::write(dir.path().join("shared.toml"), provider).unwrap();
+        std::fs::write(&target, format!("include=['shared.toml']\n{provider}")).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o640)).unwrap();
+        symlink(&target, &root).unwrap();
+        remove_provider(&root, "work").unwrap();
+        assert!(root.is_symlink());
+        assert_eq!(
+            target.metadata().unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+        assert!(
+            crate::config_load::load(&root)
+                .unwrap()
+                .config
+                .provider
+                .is_empty()
+        );
+        add_provider(&root, "replacement", "local", &[]).unwrap();
+        let entries = crate::config_load::load(&root).unwrap().config.provider;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].id, "replacement");
     }
 
     #[test]

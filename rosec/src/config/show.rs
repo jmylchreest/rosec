@@ -8,6 +8,7 @@ use crate::{config_path, load_config};
 
 pub fn run(show_defaults: bool) -> Result<()> {
     let path = config_path();
+    rosec_core::config_edit::recover_detach(&path)?;
     if !path.exists() {
         println!("# No config file found at {}", path.display());
         println!("# Showing compiled-in defaults:\n");

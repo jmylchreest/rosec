@@ -27,6 +27,10 @@ pub async fn run(args: &ProviderAuthArgs) -> Result<()> {
         .call("AuthProviderWithTty", &(provider_id, tty_fd, force))
         .await?;
 
-    println!("Provider '{provider_id}' authenticated.");
+    if force {
+        println!("Provider '{provider_id}' re-registered.");
+    } else {
+        println!("Provider '{provider_id}' authenticated.");
+    }
     Ok(())
 }

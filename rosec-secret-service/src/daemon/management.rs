@@ -1,3 +1,4 @@
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -10,7 +11,10 @@ use zbus::message::Header;
 
 use super::log_dbus_caller;
 use crate::state::{ServiceState, require_capability};
-use crate::unlock::{CredentialSink, auth_provider_with_tty, unlock_all, unlock_with_tty};
+use crate::unlock::{
+    CredentialSink, auth_provider_with_tty, configure_login_password_with_tty, unlock_all,
+    unlock_with_tty,
+};
 
 pub struct RosecManagement {
     pub(super) state: Arc<ServiceState>,
@@ -19,6 +23,52 @@ pub struct RosecManagement {
 impl RosecManagement {
     pub fn new(state: Arc<ServiceState>) -> Self {
         Self { state }
+    }
+
+    async fn provider_status_entries(&self) -> Result<Vec<(ProviderListEntry, String)>, FdoError> {
+        let providers = self.state.providers_ordered();
+        let (providers, statuses) = self
+            .state
+            .run_on_tokio(async move {
+                // Collect in provider order and let every status call finish.
+                let statuses =
+                    futures_util::future::join_all(providers.iter().map(|p| p.status())).await;
+                (providers, statuses)
+            })
+            .await?;
+        let mut entries = Vec::with_capacity(providers.len());
+        for (p, status) in providers.into_iter().zip(statuses) {
+            let id = p.id().to_string();
+            let name = p.name().to_string();
+            let kind = p.kind().to_string();
+            let capabilities: Vec<String> =
+                p.capabilities().iter().map(|c| format!("{c:?}")).collect();
+            let status =
+                status.map_err(|e| FdoError::Failed(format!("status error for {id}: {e}")))?;
+            let last_cache_write = status
+                .last_cache_write
+                .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_secs());
+            let last_sync = status
+                .last_sync
+                .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_secs());
+            entries.push((
+                ProviderListEntry {
+                    id,
+                    name,
+                    kind,
+                    locked: status.locked,
+                    cached: status.cached,
+                    offline_cache: status.offline_cache,
+                    last_cache_write,
+                    last_sync,
+                    capabilities,
+                },
+                p.status_message().unwrap_or_default().to_owned(),
+            ));
+        }
+        Ok(entries)
     }
 
     fn provider_with_capability(
@@ -114,46 +164,20 @@ impl RosecManagement {
         #[zbus(header)] header: Header<'_>,
     ) -> Result<Vec<ProviderListEntry>, FdoError> {
         log_dbus_caller("management", "ProviderList", &header);
-        let providers = self.state.providers_ordered();
-        let (providers, statuses) = self
-            .state
-            .run_on_tokio(async move {
-                // Collect in provider order and let every status call finish.
-                let statuses =
-                    futures_util::future::join_all(providers.iter().map(|p| p.status())).await;
-                (providers, statuses)
-            })
-            .await?;
-        let mut entries = Vec::with_capacity(providers.len());
-        for (p, status) in providers.into_iter().zip(statuses) {
-            let id = p.id().to_string();
-            let name = p.name().to_string();
-            let kind = p.kind().to_string();
-            let capabilities: Vec<String> =
-                p.capabilities().iter().map(|c| format!("{c:?}")).collect();
-            let status =
-                status.map_err(|e| FdoError::Failed(format!("status error for {id}: {e}")))?;
-            let last_cache_write = status
-                .last_cache_write
-                .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
-                .map_or(0, |d| d.as_secs());
-            let last_sync = status
-                .last_sync
-                .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
-                .map_or(0, |d| d.as_secs());
-            entries.push(ProviderListEntry {
-                id,
-                name,
-                kind,
-                locked: status.locked,
-                cached: status.cached,
-                offline_cache: status.offline_cache,
-                last_cache_write,
-                last_sync,
-                capabilities,
-            });
-        }
-        Ok(entries)
+        Ok(self
+            .provider_status_entries()
+            .await?
+            .into_iter()
+            .map(|(entry, _)| entry)
+            .collect())
+    }
+
+    async fn provider_list_with_status(
+        &self,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<Vec<(ProviderListEntry, String)>, FdoError> {
+        log_dbus_caller("management", "ProviderListWithStatus", &header);
+        self.provider_status_entries().await
     }
 
     /// Return the credential fields required by a provider.
@@ -409,9 +433,8 @@ impl RosecManagement {
     /// The daemon reads the password from the pipe, wraps it in `Zeroizing`,
     /// and calls `auth_provider`.
     ///
-    /// This is the preferred method for PAM modules and other non-interactive
-    /// callers that already have the password but want to avoid sending it as
-    /// a plain D-Bus message payload (visible to `dbus-monitor`).
+    /// Use this for deliberate authentication with the provider's own password.
+    /// PAM uses `UnlockLocalFromPipe` for the Linux login password.
     ///
     /// **Security model**: The D-Bus session bus is per-user (kernel-enforced
     /// UID check on socket connect), so only processes running as the same
@@ -447,6 +470,184 @@ impl RosecManagement {
 
                 state.auth_provider(&provider_id, fields).await?;
                 Ok(true)
+            })
+            .await?
+    }
+
+    /// Report the management route and host slot independently of ProviderList.
+    fn password_management(
+        &self,
+        provider_id: String,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<rosec_core::PasswordManagementStatus, FdoError> {
+        log_dbus_caller("management", "PasswordManagement", &header);
+        let provider = self
+            .state
+            .provider_by_id(&provider_id)
+            .ok_or_else(|| FdoError::Failed(format!("provider '{provider_id}' not found")))?;
+        if provider
+            .capabilities()
+            .contains(&rosec_core::Capability::KeyWrapping)
+        {
+            return Ok(("native".into(), Vec::new(), false));
+        }
+        if provider.capabilities().contains(&Capability::LoginPassword) {
+            let slot = provider
+                .login_password_slot()
+                .map_err(local_password_error)?;
+            return Ok((
+                "login-password".into(),
+                slot.into_iter().collect(),
+                provider.has_login_password_snapshot(),
+            ));
+        }
+        Ok(("unsupported".into(), Vec::new(), false))
+    }
+
+    /// Run online primary authentication and administer one host-managed slot.
+    async fn configure_login_password(
+        &self,
+        provider_id: String,
+        tty_fd: OwnedFd,
+        label: String,
+        remove_id: String,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<String, FdoError> {
+        log_dbus_caller("management", "ConfigureLoginPassword", &header);
+        if label.len() > 256 || remove_id.len() > 64 {
+            return Err(FdoError::InvalidArgs(
+                "Invalid password slot label or ID".into(),
+            ));
+        }
+        let (cancel_r, cancel_w) = make_cancel_pipe()?;
+        // SAFETY: make_cancel_pipe returns an owned descriptor.
+        let cancel_r = unsafe { std::os::fd::OwnedFd::from_raw_fd(cancel_r) };
+        let state = Arc::clone(&self.state);
+        let handle = self.state.spawn_on_tokio(async move {
+            let remove = (!remove_id.is_empty()).then_some(remove_id);
+            configure_login_password_with_tty(
+                state,
+                tty_fd.as_raw_fd(),
+                cancel_r.as_raw_fd(),
+                &provider_id,
+                label,
+                remove,
+            )
+            .await
+        });
+        let conn = self.state.conn();
+        wait_for_task_or_peer_exit(
+            handle,
+            cancel_w,
+            header.sender().map(|s| s.as_str().to_string()),
+            &conn,
+        )
+        .await?
+        .map_err(|error| FdoError::Failed(error.to_string()))
+    }
+
+    /// Consume a PAM credential through a strictly local provider path.
+    async fn unlock_local_from_pipe(
+        &self,
+        provider_id: String,
+        pipe_fd: OwnedFd,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<bool, FdoError> {
+        log_dbus_caller("management", "UnlockLocalFromPipe", &header);
+        let permit = credential_pipe_permit()?;
+        let state = Arc::clone(&self.state);
+        self.state
+            .run_on_tokio(async move {
+                let _permit = permit;
+                let provider = state.provider_by_id(&provider_id).ok_or_else(|| {
+                    FdoError::Failed(format!("provider '{provider_id}' not found"))
+                })?;
+                let native = supports_native_local_password(provider.as_ref());
+                if !native
+                    && (!provider.capabilities().contains(&Capability::LoginPassword)
+                        || provider
+                            .login_password_slot()
+                            .map_err(local_password_error)?
+                            .is_none())
+                {
+                    return Ok(false);
+                }
+                let password =
+                    read_pipe_password(pipe_fd, "local unlock", PIPE_READ_TIMEOUT).await?;
+                if native {
+                    provider
+                        .unlock(rosec_core::UnlockInput::Password(password))
+                        .await
+                } else {
+                    provider.unlock_with_login_password(password).await
+                }
+                .map_err(local_password_error)?;
+                state.finish_local_unlock(&provider_id, &provider).await?;
+                Ok(true)
+            })
+            .await?
+    }
+
+    /// Rewrap an enrolled login password through PAM, including while locked.
+    async fn change_login_password_from_pipes(
+        &self,
+        provider_id: String,
+        old_password_fd: OwnedFd,
+        new_password_fd: OwnedFd,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<(), FdoError> {
+        log_dbus_caller("management", "ChangeLoginPasswordFromPipes", &header);
+        let permit = credential_pipe_permit()?;
+        let state = Arc::clone(&self.state);
+        self.state
+            .run_on_tokio(async move {
+                let _permit = permit;
+                let provider = state.provider_by_id(&provider_id).ok_or_else(|| {
+                    FdoError::Failed(format!("provider '{provider_id}' not found"))
+                })?;
+                let native = supports_native_local_password(provider.as_ref());
+                if native
+                    && provider
+                        .status()
+                        .await
+                        .map_err(local_password_error)?
+                        .locked
+                {
+                    return Err(FdoError::Failed("Provider is locked".into()));
+                }
+                if !native
+                    && (!provider.capabilities().contains(&Capability::LoginPassword)
+                        || provider
+                            .login_password_slot()
+                            .map_err(local_password_error)?
+                            .is_none())
+                {
+                    return Err(FdoError::NotSupported("No enrolled login password".into()));
+                }
+                let (old, new) = tokio::try_join!(
+                    read_pipe_password(old_password_fd, "old login password", PIPE_READ_TIMEOUT),
+                    read_pipe_password(new_password_fd, "new login password", PIPE_READ_TIMEOUT),
+                )?;
+                if !state.provider_is_current(&provider_id, &provider) {
+                    return Err(FdoError::Failed(
+                        "Provider was replaced during password change".into(),
+                    ));
+                }
+                if native {
+                    provider
+                        .change_password(old, new)
+                        .await
+                        .map_err(local_password_error)
+                } else {
+                    state
+                        .rotate_cached_login_password(
+                            &provider,
+                            old,
+                            new,
+                            crate::unlock::verify_linux_password,
+                        )
+                        .await
+                }
             })
             .await?
     }
@@ -622,6 +823,17 @@ impl RosecManagement {
             })
             .await?
     }
+}
+
+fn supports_native_local_password(provider: &dyn rosec_core::Provider) -> bool {
+    provider.kind() == "local"
+        && provider
+            .capabilities()
+            .contains(&rosec_core::Capability::KeyWrapping)
+}
+
+fn local_password_error(error: rosec_core::ProviderError) -> FdoError {
+    FdoError::Failed(error.to_string())
 }
 
 const PIPE_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);

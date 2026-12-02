@@ -127,7 +127,12 @@ pub fn load_encrypted_checked(
     let path = credential_path(provider_id).ok_or("Cannot locate credential file")?;
     let file = match std::fs::File::open(path) {
         Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e)
+            if e.kind() == std::io::ErrorKind::NotFound
+                || e.raw_os_error() == Some(libc::ENAMETOOLONG) =>
+        {
+            return Ok(None);
+        }
         Err(_) => return Err("Cannot read credential file".into()),
     };
     let mut contents = Zeroizing::new(String::new());
@@ -276,6 +281,8 @@ mod tests {
     fn load_missing_returns_none() {
         with_tmp_home(|| {
             assert!(load_encrypted("nonexistent-provider").is_none());
+            save_encrypted("existing", "id", &make_encrypted()).unwrap();
+            assert!(load_encrypted_checked(&"x".repeat(256)).unwrap().is_none());
         });
     }
 

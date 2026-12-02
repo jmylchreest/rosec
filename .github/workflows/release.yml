@@ -196,7 +196,7 @@ jobs:
 
       - name: Build PAM module (native only)
         if: matrix.cross == false
-        run: make -C contrib/pam pam_rosec.so
+        run: make -C contrib/pam all
 
       - name: Build (cross)
         if: matrix.cross == true

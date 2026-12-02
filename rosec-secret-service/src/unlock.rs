@@ -11,7 +11,7 @@ use futures_util::future::join_all;
 use tracing::{debug, info};
 use zeroize::Zeroizing;
 
-use rosec_core::ProviderError;
+use rosec_core::{Capability, LoginPasswordSlotAction, Provider, ProviderError};
 
 use crate::state::{CallerInfo, ServiceState};
 use crate::tty::{TtyField, collect_tty_on_fd, prompt_field_on_fd};
@@ -247,9 +247,7 @@ pub async fn unlock_all(
     if locked.len() == 1 {
         let provider = &locked[0];
         let id = provider.id().to_string();
-        let fields = provider_auth_fields(provider.as_ref());
-        let _password =
-            auth_provider_with_tty_inner(&state, sink, &id, &fields, None, false).await?;
+        auth_provider_with_tty_inner(&state, sink, provider, None, false, None).await?;
         // Sync immediately so on_sync_succeeded callbacks fire (e.g. SSH rebuild).
         if let Err(e) = state.try_sync_provider(&id).await {
             debug!(provider = %id, "post-unlock sync failed: {e}");
@@ -400,20 +398,14 @@ pub async fn unlock_all(
 
     // Handle providers that need registration (password already collected).
     for (id, password) in need_registration {
-        let (fields, pw_field_id) = {
-            let b = state
-                .provider_by_id(&id)
-                .ok_or_else(|| anyhow!("provider '{id}' not found"))?;
-            (
-                provider_auth_fields(b.as_ref()),
-                b.password_field().id.to_string(),
-            )
-        };
+        let provider = state
+            .provider_by_id(&id)
+            .ok_or_else(|| anyhow!("provider '{id}' not found"))?;
+        let pw_field_id = provider.password_field().id.to_string();
         // Build prefill map using this provider's own password field name.
         let mut prefill = HashMap::new();
         prefill.insert(pw_field_id, password);
-        let _password =
-            auth_provider_with_tty_inner(&state, sink, &id, &fields, Some(prefill), false).await?;
+        auth_provider_with_tty_inner(&state, sink, &provider, Some(prefill), false, None).await?;
         if let Err(e) = state.try_sync_provider(&id).await {
             debug!(provider = %id, "post-unlock sync failed: {e}");
         }
@@ -428,12 +420,11 @@ pub async fn unlock_all(
     // Handle providers that need 2FA (password already collected — only prompt
     // for the 2FA code, not the master password again).
     for (id, password) in need_2fa {
-        let (pw_field_id, name) = {
-            let b = state
-                .provider_by_id(&id)
-                .ok_or_else(|| anyhow!("provider '{id}' not found"))?;
-            (b.password_field().id.to_string(), b.name().to_string())
-        };
+        let provider = state
+            .provider_by_id(&id)
+            .ok_or_else(|| anyhow!("provider '{id}' not found"))?;
+        let pw_field_id = provider.password_field().id.to_string();
+        let name = provider.name();
         // Print a header so the user knows which provider needs 2FA.
         sink.notice("\n");
         if name.is_empty() || name == id {
@@ -443,14 +434,7 @@ pub async fn unlock_all(
         }
         let mut prefill = HashMap::new();
         prefill.insert(pw_field_id, password);
-        let fields = {
-            let b = state
-                .provider_by_id(&id)
-                .ok_or_else(|| anyhow!("provider '{id}' not found"))?;
-            provider_auth_fields(b.as_ref())
-        };
-        let _password =
-            auth_provider_with_tty_inner(&state, sink, &id, &fields, Some(prefill), false).await?;
+        auth_provider_with_tty_inner(&state, sink, &provider, Some(prefill), false, None).await?;
         if let Err(e) = state.try_sync_provider(&id).await {
             debug!(provider = %id, "post-unlock sync failed: {e}");
         }
@@ -464,14 +448,10 @@ pub async fn unlock_all(
 
     // Handle providers that need a fresh individual prompt.
     for id in need_individual {
-        let fields = {
-            let b = state
-                .provider_by_id(&id)
-                .ok_or_else(|| anyhow!("provider '{id}' not found"))?;
-            provider_auth_fields(b.as_ref())
-        };
-        let _password =
-            auth_provider_with_tty_inner(&state, sink, &id, &fields, None, false).await?;
+        let provider = state
+            .provider_by_id(&id)
+            .ok_or_else(|| anyhow!("provider '{id}' not found"))?;
+        auth_provider_with_tty_inner(&state, sink, &provider, None, false, None).await?;
         if let Err(e) = state.try_sync_provider(&id).await {
             debug!(provider = %id, "post-unlock sync failed: {e}");
         }
@@ -528,14 +508,11 @@ pub async fn auth_provider_via(
     provider_id: &str,
     force: bool,
 ) -> Result<()> {
-    let fields = {
-        let b = state
-            .provider_by_id(provider_id)
-            .ok_or_else(|| anyhow!("provider '{provider_id}' not found"))?;
-        provider_auth_fields(b.as_ref())
-    };
-    let password =
-        auth_provider_with_tty_inner(&state, sink, provider_id, &fields, None, force).await?;
+    let provider = state
+        .provider_by_id(provider_id)
+        .ok_or_else(|| anyhow!("provider '{provider_id}' not found"))?;
+    let (password, _) =
+        auth_provider_with_tty_inner(&state, sink, &provider, None, force, None).await?;
     // auth_provider (called by auth_provider_with_tty_inner) already
     // called mark_provider_unlocked + touch_activity.
     // Sync immediately so on_sync_succeeded callbacks fire (e.g. SSH rebuild).
@@ -554,6 +531,95 @@ pub async fn auth_provider_via(
         });
     }
     Ok(())
+}
+
+pub(crate) async fn verify_linux_password(password: &str) -> Result<()> {
+    use std::process::Stdio;
+    use tokio::io::AsyncWriteExt;
+
+    let mut verifier = tokio::process::Command::new("/usr/lib/rosec/rosec-verify-login")
+        .env_clear()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|_| {
+            anyhow!("Cannot start the Linux password verifier. Install the rosec PAM components.")
+        })?;
+    let status = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        let mut input = verifier
+            .stdin
+            .take()
+            .ok_or_else(|| anyhow!("Missing PAM input pipe"))?;
+        input.write_all(password.as_bytes()).await?;
+        drop(input);
+        Ok::<_, anyhow::Error>(verifier.wait().await?)
+    })
+    .await
+    .map_err(|_| anyhow!("Linux password verification timed out"))??;
+    match status.code() {
+        Some(0) => Ok(()),
+        Some(2) => Err(anyhow!(
+            "Cannot use the rosec-enroll PAM service. Check the rosec PAM installation."
+        )),
+        _ => Err(anyhow!("Linux login password verification failed")),
+    }
+}
+
+pub(crate) async fn configure_login_password_with_tty(
+    state: Arc<ServiceState>,
+    tty_fd: RawFd,
+    cancel_fd: RawFd,
+    provider_id: &str,
+    label: String,
+    remove: Option<String>,
+) -> Result<String> {
+    let provider = state
+        .provider_by_id(provider_id)
+        .ok_or_else(|| anyhow!("provider '{provider_id}' not found"))?;
+    let capabilities = provider.capabilities();
+    if capabilities.contains(&Capability::KeyWrapping)
+        || !capabilities.contains(&Capability::LoginPassword)
+    {
+        return Err(anyhow!(
+            "provider '{provider_id}' does not support a host login-password slot"
+        ));
+    }
+    let sink = CredentialSink::tty(tty_fd, Some(cancel_fd));
+    let action = if remove.is_some() {
+        LoginPasswordSlotAction::Remove
+    } else {
+        LoginPasswordSlotAction::Enroll
+    };
+    let (_, authorization) =
+        auth_provider_with_tty_inner(&state, &sink, &provider, None, false, Some(action)).await?;
+    let authorization = authorization.ok_or_else(|| anyhow!("missing online authentication"))?;
+    if let Some(entry_id) = remove {
+        if !state.provider_is_current(provider_id, &provider) {
+            return Err(anyhow!("provider was replaced during authentication"));
+        }
+        provider
+            .remove_login_password(authorization, &entry_id)
+            .await?;
+        tokio::spawn(async move {
+            if let Err(error) = state.refresh_provider_inventory(&provider).await {
+                tracing::warn!(provider = provider.id(), %error, "post-auth cache rebuild failed");
+            }
+        });
+        return Ok(entry_id);
+    }
+    let password = sink
+        .prompt_field(&state, "Linux login password", "", "password")
+        .await?;
+    verify_linux_password(&password).await?;
+    if !state.provider_is_current(provider_id, &provider) {
+        return Err(anyhow!("provider was replaced during authentication"));
+    }
+    provider
+        .enroll_login_password(authorization, password, label)
+        .await
+        .map_err(Into::into)
 }
 
 /// Collect credentials from the TTY and authenticate `provider_id`.
@@ -576,34 +642,24 @@ pub async fn auth_provider_via(
 async fn auth_provider_with_tty_inner(
     state: &Arc<ServiceState>,
     sink: &CredentialSink,
-    provider_id: &str,
-    fields: &[TtyField],
+    provider: &Arc<dyn Provider>,
     prefill: Option<HashMap<String, Zeroizing<String>>>,
     force: bool,
-) -> Result<Zeroizing<String>> {
-    let (is_token_auth, needs_confirmation) = {
-        let b = state
-            .provider_by_id(provider_id)
-            .ok_or_else(|| anyhow!("provider '{provider_id}' not found"))?;
-        (
-            b.kind().ends_with("-sm"),
-            // Only check when we're going to collect the password ourselves
-            // (prefill = None, not a force-registration path).
-            prefill.is_none() && !force && b.needs_new_password_confirmation(),
-        )
-    };
+    slot_action: Option<LoginPasswordSlotAction>,
+) -> Result<(Zeroizing<String>, Option<u128>)> {
+    let provider_id = provider.id();
+    let fields = provider_auth_fields(provider.as_ref());
+    let is_token_auth = provider.kind().ends_with("-sm");
+    // Prefilled and force-registration flows already handle confirmation.
+    let needs_confirmation =
+        prefill.is_none() && !force && provider.needs_new_password_confirmation();
 
     // When force is set, verify the provider actually supports registration
     // before we collect any credentials.
-    if force {
-        let b = state
-            .provider_by_id(provider_id)
-            .ok_or_else(|| anyhow!("provider '{provider_id}' not found"))?;
-        if b.registration_info().is_none() {
-            return Err(anyhow!(
-                "provider '{provider_id}' does not support registration; --force is not applicable"
-            ));
-        }
+    if force && provider.registration_info().is_none() {
+        return Err(anyhow!(
+            "provider '{provider_id}' does not support registration; --force is not applicable"
+        ));
     }
 
     let mut cred_map: HashMap<String, Zeroizing<String>> = if let Some(existing) = prefill {
@@ -611,10 +667,7 @@ async fn auth_provider_with_tty_inner(
         existing
     } else {
         sink.notice("\n");
-        let b = state
-            .provider_by_id(provider_id)
-            .ok_or_else(|| anyhow!("provider '{provider_id}' not found"))?;
-        let name = b.name().to_string();
+        let name = provider.name();
         let verb = if is_token_auth {
             "Authenticating"
         } else {
@@ -627,7 +680,7 @@ async fn auth_provider_with_tty_inner(
         };
         sink.header(&format!("{title}\n"));
 
-        sink.collect(state, &title, fields).await?
+        sink.collect(state, &title, &fields).await?
     };
 
     // If the provider requires new-password confirmation (e.g. creating a new
@@ -661,10 +714,14 @@ async fn auth_provider_with_tty_inner(
     // Try to authenticate.  If the provider requires registration (SM token
     // setup, Bitwarden device registration), collect the extra fields and retry.
     // If the provider requires 2FA, collect the token and retry.
-    let auth_result: Option<Result<(), ProviderError>> = if force {
+    let auth_result: Option<Result<Option<u128>, ProviderError>> = if force {
         None // skip straight to registration
     } else {
-        Some(state.try_auth_provider(provider_id, cred_map.clone()).await)
+        Some(
+            state
+                .try_auth_provider_instance(provider, cred_map.clone(), slot_action)
+                .await,
+        )
     };
 
     let needs_registration = matches!(
@@ -677,7 +734,7 @@ async fn auth_provider_with_tty_inner(
         _ => None,
     };
 
-    if let Some(methods) = two_fa_methods {
+    let authorization = if let Some(methods) = two_fa_methods {
         // Text and six-digit TOTP prompts are supported.
         // FIDO2 / browser_redirect are deferred.
         let text_methods: Vec<_> = methods
@@ -751,15 +808,11 @@ async fn auth_provider_with_tty_inner(
         }
 
         state
-            .try_auth_provider(provider_id, cred_map.clone())
+            .try_auth_provider_instance(provider, cred_map.clone(), slot_action)
             .await
-            .map_err(|e| anyhow!("2FA authentication failed for '{provider_id}': {e}"))?;
+            .map_err(|e| anyhow!("2FA authentication failed for '{provider_id}': {e}"))?
     } else if needs_registration {
-        let b = state
-            .provider_by_id(provider_id)
-            .ok_or_else(|| anyhow!("provider '{provider_id}' not found"))?;
-
-        let reg_info = b.registration_info().ok_or_else(|| {
+        let reg_info = provider.registration_info().ok_or_else(|| {
             anyhow!("provider reported registration_required but has no registration_info")
         })?;
 
@@ -782,25 +835,29 @@ async fn auth_provider_with_tty_inner(
         let reg_extra = sink
             .collect(state, &format!("{provider_id} — registration"), &reg_fields)
             .await?;
+        for field in reg_info.fields.iter().filter(|field| field.required) {
+            if reg_extra.get(field.id).is_none_or(|value| value.is_empty()) {
+                return Err(anyhow!(
+                    "{} is required to register '{provider_id}'",
+                    field.label
+                ));
+            }
+        }
         cred_map.extend(reg_extra);
 
         state
-            .try_auth_provider(provider_id, cred_map.clone())
+            .try_auth_provider_instance(provider, cred_map.clone(), slot_action)
             .await
-            .map_err(|e| anyhow!("registration failed for '{provider_id}': {e}"))?;
+            .map_err(|e| anyhow!("registration failed for '{provider_id}': {e}"))?
     } else if let Some(result) = auth_result {
-        result.map_err(|e| anyhow!("auth failed for '{provider_id}': {e}"))?;
-    }
+        result.map_err(|e| anyhow!("auth failed for '{provider_id}': {e}"))?
+    } else {
+        None
+    };
 
     // Extract the password value for the caller before dropping cred_map.
-    let pw_field_id = {
-        let b = state
-            .provider_by_id(provider_id)
-            .ok_or_else(|| anyhow!("provider '{provider_id}' not found"))?;
-        b.password_field().id.to_string()
-    };
     let password = cred_map
-        .get(&pw_field_id)
+        .get(provider.password_field().id)
         .cloned()
         .unwrap_or_else(|| Zeroizing::new(String::new()));
 
@@ -812,7 +869,7 @@ async fn auth_provider_with_tty_inner(
         CredentialSink::Prompt { .. } => "prompt",
     };
     info!(provider = %provider_id, via, "provider authenticated");
-    Ok(password)
+    Ok((password, authorization))
 }
 
 /// Collect auth field descriptors for a provider into `TtyField` structs.

@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 
-use crate::{ProviderEntry, config_path, conn, load_config, render_provider_table};
+use crate::{config_path, conn, load_config, render_provider_table};
 
 pub async fn run() -> Result<()> {
     let ver = format!("{} ({})", env!("ROSEC_VERSION"), env!("ROSEC_GIT_SHA"));
@@ -43,7 +43,7 @@ pub async fn run() -> Result<()> {
     let cfg = load_config()?;
     let disabled: Vec<&rosec_core::config::ProviderEntry> =
         cfg.provider.iter().filter(|p| !p.enabled).collect();
-    let providers: Vec<ProviderEntry> = proxy.call("ProviderList", &()).await?;
+    let providers = crate::provider_status_entries(&proxy).await?;
 
     println!("Providers");
 

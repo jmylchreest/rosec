@@ -193,7 +193,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .nth(1)
                     .unwrap();
                 let current = mode.load(Ordering::SeqCst);
-                let (status, body) = if path == "/account/v4/personal-access-token/session" {
+                let (status, body) = if path == "/core/v4/auth" {
+                    assert!(text.starts_with("DELETE "));
+                    (200, json!({"Code":1000}))
+                } else if current == 10 {
+                    (403, json!({"Error":"synthetic permission denial"}))
+                } else if current == 11 {
+                    (503, json!({"Error":"synthetic outage"}))
+                } else if path == "/account/v4/personal-access-token/session" {
                     (
                         200,
                         if current == 8 {
@@ -202,15 +209,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             json!({"Session":{"SessionUID":"synthetic-uid","AccessToken":"synthetic-access","RefreshToken":"synthetic-refresh"}})
                         },
                     )
-                } else if path == "/core/v4/auth" {
-                    assert!(text.starts_with("DELETE "));
-                    (200, json!({"Code":1000}))
                 } else if current == 2 {
                     (401, json!({"Error":"synthetic revocation"}))
-                } else if current == 10 {
-                    (403, json!({"Error":"synthetic permission denial"}))
-                } else if current == 11 {
-                    (503, json!({"Error":"synthetic outage"}))
                 } else if path == "/auth/v4/refresh" {
                     assert_eq!(current, 9);
                     assert!(text.contains("synthetic-refresh"));
@@ -792,7 +792,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     if !live {
         mode.store(0, Ordering::SeqCst);
-        host_cache_probe(&api, &pat, &stop)?;
+        host_cache_probe(&api, &pat, &mode, &stop)?;
     }
     stop.store(true, Ordering::SeqCst);
     if let Some(server) = server {
@@ -813,6 +813,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 fn host_cache_probe(
     api: &str,
     pat: &str,
+    mode: &AtomicUsize,
     stop: &AtomicBool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use rosec_core::{Provider, UnlockInput};
@@ -824,7 +825,7 @@ fn host_cache_probe(
     }
     let wasm_path = std::env::var("PROTONPASS_WASM")?;
     let config = WasmProviderConfig {
-        id: "proton-fixture".into(),
+        id: "proton.fixture".into(),
         name: "Proton fixture".into(),
         kind: "protonpass".into(),
         wasm_bytes: Arc::new(std::fs::read(&wasm_path)?),
@@ -840,22 +841,145 @@ fn host_cache_probe(
         tls_mode_probe: rosec_core::config::TlsMode::Bundled,
         unlock_timeout_secs: 60,
     };
+    let root = directory.path().join("config.toml");
+    std::fs::write(
+        &root,
+        format!(
+            "[[provider]]\nid='proton.fixture'\nkind='protonpass'\n[provider.options]\napi_url='{api}'\n"
+        ),
+    )?;
+    let entry = &rosec_core::config_load::load(&root)?.config.provider[0];
+    let open = || WasmProvider::new_for_config(config.clone(), &root, entry);
+    let password = || UnlockInput::Password(Zeroizing::new("fixture-passphrase".into()));
+    let login = || Zeroizing::new("fixture-login".into());
+    use rosec_core::LoginPasswordSlotAction::Enroll;
     tokio::runtime::Runtime::new()?.block_on(async {
-        let provider = WasmProvider::new(config.clone())?;
-        provider
-            .unlock(UnlockInput::WithRegistration {
-                password: Zeroizing::new("fixture-passphrase".into()),
-                registration_fields: std::collections::HashMap::from([(
-                    "personal_access_token".into(),
-                    Zeroizing::new(pat.into()),
-                )]),
-            })
-            .await?;
+        let provider = open()?;
+        assert!(
+            provider
+                .capabilities()
+                .contains(&rosec_core::Capability::LoginPassword),
+            "scoped Proton enrollment is unavailable"
+        );
+        let register = |token: &str| UnlockInput::WithRegistration {
+            password: Zeroizing::new("fixture-passphrase".into()),
+            registration_fields: std::collections::HashMap::from([(
+                "personal_access_token".into(),
+                Zeroizing::new(token.into()),
+            )]),
+        };
+        // Simulate an upgrade from a host that stored the PAT under the provider ID.
+        let legacy = WasmProvider::new(config.clone())?;
+        legacy.unlock(register(pat)).await?;
+        legacy.lock().await?;
+        drop(legacy);
+        provider.unlock(password()).await?;
         let items = provider.list_items().await?;
         assert_eq!(items.len(), 1);
         provider.lock().await?;
+        let grant = provider
+            .authenticate_login_password_slot(password(), Enroll)
+            .await?;
+        provider
+            .enroll_login_password(grant, login(), "login".into())
+            .await?;
+        provider.lock().await?;
         drop(provider);
-        let provider = WasmProvider::new(config)?;
+        let provider = open()?;
+        provider.unlock_with_login_password(login()).await?;
+        provider.lock().await?;
+        let mut snapshots = Vec::new();
+        for entry in std::fs::read_dir(directory.path().join("rosec/scoped/cache"))? {
+            let path = entry?.path();
+            if path.extension().is_some_and(|ext| ext == "bin") {
+                snapshots.push(path);
+            }
+        }
+        let [snapshot] = snapshots.as_slice() else {
+            return Err("expected one encrypted vault snapshot".into());
+        };
+        let retired_snapshot = std::fs::read(snapshot)?;
+        let replacement = open()?;
+        let second_pat = format!(
+            "pst_{}::{}",
+            "f".repeat(64),
+            pat.split_once("::").unwrap().1
+        );
+        assert_ne!(pat, second_pat);
+        mode.store(10, Ordering::SeqCst);
+        assert!(matches!(
+            replacement.unlock(register(&second_pat)).await,
+            Err(rosec_core::ProviderError::AuthFailed)
+        ));
+        mode.store(11, Ordering::SeqCst);
+        assert!(matches!(
+            replacement.unlock(password()).await,
+            Err(rosec_core::ProviderError::Unavailable(_))
+        ));
+        mode.store(0, Ordering::SeqCst);
+        assert!(matches!(
+            replacement
+                .unlock(UnlockInput::Password("wrong".to_owned().into()))
+                .await,
+            Err(rosec_core::ProviderError::AuthFailed)
+        ));
+        replacement.unlock_with_login_password(login()).await?;
+        replacement.lock().await?;
+
+        mode.store(10, Ordering::SeqCst);
+        assert!(matches!(
+            replacement.unlock(password()).await,
+            Err(rosec_core::ProviderError::AuthFailed)
+        ));
+        mode.store(0, Ordering::SeqCst);
+        assert!(
+            open()?.unlock_with_login_password(login()).await.is_err(),
+            "PAM enrollment survived rejection of the stored PAT"
+        );
+        let grant = provider
+            .authenticate_login_password_slot(password(), Enroll)
+            .await?;
+        provider
+            .enroll_login_password(grant, login(), "restored".into())
+            .await?;
+        let stale = provider
+            .authenticate_login_password_slot(password(), Enroll)
+            .await?;
+        replacement.unlock(register(&second_pat)).await?;
+        assert!(
+            provider
+                .enroll_login_password(stale, login(), "stale".into())
+                .await
+                .is_err()
+        );
+        assert!(
+            provider.sync().await.is_err(),
+            "retired session synchronized the new registration"
+        );
+        drop(provider);
+        let provider = open()?;
+        assert!(provider.unlock_with_login_password(login()).await.is_err());
+        let saved_config = std::fs::read(&root)?;
+        rosec_wasm::enrollment::detach(&root, &config.id)?;
+        std::fs::write(&root, saved_config)?;
+        let provider = open()?;
+        assert!(
+            matches!(
+                provider.unlock(password()).await,
+                Err(rosec_core::ProviderError::RegistrationRequired)
+            ),
+            "reattaching the provider selected its retired legacy PAT"
+        );
+        provider.unlock(register(&second_pat)).await?;
+        let grant = provider
+            .authenticate_login_password_slot(password(), Enroll)
+            .await?;
+        provider
+            .enroll_login_password(grant, login(), "replacement".into())
+            .await?;
+        provider.lock().await?;
+        provider.unlock_with_login_password(login()).await?;
+        provider.lock().await?;
         assert!(
             provider
                 .unlock(UnlockInput::Password(Zeroizing::new("wrong".into())))
@@ -872,6 +996,11 @@ fn host_cache_probe(
         // the persisted snapshot, rather than use an in-memory guest session.
         stop.store(true, Ordering::SeqCst);
         tokio::time::sleep(Duration::from_millis(50)).await;
+        let current_snapshot = std::fs::read(snapshot)?;
+        std::fs::write(snapshot, retired_snapshot)?;
+        assert!(provider.unlock(password()).await.is_err());
+        assert!(provider.unlock_with_login_password(login()).await.is_err());
+        std::fs::write(snapshot, current_snapshot)?;
         assert!(
             provider
                 .unlock(UnlockInput::Password(Zeroizing::new("wrong".into())))
@@ -895,6 +1024,8 @@ fn host_cache_probe(
         );
         Ok::<(), Box<dyn std::error::Error>>(())
     })?;
-    println!("PASS: real host registration, restart, wrong password, offline fallback and lock");
+    println!(
+        "PASS: one-time PAT migration, restart, rejection of the stored PAT, replacement, stale grant/session rejection, snapshot rollback and offline unlock"
+    );
     Ok(())
 }

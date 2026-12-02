@@ -73,6 +73,33 @@ fn derive_key(password: &str, provider_id: &str, salt: &[u8]) -> Result<StorageK
     StorageKey::from_bytes(&key)
 }
 
+/// The random salt identifies this registration and changes on every replacement.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct RegisteredToken {
+    pub(crate) salt: [u8; 16],
+    encrypted: rosec_core::oauth::EncryptedFields,
+}
+
+impl RegisteredToken {
+    pub(crate) fn seal(scope: &str, password: &str, token: &str) -> Result<Self, String> {
+        if password.is_empty() || token.is_empty() || token.len() > 1024 {
+            return Err("Invalid registration credential".into());
+        }
+        let salt: [u8; 16] = rand::random();
+        let key = derive_key(password, scope, &salt)?;
+        let encrypted = credential::encrypt(&key, token.as_bytes())?;
+        Ok(Self { salt, encrypted })
+    }
+
+    pub(crate) fn open(&self, scope: &str, password: &str) -> Result<Zeroizing<String>, String> {
+        let key = derive_key(password, scope, &self.salt)?;
+        let plaintext = credential::decrypt(&key, &self.encrypted)?;
+        let token =
+            std::str::from_utf8(&plaintext).map_err(|_| "Invalid registration credential")?;
+        Ok(Zeroizing::new(token.to_owned()))
+    }
+}
+
 // Deserialize directly into guarded values so earlier fields are scrubbed if
 // a later field is malformed. Serde's errors must never echo plaintext values.
 #[derive(serde::Deserialize)]

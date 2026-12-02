@@ -1061,6 +1061,26 @@ pub(crate) fn fit_columns(cols: &mut [ColSpec], gap: usize, avail: usize) -> boo
     total(cols) <= avail
 }
 
+pub(crate) async fn provider_status_entries(
+    proxy: &zbus::Proxy<'_>,
+) -> Result<Vec<(ProviderEntry, String)>> {
+    match proxy
+        .call("ProviderListWithStatus", &())
+        .await
+        .map_err(zbus::fdo::Error::from)
+    {
+        Ok(entries) => Ok(entries),
+        Err(zbus::fdo::Error::UnknownMethod(_)) => {
+            let entries: Vec<ProviderEntry> = proxy.call("ProviderList", &()).await?;
+            Ok(entries
+                .into_iter()
+                .map(|entry| (entry, String::new()))
+                .collect())
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
 /// Render the shared provider table used by `provider list` and `status`.
 ///
 /// Builds one row per live provider plus one per disabled config entry, sizes
@@ -1070,7 +1090,7 @@ pub(crate) fn fit_columns(cols: &mut [ColSpec], gap: usize, avail: usize) -> boo
 /// experimental provider kind, so the caller can print the `*` footnote (and,
 /// for `provider list`, the CAPS legend) in its own order.
 pub(crate) fn render_provider_table(
-    providers: &[ProviderEntry],
+    providers: &[(ProviderEntry, String)],
     disabled: &[&rosec_core::config::ProviderEntry],
     is_experimental_kind: &dyn Fn(&str) -> bool,
     indent: &str,
@@ -1098,8 +1118,9 @@ pub(crate) fn render_provider_table(
     let mut rows: Vec<RowData> = providers
         .iter()
         .map(
-            |(id, name, kind, locked, cached, _, _, last_sync, capabilities)| {
+            |((id, name, kind, locked, cached, _, _, last_sync, capabilities), message)| {
                 let state = match (*locked, *cached) {
+                    _ if !message.is_empty() => message.to_owned(),
                     (true, _) => "locked".to_string(),
                     (false, true) => "unlocked (cached)".to_string(),
                     (false, false) => "unlocked".to_string(),
@@ -1220,7 +1241,7 @@ pub(crate) fn render_provider_table(
     println!("{indent}{}", "\u{2500}".repeat(sep_w));
 
     for row in &rows {
-        if has_sync_col {
+        if has_sync_col && !row.sync.is_empty() {
             println!(
                 "{indent}{:<id_w$}  {:<name_w$}  {:<kind_w$}  {:<caps_w$}  {:<state_w$}  {}",
                 trunc(&row.id, id_w),
@@ -1237,7 +1258,7 @@ pub(crate) fn render_provider_table(
                 trunc(&row.name, name_w),
                 trunc(&row.kind, kind_w),
                 trunc(&row.caps, caps_w),
-                trunc(&row.state, state_w),
+                row.state,
             );
         }
     }

@@ -5,7 +5,7 @@
 
 use std::path::PathBuf;
 
-use anyhow::{Result, bail};
+use anyhow::{Context as _, Result, bail};
 use sha2::{Digest, Sha256};
 
 use rosec_core::config_edit;
@@ -352,4 +352,61 @@ pub(super) async fn wait_for_daemon_reload(id: &str) -> Option<zbus::Proxy<'stat
         }
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     }
+}
+
+async fn configure_login_password(
+    connection: &zbus::Connection,
+    id: &str,
+    label: &str,
+    remove_entry: &str,
+) -> Result<String> {
+    let daemon =
+        rosec_pam::verified_daemon_proxy(connection.clone(), rosec_pam::system_identity::identify)
+            .await
+            .context("verify rosecd before opening the enrollment terminal")?;
+    let tty = crate::open_tty_owned_fd()?;
+    Ok(daemon
+        .call("ConfigureLoginPassword", &(id, tty, label, remove_entry))
+        .await?)
+}
+
+pub(super) enum PasswordManagement {
+    Native,
+    LoginPassword {
+        entries: Vec<(String, String)>,
+        snapshot_present: bool,
+    },
+}
+
+pub(super) async fn password_management(
+    id: &str,
+) -> Result<(zbus::Proxy<'static>, PasswordManagement)> {
+    let conn = crate::conn().await?;
+    let proxy = zbus::Proxy::new(
+        &conn,
+        "org.freedesktop.secrets",
+        "/org/rosec/Daemon",
+        "org.rosec.Daemon",
+    )
+    .await?;
+    let (route, entries, snapshot_present): rosec_core::PasswordManagementStatus =
+        match proxy.call("PasswordManagement", &(id,)).await {
+            Ok(status) => status,
+            Err(zbus::Error::FDO(error))
+                if matches!(error.as_ref(), zbus::fdo::Error::UnknownMethod(_)) =>
+            {
+                let proxy = password_proxy(id, rosec_core::Capability::KeyWrapping).await?;
+                return Ok((proxy, PasswordManagement::Native));
+            }
+            Err(error) => return Err(error.into()),
+        };
+    let management = match route.as_str() {
+        "native" => PasswordManagement::Native,
+        "login-password" => PasswordManagement::LoginPassword {
+            entries,
+            snapshot_present,
+        },
+        _ => bail!(rosec_core::Capability::KeyWrapping.unsupported_message(id)),
+    };
+    Ok((proxy, management))
 }
