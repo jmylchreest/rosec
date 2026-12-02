@@ -446,6 +446,77 @@ fn bitwarden_sync_enrollment_requires_fresh_primary_authentication() {
     });
 }
 
+#[test]
+#[ignore = "requires the compiled Bitwarden PM WASM guest; run in provider CI"]
+fn bitwarden_sync_primary_unlock_rechecks_owner_after_authentication() {
+    crate::cache::tests::with_tmp_home(|| {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let (login, sync) = fixture();
+            let mut steps = initial_steps(login, &sync);
+            let config = std::path::PathBuf::from(std::env::var_os("XDG_DATA_HOME").unwrap())
+                .join("fixture.toml");
+            steps.back_mut().unwrap().reply = Reply::JsonAfter(
+                200,
+                sync,
+                Box::new(move |port| {
+                    assert!(
+                        crate::enrollment::detach(&config, &fixture_provider_id(port))
+                            .unwrap()
+                            .is_some()
+                    );
+                }),
+            );
+            let server = Server::new(steps);
+            let provider = fixture_provider(&server, true);
+            assert!(
+                provider
+                    .unlock(UnlockInput::Password(PASSWORD.to_owned().into()))
+                    .await
+                    .is_err()
+            );
+            assert!(provider.status().await.unwrap().locked);
+        });
+    });
+}
+
+#[test]
+#[ignore = "requires the compiled Bitwarden PM WASM guest; run in provider CI"]
+fn bitwarden_sync_primary_offline_unlock_fails_after_detach() {
+    use std::future::{Future, poll_fn};
+    use std::task::Poll;
+
+    crate::cache::tests::with_tmp_home(|| {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let (login, sync) = fixture();
+            let server = Server::new(initial_steps(login, &sync));
+            let mut provider = fixture_provider(&server, true);
+            unlock(&provider).await;
+            provider.lock().await.unwrap();
+            provider.readiness_probes = vec![crate::protocol::ReadinessProbe::Tcp {
+                host: "unlisted.invalid".into(),
+                port: 443,
+                timeout_secs: 1,
+            }];
+            let attempt = provider.unlock(UnlockInput::Password(PASSWORD.to_owned().into()));
+            tokio::pin!(attempt);
+            poll_fn(|cx| {
+                assert!(attempt.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            let config = std::path::PathBuf::from(std::env::var_os("XDG_DATA_HOME").unwrap())
+                .join("fixture.toml");
+            assert!(
+                crate::enrollment::detach(&config, provider.id())
+                    .unwrap()
+                    .is_some()
+            );
+            assert!(attempt.await.is_err());
+            assert!(provider.status().await.unwrap().locked);
+        });
+    });
+}
+
 #[tokio::test]
 #[ignore = "requires the compiled Bitwarden PM WASM guest; run in provider CI"]
 async fn bitwarden_sync_online_unlock_resumes_after_lock() {
@@ -643,7 +714,7 @@ fn bitwarden_sync_remote_logout_fences_restore_before_waiting_for_cache() {
             let interrupted = provider
                 .slot_owner()
                 .unwrap()
-                .begin_session_check()
+                .begin_session_check(None)
                 .unwrap();
             let generation = provider.worker.generation();
             let machine = rosec_core::machine_key::load_or_create().unwrap();

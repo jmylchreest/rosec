@@ -125,7 +125,9 @@ Enter the local Proton provider passphrase so rosec can decrypt the registered P
 and authenticate with Proton. Then enter your Linux login password for PAM to
 verify. Subsequent Linux logins can open a fresh snapshot offline. To sync again,
 unlock the provider online with its local passphrase. On upgrade, the first online
-unlock imports the saved PAT and writes a registration-bound snapshot.
+unlock imports the saved PAT and writes a registration-bound snapshot. Once you
+have registered or migrated this provider, removing and re-adding it under the
+same ID requires entering a PAT again.
 
 ### Replace, renew or revoke a token
 
@@ -144,8 +146,9 @@ pass-cli personal-access-token delete --personal-access-token-id PAT_ID
 pass-cli logout
 ```
 
-You can also manage or delete tokens in Proton Pass web. Revocation stops future
-online access; it cannot erase data already cached on an offline machine. Disable
+You can also manage or delete tokens in Proton Pass web. When Proton rejects the
+currently registered token during online unlock or sync, rosec suspends PAM
+access to the snapshot. A machine that is offline cannot observe the rejection. Disable
 offline caching and remove the provider/local cache if that is your desired policy.
 An empty item list usually means no vault grant; a rejected token may be expired,
 revoked, or the wrong token type. A wrong local passphrase leaves the encrypted

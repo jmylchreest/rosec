@@ -40,6 +40,7 @@ const HOST_CALL_TIMEOUT: Duration = Duration::from_secs(185);
 #[derive(Default)]
 struct Control {
     generation: u64,
+    closing: bool,
     preserve_for_lock: bool,
     // A successful lock can hand off a session across guest recreation.
     resume_session: Option<ResumeSession>,
@@ -116,7 +117,9 @@ pub(crate) struct WasmWorker {
 
 impl Drop for WasmWorker {
     fn drop(&mut self) {
-        self.invalidate();
+        let mut control = self.control.lock().unwrap_or_else(|e| e.into_inner());
+        control.closing = true;
+        self.invalidate_locked(&mut control);
     }
 }
 
@@ -399,14 +402,14 @@ impl WasmWorker {
         .await
     }
 
-    pub(crate) async fn unlock(
+    pub(crate) async fn dispatch_unlock(
         &self,
         generation: u64,
         mut request: UnlockRequest,
         resume: bool,
-    ) -> Result<SimpleResponse, ProviderError> {
+    ) -> Result<Result<SimpleResponse, ProviderError>, ProviderError> {
         let control = Arc::clone(&self.control);
-        self.call_for_generation(generation, move |plugin| {
+        self.dispatch_for_generation(generation, move |plugin| {
             {
                 let mut c = control.lock().unwrap_or_else(|e| e.into_inner());
                 if c.generation != generation {
@@ -700,6 +703,9 @@ fn main_loop(
 
         let (current, preserve) = {
             let mut c = control.lock().unwrap_or_else(|e| e.into_inner());
+            if c.closing {
+                return;
+            }
             let preserve = c.preserve_for_lock;
             c.preserve_for_lock = false;
             (c.generation, preserve)
@@ -721,6 +727,7 @@ fn main_loop(
                 let mut needs_recreate = false;
                 run_call(&mut plugin, call, &mut needs_recreate, label);
                 if needs_recreate
+                    && !control.lock().unwrap_or_else(|e| e.into_inner()).closing
                     && recreate_in_place(&mut plugin, &mut watch_rx, guest, config, label).is_err()
                 {
                     return;
@@ -1262,11 +1269,12 @@ mod tests {
                 let rotated_wrapper = std::fs::read(&wrapper).unwrap();
                 std::fs::write(&wrapper, &original_wrapper).unwrap();
                 let recovered = crate::enrollment::fixture_provider(no_auth.clone());
+                assert!(recovered.login_password_slot().unwrap().is_none());
                 assert!(matches!(
                     recovered
                         .unlock_with_login_password("login".to_owned().into())
                         .await,
-                    Err(ProviderError::Unavailable(_))
+                    Err(ProviderError::NotFound)
                 ));
                 std::fs::write(&wrapper, &rotated_wrapper).unwrap();
                 drop(reopened);

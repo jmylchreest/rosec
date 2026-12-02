@@ -835,6 +835,14 @@ async fn auth_provider_with_tty_inner(
         let reg_extra = sink
             .collect(state, &format!("{provider_id} — registration"), &reg_fields)
             .await?;
+        for field in reg_info.fields.iter().filter(|field| field.required) {
+            if reg_extra.get(field.id).is_none_or(|value| value.is_empty()) {
+                return Err(anyhow!(
+                    "{} is required to register '{provider_id}'",
+                    field.label
+                ));
+            }
+        }
         cred_map.extend(reg_extra);
 
         state

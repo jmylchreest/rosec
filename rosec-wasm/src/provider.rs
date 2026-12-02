@@ -386,6 +386,28 @@ impl WasmProvider {
         )))
     }
 
+    fn unlock_owner_guard(
+        &self,
+        revision: Option<u64>,
+        slot_tag: Option<[u8; 32]>,
+    ) -> Result<Option<std::fs::File>, ProviderError> {
+        let Some(owner) = &self.enrollment else {
+            return self
+                .degraded_enrollment
+                .as_ref()
+                .map(|receipt| receipt.current_guard())
+                .transpose();
+        };
+        let guard = owner.current_guard()?;
+        if let Some(revision) = revision {
+            owner.check_revision(revision)?;
+        }
+        if let Some(tag) = slot_tag {
+            self.require_active_login_slot(tag)?;
+        }
+        Ok(Some(guard))
+    }
+
     async fn unlock_from_cache(
         &self,
         generation: u64,
@@ -395,6 +417,14 @@ impl WasmProvider {
 
         self.worker.check_generation(generation)?;
         let (key, version) = local_key.unzip();
+        let revision = match version {
+            Some(slot) => Some(slot.revision),
+            None => self
+                .enrollment
+                .as_ref()
+                .map(|owner| owner.revision())
+                .transpose()?,
+        };
         if self.token_registration().is_some() {
             self.registration_session
                 .lock()
@@ -424,15 +454,8 @@ impl WasmProvider {
             (request, cache_time)
         };
 
-        let owner_guard = if let Some(SlotVersion { revision, tag }) = version {
-            let owner = self.slot_owner()?;
-            let guard = owner.current_guard()?;
-            owner.check_revision(revision)?;
-            self.require_active_login_slot(tag)?;
-            Some(guard)
-        } else {
-            None
-        };
+        let tag = version.map(|v| v.tag);
+        let owner_guard = self.unlock_owner_guard(revision, tag)?;
         let resp: SimpleResponse = self
             .worker
             .call_for_generation(generation, move |plugin| {
@@ -466,17 +489,10 @@ impl WasmProvider {
             Ok(())
         };
         let result = self.worker.commit_for_generation(generation, || {
-            if let Some(SlotVersion { revision, tag }) = version {
-                self.with_current_slot(|| {
-                    self.slot_owner()?.check_revision(revision)?;
-                    self.require_active_login_slot(tag)?;
-                    publish()
-                })
-            } else {
-                publish()
-            }
+            let _owner = self.unlock_owner_guard(revision, tag)?;
+            publish()
         });
-        if version.is_some() && result.is_err() {
+        if result.is_err() {
             self.worker.invalidate();
         }
         result
@@ -819,9 +835,7 @@ impl WasmProvider {
     fn read_login_slot(
         &self,
     ) -> Result<Option<crate::cache::login_slot::LoginSlot>, ProviderError> {
-        self.with_current_slot(|| {
-            crate::cache::login_slot::load(self.storage_id(), &self.active_login_binding()?)
-        })
+        self.slot_owner()?.login_slot(&self.active_login_binding()?)
     }
 
     pub(crate) fn cache_id(&self) -> &str {
@@ -839,16 +853,6 @@ impl WasmProvider {
         self.enrollment
             .as_ref()
             .map_or(&self.config.id, |e| e.storage_id.as_str())
-    }
-
-    fn with_current_slot<T>(
-        &self,
-        f: impl FnOnce() -> Result<T, ProviderError>,
-    ) -> Result<T, ProviderError> {
-        self.enrollment
-            .as_ref()
-            .ok_or(ProviderError::NotSupported)?
-            .with_current(f)
     }
 
     fn slot_owner(&self) -> Result<&crate::enrollment::Enrollment, ProviderError> {
@@ -1031,7 +1035,8 @@ impl WasmProvider {
         let mut revision = self
             .enrollment
             .as_ref()
-            .and_then(|owner| owner.revision().ok());
+            .map(|owner| owner.revision())
+            .transpose()?;
         let mut authenticated_revision = slot.map(|(_, revision)| revision).or(revision.as_mut());
         let (confirmed_at, registration) = if let Some((owner, field)) = token_registration {
             let expected = authenticated_revision
@@ -1058,20 +1063,18 @@ impl WasmProvider {
                 Err(error) => return Err(error),
             }
         };
-        self.cached
-            .store(false, std::sync::atomic::Ordering::Relaxed);
-        if let Ok(mut last_sync) = self.last_sync_time.lock() {
-            *last_sync = Some(confirmed_at.into());
-        }
-
         if offline_cache {
             self.derive_and_store_cache_key(password, generation, registration)
                 .await;
             let exported = if slot_action == Some(LoginPasswordSlotAction::Remove) {
                 None
             } else {
-                self.try_export_cache(generation, confirmed_at, authenticated_revision)
-                    .await
+                self.try_export_cache(
+                    generation,
+                    confirmed_at,
+                    authenticated_revision.as_deref_mut(),
+                )
+                .await
             };
             if slot_action == Some(LoginPasswordSlotAction::Enroll) && exported.is_none() {
                 if let Err(error) = self.lock().await {
@@ -1089,15 +1092,61 @@ impl WasmProvider {
             }
         }
 
-        self.worker.check_generation(generation)?;
-        self.start_notifications();
-        guard.done = true;
-        self.fire_callback(|callbacks| {
-            if let Some(callback) = &callbacks.on_unlocked {
-                callback();
+        self.worker.commit_for_generation(generation, || {
+            let _owner =
+                self.unlock_owner_guard(authenticated_revision.as_deref().copied(), None)?;
+            self.cached
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+            if let Ok(mut last_sync) = self.last_sync_time.lock() {
+                *last_sync = Some(confirmed_at.into());
             }
-        });
+            self.start_notifications();
+            self.fire_callback(|callbacks| {
+                if let Some(callback) = &callbacks.on_unlocked {
+                    callback();
+                }
+            });
+            Ok(())
+        })?;
+        guard.done = true;
         Ok(())
+    }
+
+    /// The caller holds the account sync guard. Only a check of the current
+    /// credential can revoke enrollment; cancellation after dispatch stays fenced.
+    async fn check_remote_session(
+        &self,
+        revision: Option<&mut u64>,
+        dispatch: impl std::future::Future<
+            Output = Result<Result<SimpleResponse, ProviderError>, ProviderError>,
+        >,
+    ) -> Result<SimpleResponse, ProviderError> {
+        let check = self
+            .enrollment
+            .as_ref()
+            .map(|owner| {
+                owner
+                    .begin_session_check(revision)
+                    .map(|check| (owner, check))
+            })
+            .transpose()?;
+        let result = match dispatch.await {
+            Ok(Ok(response)) => Ok(response),
+            Err(error) | Ok(Err(error @ ProviderError::NotSupported)) => Err(error),
+            Ok(Err(uncertain)) => return Err(uncertain),
+        };
+        if (self.enrollment.is_some() || self.degraded_enrollment.is_some())
+            && result
+                .as_ref()
+                .is_ok_and(|r| !r.ok && matches!(r.error_kind, Some(ErrorKind::AuthFailed)))
+        {
+            if let Some(revision) = self.suspend_login_slot()? {
+                self.clean_revoked_slot(revision);
+            }
+        } else if let Some((owner, check)) = check {
+            owner.finish_session_check(check)?;
+        }
+        result
     }
 
     async fn authenticate_registered_token(
@@ -1136,7 +1185,9 @@ impl WasmProvider {
                 (token, Some(salt))
             }
             (None, None) => {
-                // Migrate the existing encrypted registration only after Proton accepts its PAT.
+                if !owner.legacy_import_allowed()? {
+                    return Err(ProviderError::RegistrationRequired);
+                }
                 let legacy = self.config.id.clone();
                 let pass = password.clone();
                 let token =
@@ -1156,7 +1207,12 @@ impl WasmProvider {
             resume_session: None,
             auth_state_b64: None,
         };
-        let response = self.worker.unlock(generation, request, false).await?;
+        let dispatch = self.worker.dispatch_unlock(generation, request, false);
+        let response = if existing_salt.is_some() {
+            self.check_remote_session(Some(revision), dispatch).await?
+        } else {
+            dispatch.await??
+        };
         if !response.ok {
             return Err(map_guest_error(response.error, response.error_kind));
         }
@@ -1205,8 +1261,8 @@ impl WasmProvider {
         };
         let mut response = self
             .worker
-            .unlock(generation, request, slot_action.is_none())
-            .await?;
+            .dispatch_unlock(generation, request, slot_action.is_none())
+            .await??;
         if !response.ok
             && !has_registration
             && matches!(response.error_kind, Some(ErrorKind::RegistrationRequired))
@@ -1291,8 +1347,8 @@ impl WasmProvider {
             auth_fields: None,
         };
         self.worker
-            .unlock(generation, request, false)
-            .await
+            .dispatch_unlock(generation, request, false)
+            .await?
             .map(Some)
     }
 }
@@ -1661,54 +1717,13 @@ impl Provider for WasmProvider {
                 ));
             }
         }
-        let check = self
-            .enrollment
-            .as_ref()
-            .map(|owner| owner.begin_session_check().map(|check| (owner, check)))
-            .transpose()?;
-        // Probe + call in a single worker round-trip; NotSupported is
-        // signalled by the inner `Ok(None)`.
-        let response = self
-            .worker
-            .dispatch_for_generation(generation, |plugin| {
-                if !plugin.function_exists("sync") {
-                    return (
-                        Ok::<Option<SimpleResponse>, ProviderError>(None),
-                        CallOutcome::Clean,
-                    );
-                }
-                let (result, outcome) = call_guest_json_no_input::<SimpleResponse>(plugin, "sync");
-                (result.map(Some), outcome)
-            })
-            .await;
-        let resp = match response {
-            Ok(response) => response?,
-            Err(error) => {
-                if let Some((owner, check)) = check
-                    && let Err(cleanup) = owner.finish_session_check(check)
-                {
-                    warn!(provider = %self.config.id, %cleanup, "could not finish unstarted session check");
-                }
-                return Err(error);
+        let dispatch = self.worker.dispatch_for_generation(generation, |plugin| {
+            if !plugin.function_exists("sync") {
+                return (Err(ProviderError::NotSupported), CallOutcome::Clean);
             }
-        };
-        let rejected = resp
-            .as_ref()
-            .is_some_and(|resp| matches!(resp.error_kind, Some(ErrorKind::AuthFailed)));
-        if rejected && (self.enrollment.is_some() || self.degraded_enrollment.is_some()) {
-            match self.suspend_login_slot() {
-                Ok(Some(revision)) => self.clean_revoked_slot(revision),
-                Ok(None) => (),
-                Err(error) => {
-                    warn!(provider = %self.config.id, %error, "could not persist login slot revocation")
-                }
-            }
-        } else if let Some((owner, check)) = check
-            && let Err(error) = owner.finish_session_check(check)
-        {
-            warn!(provider = %self.config.id, %error, "could not finish local unlock session check");
-        }
-        let resp = resp.ok_or(ProviderError::NotSupported)?;
+            call_guest_json_no_input::<SimpleResponse>(plugin, "sync")
+        });
+        let resp = self.check_remote_session(None, dispatch).await?;
         if resp.ok {
             // Sync succeeded — data confirmed live.
             let confirmed_at = SystemTime::now();
