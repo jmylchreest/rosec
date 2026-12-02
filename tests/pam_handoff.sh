@@ -109,7 +109,12 @@ provider_status() {
         jq -er --arg id "${1:-pam-test}" '.data[0][] | select(.[0] == $id) | {locked: .[3], cached: .[4]}'
 }
 wait_locked() {
-    for ((i=0; i<150; i++)); do
+    local deadline=$((SECONDS + ${3:-20}))
+    while (( SECONDS < deadline )); do
+        if ! kill -0 "$daemon" 2>/dev/null; then
+            echo "Daemon exited while waiting for provider ${2:-pam-test}" >&2
+            return 1
+        fi
         if [[ $(provider_status "${2:-pam-test}" 2>/dev/null | jq -r .locked) == "$1" ]]; then return 0; fi
         sleep 0.1
     done
@@ -238,7 +243,8 @@ start_cached() {
     prlimit --as=4294967296:4294967296 -- setpriv --reuid=1000 --regid=1000 --groups=1001 /opt/rosec/bin/rosecd \
         --config /tmp/cached.toml --socket "$XDG_RUNTIME_DIR/bus" >> /tmp/rosecd.log 2>&1 &
     daemon=$!
-    wait_locked true cached
+    # A cold WASM compile on a hosted runner can outlast ordinary state transitions.
+    wait_locked true cached 120
 }
 start_cached
 as_user timeout 90 python3 /tmp/cli_enrollment.py
