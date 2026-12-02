@@ -1,0 +1,20 @@
+{
+  "login": {
+    "access_token": "initial-access",
+    "refresh_token": "initial-refresh",
+    "key": "2.BwcHBwcHBwcHBwcHBwcHBw==|UUjjRzBtQjr3+h+bTl3PR7nqJT5vGMZITYHv8rtCtFsQ0FNzGmR/4bWKA9N7eRtJ/G9FzS6hi9qR1nfdZAyEeTZ1H0OSVzjkWZ9Y5lT55oA=|HTRQEZq64U3y3jqM1bUrVwm1cwxtSn+KKOYX/JLNx+E="
+  },
+  "sync": {
+    "profile": {},
+    "ciphers": [
+      {
+        "id": "fixture-item",
+        "type": 1,
+        "name": "2.BwcHBwcHBwcHBwcHBwcHBw==|DsllXDLWNagsA/IDpjciHg==|xl6P/mZKgyrF0f3W6RY5hLt9tW1dRxyU7kJZ1GkEd20=",
+        "login": {
+          "password": "2.BwcHBwcHBwcHBwcHBwcHBw==|sGnodMx34ynMSZuJClAhYQ==|xC3ybzqENXtu7QfXGU4EmBgnF04zo/REm5X95jtwdrk="
+        }
+      }
+    ]
+  }
+}

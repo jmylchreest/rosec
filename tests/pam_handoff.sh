@@ -1,22 +1,39 @@
 #!/usr/bin/env bash
 # Run as root (or namespace root with a second mapped UID). Arguments are
-# a directory containing the built Rust binaries and the repository root.
+# the host binary directory and repository root. Build the release Bitwarden
+# guest for wasm32-wasip1 in rosec-bitwarden-pm/target first.
 set -euo pipefail
 if [[ ${1:-} != --inside ]]; then
     binaries=$(realpath "${1:?directory containing rosecd, rosec and rosec-pam-unlock}")
     repo=$(realpath "${2:-.}")
+    # Supply our verifier at its installed path without writing into the host /usr.
+    libdir=$(mktemp -d)
+    trap 'rm -rf -- "$libdir"' EXIT
+    mkdir "$libdir/.system" "$libdir/rosec"
+    chmod 755 "$libdir"
+    libraries=()
+    for path in /usr/lib/*; do
+        [[ ${path##*/} == rosec ]] || libraries+=(".system/${path##*/}")
+    done
+    ln -st "$libdir" -- "${libraries[@]}"
+    guest=rosec_bitwarden_pm.wasm
     # Expose read-only system tools and test inputs. The fixture gets its own
     # root, passwd database, /run, PAM configuration, buses and process tree.
-    exec bwrap --die-with-parent --unshare-pid --unshare-net --unshare-ipc \
+    bwrap --die-with-parent --unshare-pid --unshare-net --unshare-ipc \
         --cap-add ALL --ro-bind /usr /usr --symlink usr/lib /lib \
         --symlink usr/lib64 /lib64 --symlink usr/bin /bin --symlink usr/sbin /sbin \
+        --ro-bind "$libdir" /usr/lib --ro-bind /usr/lib /usr/lib/.system --tmpfs /usr/lib/rosec \
         --dev /dev --proc /proc --tmpfs /tmp --tmpfs /run --dir /etc --dir /opt \
         --ro-bind-try /etc/alternatives /etc/alternatives \
         --ro-bind "$repo/contrib/pam" /src/pam \
+        --ro-bind "$repo/tests/support" /src/support \
+        --ro-bind "$repo/rosec-bitwarden-pm/target/wasm32-wasip1/release/$guest" "/src/providers/$guest" \
+        --ro-bind "$repo/rosec-bitwarden-pm/$guest.policy.toml" "/src/providers/$guest.policy.toml" \
         --ro-bind "$repo/tests/pam_handoff.sh" /src/test.sh \
         --ro-bind "$binaries/rosecd" /build/rosecd --ro-bind "$binaries/rosec" /build/rosec \
         --ro-bind "$binaries/rosec-pam-unlock" /build/rosec-pam-unlock \
         --chdir /tmp bash /src/test.sh --inside
+    exit
 fi
 
 # The --inside phase may only write to the disposable root above.
@@ -32,6 +49,7 @@ helper=/opt/rosec/lib/rosec/rosec-pam-unlock
 install -m755 /build/rosec-pam-unlock "$helper"
 cp -r /src/pam /tmp/pam
 make -B -C /tmp/pam ROSEC_PAM_UNLOCK_PATH="$helper" pam_rosec.so pam_mock_auth.so rosec-verify-login
+install -Dm755 /tmp/pam/rosec-verify-login /usr/lib/rosec/rosec-verify-login
 cat > /etc/pam.d/rosec-test <<'PAM'
 auth required /tmp/pam/pam_mock_auth.so
 auth required /tmp/pam/pam_rosec.so
@@ -85,14 +103,14 @@ TOML
 setpriv --reuid=1000 --regid=1000 --clear-groups /opt/rosec/bin/rosecd --config /tmp/rosec.toml --socket "$XDG_RUNTIME_DIR/bus" > /tmp/rosecd.log 2>&1 &
 daemon=$!
 trap 'if (( $? )); then cat /tmp/rosecd.log >&2; fi' EXIT
-locked() {
+provider_status() {
     as_user busctl --auto-start=no --address="$DBUS_SESSION_BUS_ADDRESS" --json=short call \
         org.freedesktop.secrets /org/rosec/Daemon org.rosec.Daemon ProviderList |
-        jq -er '.data[0][] | select(.[0] == "pam-test") | .[3] | tostring'
+        jq -er --arg id "${1:-pam-test}" '.data[0][] | select(.[0] == $id) | {locked: .[3], cached: .[4]}'
 }
 wait_locked() {
     for ((i=0; i<150; i++)); do
-        if [[ $(locked 2>/dev/null) == "$1" ]]; then return 0; fi
+        if [[ $(provider_status "${2:-pam-test}" 2>/dev/null | jq -r .locked) == "$1" ]]; then return 0; fi
         sleep 0.1
     done
     echo "Timed out waiting for provider locked=$1" >&2
@@ -190,3 +208,53 @@ printf 'rotated-password\n' | as_user "$helper" || result=$?
 [[ $result == 25 ]]
 wait_locked true
 echo 'PASS: changed installed executable leaves the vault locked'
+
+# Use a fresh daemon with only the cached provider.
+kill "$daemon"
+wait "$daemon" || true
+ip link set lo up
+as_user mkdir -p "$XDG_DATA_HOME/rosec/providers"
+install -m644 -o1000 /src/providers/* "$XDG_DATA_HOME/rosec/providers/"
+install -m644 /src/support/{cli_enrollment.py,bitwarden-enrollment.json} /tmp/
+cat > /tmp/cached.toml <<'TOML'
+[service]
+wasm_verify = "disabled"
+ssh_fuse = false
+totp_fuse = false
+fido2 = false
+
+[[provider]]
+id = "cached"
+kind = "bitwarden-pm"
+offline_cache = true
+allowed_hosts = ["127.0.0.1", "http://127.0.0.1:18743"]
+[provider.options]
+email = "sync@example.invalid"
+base_url = "http://127.0.0.1:18743"
+device_id = "00000000-0000-0000-0000-000000000001"
+TOML
+start_cached() {
+    setpriv --reuid=1000 --regid=1000 --groups=1001 /opt/rosec/bin/rosecd \
+        --config /tmp/cached.toml --socket "$XDG_RUNTIME_DIR/bus" >> /tmp/rosecd.log 2>&1 &
+    daemon=$!
+    wait_locked true cached
+}
+start_cached
+as_user timeout 90 python3 /tmp/cli_enrollment.py
+
+# The upstream fixture has exited. Discard the online session and unlock from disk.
+kill "$daemon"
+wait "$daemon" || true
+start_cached
+pam_transaction 25 login wrong-password
+wait_locked true cached
+read_cached_secret() { as_user /opt/rosec/bin/rosec get --no-unlock 'name=Fixture login'; }
+if read_cached_secret >/dev/null 2>&1; then
+    echo 'Fixture secret was readable while the provider was locked' >&2
+    exit 1
+fi
+pam_transaction 0 login fixture-login
+wait_locked false cached
+provider_status cached | jq -e '.cached' >/dev/null
+[[ $(read_cached_secret) == fixture-secret ]]
+echo 'PASS: CLI-enrolled Linux password unlocked the persisted cache and recovered the fixture secret offline'

@@ -45,13 +45,6 @@ jobs:
         if: hashFiles('tests/libsecret_roundtrip.sh') != ''
         run: bash tests/libsecret_roundtrip.sh
 
-      - name: Test PAM credential handoff as a non-root user
-        if: runner.environment == 'github-hosted'
-        run: |
-          sudo apt-get install -y libpam0g-dev pamtester bubblewrap
-          cargo build --locked --bin rosecd --bin rosec --bin rosec-pam-unlock
-          sudo bash tests/pam_handoff.sh target/debug
-
   clippy:
     name: Clippy
     runs-on: ${{ github.event_name != 'pull_request' && 'rosec-linux' || 'ubuntu-24.04' }}

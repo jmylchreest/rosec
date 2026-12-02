@@ -1,0 +1,88 @@
+"""Drive the installed enrollment CLI against the disposable Bitwarden endpoint."""
+import base64
+import errno
+import hashlib
+import json
+import os
+import pty
+import termios
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs
+
+
+fixture = json.loads(Path(__file__).with_name("bitwarden-enrollment.json").read_text())
+
+
+email = b"sync@example.invalid"
+master_password = b"fixture-password"
+master_key = hashlib.pbkdf2_hmac("sha256", master_password, email, 1)
+password_hash = base64.b64encode(hashlib.pbkdf2_hmac("sha256", master_key, master_password, 1))
+
+
+class Bitwarden(BaseHTTPRequestHandler):
+    def reply(self, data):
+        body = json.dumps(data).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        if self.path == "/api/alive":
+            self.reply("alive")
+        elif self.path == "/api/sync":
+            self.reply(fixture["sync"])
+        else:
+            self.send_error(404)
+
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        if self.path == "/identity/accounts/prelogin":
+            self.reply({"kdf": 0, "kdfIterations": 1})
+        elif self.path == "/identity/connect/token":
+            fields = parse_qs(body)
+            if (fields.get(b"grant_type") == [b"password"]
+                    and fields.get(b"username") == [email]
+                    and fields.get(b"password") == [password_hash]):
+                self.reply(fixture["login"])
+            else:
+                self.send_error(401)
+        else:
+            self.send_error(404)
+
+
+def answer(terminal, prompt, password):
+    output = b""
+    while prompt not in output:
+        try:
+            output += os.read(terminal, 4096)
+        except OSError as error:
+            if error.errno != errno.EIO:
+                raise
+            raise RuntimeError(f"CLI exited waiting for {prompt!r}: {output!r}") from error
+    # read_hidden flushes queued input when it disables echo.
+    while termios.tcgetattr(terminal)[3] & termios.ECHO:
+        time.sleep(0.01)
+    os.write(terminal, password + b"\n")
+
+
+with HTTPServer(("127.0.0.1", 18743), Bitwarden) as server:
+    pid, terminal = pty.fork()
+    if pid == 0:
+        os.execv("/opt/rosec/bin/rosec", [
+            "rosec", "provider", "cached", "password", "add", "--login-password",
+        ])
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        answer(terminal, b"Master Password", master_password)
+        answer(terminal, b"Linux login password", b"fixture-login")
+        _, status = os.waitpid(pid, 0)
+        if os.waitstatus_to_exitcode(status) != 0:
+            raise RuntimeError(f"Enrollment failed: {os.read(terminal, 4096)!r}")
+    finally:
+        os.close(terminal)
+        server.shutdown()

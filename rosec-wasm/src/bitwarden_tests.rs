@@ -56,6 +56,16 @@ fn fixture() -> (Value, Value) {
     (login, sync)
 }
 
+#[test]
+fn cli_enrollment_fixture_matches_bitwarden_responses() {
+    let (login, sync) = fixture();
+    let responses: Value = serde_json::from_str(include_str!(
+        "../../tests/support/bitwarden-enrollment.json"
+    ))
+    .unwrap();
+    assert_eq!(responses, json!({ "login": login, "sync": sync }));
+}
+
 enum Reply {
     Json(u16, Value),
     JsonAfter(u16, Value, Box<dyn FnOnce(u16) + Send>),
