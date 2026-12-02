@@ -234,7 +234,8 @@ base_url = "http://127.0.0.1:18743"
 device_id = "00000000-0000-0000-0000-000000000001"
 TOML
 start_cached() {
-    setpriv --reuid=1000 --regid=1000 --groups=1001 /opt/rosec/bin/rosecd \
+    # Exercise discovery and offline unlock with less address space than Wasmtime's default reservation.
+    prlimit --as=4294967296:4294967296 -- setpriv --reuid=1000 --regid=1000 --groups=1001 /opt/rosec/bin/rosecd \
         --config /tmp/cached.toml --socket "$XDG_RUNTIME_DIR/bus" >> /tmp/rosecd.log 2>&1 &
     daemon=$!
     wait_locked true cached
