@@ -76,8 +76,9 @@ linear-memory growth. Native host buffers and other providers also contribute
 to the daemon's overall memory use.
 
 Vaults with large inline assets may need extra memory during decoding or sync.
-When the runtime reports an exhausted budget, the call fails and the worker
-recreates the guest. A failed sync leaves the previous offline snapshot and
+The daemon logs the configured budget at DEBUG. When the runtime reports
+exhaustion, the daemon logs the operation at ERROR with the provider ID and
+configured budget. The call fails and the worker recreates the guest. A failed sync leaves the previous offline snapshot and
 its confirmation time intact. The user may need to unlock the fresh guest.
 HTTP response and persisted cache size limits apply independently.
 

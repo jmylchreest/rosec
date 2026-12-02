@@ -1749,9 +1749,11 @@ fn dispatch_and_deserialize<O: DeserializeOwned>(
         Ok(b) => b,
         Err(error) => {
             let message = if error.root_cause().to_string() == "oom" {
-                format!(
-                    "WASM call to {func} ran out of guest memory; check wasm_memory_limit_mib for this provider"
-                )
+                let message = format!(
+                    "WASM call to {func} ran out of guest memory. Check wasm_memory_limit_mib for this provider."
+                );
+                tracing::error!(operation = func, %message);
+                message
             } else {
                 format!("WASM call to {func} failed")
             };

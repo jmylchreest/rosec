@@ -474,6 +474,14 @@ fn worker_thread_main(
     control: Arc<Mutex<Control>>,
     wake_rx: cb::Receiver<()>,
 ) {
+    let _span = tracing::error_span!(
+        "wasm_provider",
+        provider = %config.id,
+        wasm_memory_limit_mib = config.wasm_memory_limit_mib.mib(),
+    )
+    .entered();
+    tracing::debug!("configured guest linear-memory budget");
+
     // 1. Apply per-provider Landlock under BestEffort. Failure logs but
     // does not abort init — Landlock is defence-in-depth, not the primary
     // gate (wasmtime sandboxing + userspace policy enforcement remain).

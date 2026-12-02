@@ -377,6 +377,10 @@ impl TryFrom<u32> for WasmMemoryLimitMiB {
 }
 
 impl WasmMemoryLimitMiB {
+    pub fn mib(self) -> u32 {
+        self.0
+    }
+
     pub fn pages(self) -> u32 {
         self.0 * 16 // 64 KiB per WASM page
     }
