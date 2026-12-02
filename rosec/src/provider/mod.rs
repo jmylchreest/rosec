@@ -379,17 +379,34 @@ pub(super) enum PasswordManagement {
 }
 
 pub(super) async fn password_management(
-    proxy: &zbus::Proxy<'_>,
     id: &str,
-) -> anyhow::Result<PasswordManagement> {
+) -> Result<(zbus::Proxy<'static>, PasswordManagement)> {
+    let conn = crate::conn().await?;
+    let proxy = zbus::Proxy::new(
+        &conn,
+        "org.freedesktop.secrets",
+        "/org/rosec/Daemon",
+        "org.rosec.Daemon",
+    )
+    .await?;
     let (route, entries, snapshot_present): rosec_core::PasswordManagementStatus =
-        proxy.call("PasswordManagement", &(id,)).await?;
-    match route.as_str() {
-        "native" => Ok(PasswordManagement::Native),
-        "login-password" => Ok(PasswordManagement::LoginPassword {
+        match proxy.call("PasswordManagement", &(id,)).await {
+            Ok(status) => status,
+            Err(zbus::Error::FDO(error))
+                if matches!(error.as_ref(), zbus::fdo::Error::UnknownMethod(_)) =>
+            {
+                let proxy = password_proxy(id, rosec_core::Capability::KeyWrapping).await?;
+                return Ok((proxy, PasswordManagement::Native));
+            }
+            Err(error) => return Err(error.into()),
+        };
+    let management = match route.as_str() {
+        "native" => PasswordManagement::Native,
+        "login-password" => PasswordManagement::LoginPassword {
             entries,
             snapshot_present,
-        }),
-        _ => anyhow::bail!("provider '{id}' does not support password slots"),
-    }
+        },
+        _ => bail!(rosec_core::Capability::KeyWrapping.unsupported_message(id)),
+    };
+    Ok((proxy, management))
 }
