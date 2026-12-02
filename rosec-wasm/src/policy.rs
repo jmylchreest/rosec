@@ -45,6 +45,8 @@ pub struct PluginPolicy {
     #[serde(default)]
     pub network: NetworkPolicy,
     #[serde(default)]
+    pub wasm_memory_limit_mib: rosec_core::config::WasmMemoryLimitMiB,
+    #[serde(default)]
     pub filesystem: FilesystemPolicy,
     #[serde(default)]
     pub options: OptionsPolicy,
@@ -882,6 +884,38 @@ a = "$option:b"
                 .join(", ")
         );
         PluginPolicy::from_toml_bytes(toml.as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn memory_budget_parses_from_policy_and_provider_config() {
+        let policy = "schema_version = 1\nkind = 'test'\nname = 'Test'\n";
+        let entry = "id = 'work'\nkind = 'test'\n";
+        let parse_entry = |s: &str| toml::from_str::<rosec_core::config::ProviderEntry>(s);
+        assert_eq!(
+            PluginPolicy::from_toml_bytes(policy.as_bytes())
+                .unwrap()
+                .wasm_memory_limit_mib
+                .pages(),
+            4096
+        );
+        assert!(parse_entry(entry).unwrap().wasm_memory_limit_mib.is_none());
+        let policy =
+            PluginPolicy::from_toml_bytes(format!("{policy}wasm_memory_limit_mib = 32").as_bytes())
+                .unwrap();
+        assert_eq!(policy.wasm_memory_limit_mib.pages(), 512);
+        for mib in [16, 128] {
+            let entry = parse_entry(&format!("{entry}wasm_memory_limit_mib = {mib}")).unwrap();
+            assert_eq!(
+                entry
+                    .wasm_memory_limit_mib
+                    .unwrap_or(policy.wasm_memory_limit_mib)
+                    .pages(),
+                mib * 16
+            );
+        }
+        for invalid in ["0", "-1", "4097", "1.5"] {
+            assert!(parse_entry(&format!("{entry}wasm_memory_limit_mib = {invalid}")).is_err());
+        }
     }
 
     #[test]

@@ -830,6 +830,7 @@ fn host_cache_probe(
         wasm_bytes: Arc::new(std::fs::read(&wasm_path)?),
         wasm_path,
         allowed_hosts: vec!["127.0.0.1".into(), api.trim_start_matches("http://").into()],
+        wasm_memory_limit_mib: Default::default(),
         allowed_paths: vec![],
         allowed_files: vec![],
         options: std::collections::HashMap::from([("api_url".into(), json!(api))]),

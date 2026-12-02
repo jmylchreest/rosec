@@ -10,6 +10,7 @@ description = "WASM plugin host for rosec providers (Extism-based)"
 [dependencies]
 rosec-core = { path = "../rosec-core" }
 extism = "=1.41.0"
+wasmtime = { version = "49", default-features = false }
 anyhow = { workspace = true }
 thiserror = { workspace = true }
 serde = { workspace = true }

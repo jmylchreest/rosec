@@ -421,7 +421,7 @@ fn compile_guest(config: &crate::WasmProviderConfig) -> Result<CompiledGuest, Pr
     let mut manifest = Manifest::new([wasm])
         .with_allowed_hosts(config.allowed_hosts.iter().cloned())
         .with_timeout(GUEST_CALL_TIMEOUT)
-        .with_memory_max(4096);
+        .with_memory_max(config.wasm_memory_limit_mib.pages());
     if config.kind == "protonpass" {
         manifest = manifest.with_timeout(Duration::from_secs(60));
         manifest.memory.max_http_response_bytes = Some(8 * 1024 * 1024);
@@ -435,7 +435,7 @@ fn compile_guest(config: &crate::WasmProviderConfig) -> Result<CompiledGuest, Pr
     host_fns.extend(crate::host_file::bind_file_host_functions(&bindings));
     host_fns.extend(crate::host_watch::bind_watch_host_functions(&bindings));
 
-    let compiled = extism::PluginBuilder::new(&manifest)
+    let compiled = super::plugin_builder(&manifest)
         .with_functions(host_fns)
         .with_wasi(true)
         .compile()
@@ -474,6 +474,14 @@ fn worker_thread_main(
     control: Arc<Mutex<Control>>,
     wake_rx: cb::Receiver<()>,
 ) {
+    let _span = tracing::error_span!(
+        "wasm_provider",
+        provider = %config.id,
+        wasm_memory_limit_mib = config.wasm_memory_limit_mib.mib(),
+    )
+    .entered();
+    tracing::debug!("configured guest linear-memory budget");
+
     // 1. Apply per-provider Landlock under BestEffort. Failure logs but
     // does not abort init — Landlock is defence-in-depth, not the primary
     // gate (wasmtime sandboxing + userspace policy enforcement remain).
@@ -841,6 +849,7 @@ mod tests {
             wasm_path: "synthetic.wat".into(),
             wasm_bytes: Arc::new(bytes),
             allowed_hosts: vec![],
+            wasm_memory_limit_mib: Default::default(),
             allowed_paths: vec![],
             allowed_files: vec![],
             options: Default::default(),
@@ -949,6 +958,56 @@ mod tests {
                 let before = std::fs::read(&path).unwrap();
                 assert!(provider.sync().await.is_err());
                 assert_eq!(std::fs::read(path).unwrap(), before);
+            });
+        });
+    }
+
+    #[test]
+    fn guest_memory_limit_preserves_snapshot_and_recovers_after_oversized_sync() {
+        use crate::cache::{self, StoreKind};
+        use rosec_core::{Provider, UnlockInput};
+
+        cache::tests::with_tmp_home(|| {
+            tokio::runtime::Runtime::new().unwrap().block_on(async {
+                let mut cfg = cache_fixture_config(false);
+                let wat = std::str::from_utf8(&cfg.wasm_bytes)
+                    .unwrap()
+                    .replace("(global $secret", "(memory 1) (global $secret")
+                    .replace("if call $no", "if i32.const 64 memory.grow drop call $yes");
+                cfg.wasm_bytes = Arc::new(wat.into_bytes());
+                cfg.wasm_memory_limit_mib = 2.try_into().unwrap();
+                let path = cache::store_file_path(&cfg.id, StoreKind::Vault).unwrap();
+                let provider = crate::WasmProvider::new(cfg.clone()).unwrap();
+                provider
+                    .unlock(UnlockInput::Password("pw".to_string().into()))
+                    .await
+                    .unwrap();
+                provider.sync().await.unwrap();
+                let snapshot = std::fs::read(&path).unwrap();
+                let failed = Arc::new(AtomicBool::new(false));
+                let signal = Arc::clone(&failed);
+                provider
+                    .set_event_callbacks(rosec_core::ProviderCallbacks {
+                        on_sync_failed: Some(Arc::new(move || {
+                            signal.store(true, Ordering::SeqCst)
+                        })),
+                        ..Default::default()
+                    })
+                    .unwrap();
+                let error = provider.sync().await.unwrap_err();
+                assert!(failed.load(Ordering::SeqCst));
+                assert!(
+                    error.to_string().contains("wasm_memory_limit_mib"),
+                    "{error}"
+                );
+                assert_eq!(std::fs::read(&path).unwrap(), snapshot);
+                provider.sync().await.unwrap(); // first sync on the recreated guest
+                drop(provider);
+
+                cfg.wasm_memory_limit_mib = 8.try_into().unwrap();
+                let provider = crate::WasmProvider::new(cfg).unwrap();
+                provider.sync().await.unwrap();
+                provider.sync().await.unwrap(); // identical growth now fits
             });
         });
     }

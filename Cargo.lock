@@ -4819,6 +4819,7 @@ dependencies = [
  "tracing",
  "ureq",
  "url",
+ "wasmtime",
  "zeroize",
 ]
 

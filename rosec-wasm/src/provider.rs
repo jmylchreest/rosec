@@ -50,6 +50,7 @@ pub struct WasmProviderConfig {
     pub wasm_bytes: Arc<Vec<u8>>,
     /// Allowed HTTP hosts the plugin may contact (e.g. `["*.bitwarden.com"]`).
     pub allowed_hosts: Vec<String>,
+    pub wasm_memory_limit_mib: rosec_core::config::WasmMemoryLimitMiB,
     /// Filesystem paths the WASI sandbox may access.
     ///
     /// Each entry maps a host path to the guest-visible path.
@@ -518,6 +519,16 @@ impl WasmProvider {
         if let Ok(cbs) = self.callbacks.read() {
             f(&cbs);
         }
+    }
+
+    fn mark_sync_failed(&self) {
+        self.cached
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.fire_callback(|cbs| {
+            if let Some(cb) = &cbs.on_sync_failed {
+                cb();
+            }
+        });
     }
 
     /// Start or restart the notifications background task.
@@ -1081,18 +1092,9 @@ impl Provider for WasmProvider {
         let cache_operation = self.begin_cache_operation().await;
         // Background sync — use quick mode so we don't block for ~100 s
         // on exponential backoff when the network is down.
-        let readiness_result = self.wait_for_readiness(true).await;
-        if let Err(e) = readiness_result {
-            // Network unavailable — mark data as unconfirmed.
-            self.cached
-                .store(true, std::sync::atomic::Ordering::Relaxed);
-            self.fire_callback(|cbs| {
-                if let Some(ref cb) = cbs.on_sync_failed {
-                    cb();
-                }
-            });
-            return Err(e);
-        }
+        self.wait_for_readiness(true)
+            .await
+            .inspect_err(|_| self.mark_sync_failed())?;
 
         // Snapshot the cached flag before sync — if we were cached and
         // sync succeeds, we need to (re)start notifications because
@@ -1113,7 +1115,8 @@ impl Provider for WasmProvider {
                 let (result, outcome) = call_guest_json_no_input::<SimpleResponse>(plugin, "sync");
                 (result.map(Some), outcome)
             })
-            .await?
+            .await
+            .inspect_err(|_| self.mark_sync_failed())?
         {
             Some(r) => r,
             None => return Err(ProviderError::NotSupported),
@@ -1146,13 +1149,7 @@ impl Provider for WasmProvider {
             Ok(())
         } else {
             // Sync call failed — mark data as unconfirmed.
-            self.cached
-                .store(true, std::sync::atomic::Ordering::Relaxed);
-            self.fire_callback(|cbs| {
-                if let Some(ref cb) = cbs.on_sync_failed {
-                    cb();
-                }
-            });
+            self.mark_sync_failed();
             Err(map_guest_error(resp.error, resp.error_kind))
         }
     }
@@ -1750,11 +1747,18 @@ fn dispatch_and_deserialize<O: DeserializeOwned>(
 ) -> GuestCallResult<O> {
     let output_bytes: &[u8] = match plugin.call(func, input) {
         Ok(b) => b,
-        Err(_) => {
+        Err(error) => {
+            let message = if error.root_cause().to_string() == "oom" {
+                let message = format!(
+                    "WASM call to {func} ran out of guest memory. Check wasm_memory_limit_mib for this provider."
+                );
+                tracing::error!(operation = func, %message);
+                message
+            } else {
+                format!("WASM call to {func} failed")
+            };
             return (
-                Err(ProviderError::Other(anyhow::anyhow!(
-                    "WASM call to {func} failed"
-                ))),
+                Err(ProviderError::Other(anyhow::anyhow!(message))),
                 CallOutcome::PluginCallFailed,
             );
         }
