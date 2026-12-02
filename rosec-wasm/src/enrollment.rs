@@ -39,6 +39,9 @@ impl EnrollmentState {
     ) -> Result<Self, EnrollmentUnavailable> {
         match Enrollment::attach(path, &entry.id, binding, entry) {
             Ok(owner) => Ok(Self::Ready(owner)),
+            Err(cause) if crate::login_slot_policy::registration_field(&entry.kind).is_some() => {
+                Err(EnrollmentUnavailable { binding, cause })
+            }
             Err(error) => {
                 let receipt = Enrollment::validate_entry(path, entry)
                     .and_then(|()| {
@@ -213,6 +216,8 @@ impl rosec_core::LogoutEnrollment for LogoutReceipt {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Owner {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    registration: Option<crate::wasm_cred::RegisteredToken>,
     binding: [u8; 32],
     configured: [u8; 32],
     nonce: u128,
@@ -353,6 +358,29 @@ impl Enrollment {
                     && r.owner == Some(owner.nonce)
             })
             .and_then(|r| r.epoch))
+    }
+
+    pub(crate) fn registration(
+        &self,
+    ) -> Result<Option<crate::wasm_cred::RegisteredToken>, ProviderError> {
+        Ok(self.current_owner()?.registration)
+    }
+
+    pub(crate) fn replace_registration(
+        &self,
+        expected: u64,
+        registration: crate::wasm_cred::RegisteredToken,
+    ) -> Result<u64, ProviderError> {
+        let _guard = lock(&self.directory)?;
+        let mut owner = self.current_owner()?;
+        if owner.revision != expected {
+            return Err(ProviderError::Locked);
+        }
+        owner.registration = Some(registration);
+        owner.snapshot_key = None;
+        self.suspend_owner(&mut owner)?;
+        login_slot::delete(&self.storage_id)?;
+        Ok(owner.revision)
     }
 
     pub(crate) fn authorization(&self) -> Result<(u64, u128), ProviderError> {
@@ -565,6 +593,7 @@ impl Enrollment {
                     forget(&directory, id)?;
                 }
                 Owner {
+                    registration: None,
                     binding,
                     configured,
                     nonce: rand::random(),

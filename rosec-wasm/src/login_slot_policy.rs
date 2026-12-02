@@ -5,6 +5,13 @@ use rosec_core::config::ProviderEntry;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+pub(crate) fn registration_field(kind: &str) -> Option<&'static str> {
+    match kind {
+        "protonpass" => Some("personal_access_token"),
+        _ => None,
+    }
+}
+
 fn identity(id: &str, kind: &str, options: &HashMap<String, Value>) -> Option<[u8; 32]> {
     match kind {
         "bitwarden-pm" => {
@@ -20,6 +27,13 @@ fn identity(id: &str, kind: &str, options: &HashMap<String, Value>) -> Option<[u
                 serde_json::to_vec(&(id, kind, option("email"), option("device_id"), server))
                     .ok()?;
             Some(Sha256::digest(identity).into())
+        }
+        "protonpass" => {
+            let endpoint = options
+                .get("api_url")
+                .and_then(Value::as_str)
+                .unwrap_or("https://pass-api.proton.me");
+            Some(Sha256::digest(serde_json::to_vec(&(id, kind, endpoint)).ok()?).into())
         }
         _ => None,
     }

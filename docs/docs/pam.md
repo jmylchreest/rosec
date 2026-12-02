@@ -59,7 +59,8 @@ The PAM helper uses local unlock operations for native vaults and enrolled
 providers. Install the matching daemon and helper together. Other providers
 use their normal rosec authentication flow.
 
-Enrollment belongs to the root config path and provider account. Disabling a
+Enrollment belongs to the root config path and the provider’s account or token
+registration. Replacing a token registration requires fresh enrollment. Disabling a
 provider keeps its enrollment dormant. Removing the entry revokes enrollment
 when the daemon next reads the config. The provider remove and detach commands
 record revocation immediately and can be retried after interruption. If another

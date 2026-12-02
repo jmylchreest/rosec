@@ -101,6 +101,7 @@ pub struct WasmProvider {
     config: WasmProviderConfig,
     enrollment: Option<Arc<crate::enrollment::Enrollment>>,
     degraded_enrollment: Option<Arc<crate::enrollment::LogoutReceipt>>,
+    registration_session: std::sync::Mutex<Option<(u64, [u8; 16])>>,
     login_authorization: std::sync::Mutex<Option<LoginSlotAuthorization>>,
     pending_revocation: std::sync::Mutex<Option<u64>>,
     /// Owns the extism `Plugin` on a dedicated `std::thread`. All guest
@@ -253,6 +254,7 @@ impl WasmProvider {
             config,
             enrollment,
             degraded_enrollment,
+            registration_session: std::sync::Mutex::new(None),
             login_authorization: std::sync::Mutex::new(None),
             pending_revocation: std::sync::Mutex::new(None),
             worker: Arc::new(worker),
@@ -393,6 +395,12 @@ impl WasmProvider {
 
         self.worker.check_generation(generation)?;
         let (key, version) = local_key.unzip();
+        if self.token_registration().is_some() {
+            self.registration_session
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+        }
         let (request, cache_time) = {
             let guard = self.cache_key.lock().unwrap_or_else(|e| e.into_inner());
             let cache_key = key.as_ref().or(guard.as_ref()).ok_or_else(|| {
@@ -773,9 +781,21 @@ impl WasmProvider {
     /// Best-effort: logs a warning on failure (machine key missing, Argon2 error)
     /// but does not propagate — callers that need the key (e.g.
     /// `unlock_from_cache`) will detect `None` and return a proper error.
-    async fn derive_and_store_cache_key(&self, password: &str, generation: u64) {
+    async fn derive_and_store_cache_key(
+        &self,
+        password: &str,
+        generation: u64,
+        registration: Option<[u8; 16]>,
+    ) {
         let password = Zeroizing::new(password.to_owned());
-        let id = self.cache_id().to_owned();
+        let id = match registration {
+            Some(salt) => format!(
+                "{}:registration:{:032x}",
+                self.cache_id(),
+                u128::from_be_bytes(salt)
+            ),
+            None => self.cache_id().to_owned(),
+        };
         let key = tokio::task::spawn_blocking(move || {
             let machine_key = rosec_core::machine_key::load_or_create()
                 .map_err(|_| ProviderError::Unavailable("Cannot load cache machine key".into()))?;
@@ -808,6 +828,11 @@ impl WasmProvider {
         self.enrollment
             .as_ref()
             .map_or(&self.config.id, |e| e.cache_id.as_str())
+    }
+
+    fn token_registration(&self) -> Option<(&crate::enrollment::Enrollment, &'static str)> {
+        let field = crate::login_slot_policy::registration_field(&self.config.kind)?;
+        Some((self.enrollment.as_deref()?, field))
     }
 
     fn storage_id(&self) -> &str {
@@ -966,12 +991,34 @@ impl WasmProvider {
         };
         let offline_cache = self.offline_cache_enabled();
 
+        let token_registration = self.token_registration();
+        let _registration_guard = token_registration
+            .map(|(owner, _)| owner.sync_guard())
+            .transpose()?;
+        if token_registration.is_some() {
+            self.registration_session
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+        }
         if let Err(probe_error) = self.wait_for_readiness(offline_cache).await {
-            if !offline_cache || slot_action.is_some() {
+            if !offline_cache
+                || slot_action.is_some()
+                || (token_registration.is_some() && !matches!(input, UnlockInput::Password(_)))
+            {
                 return Err(probe_error);
             }
             info!(provider = %self.config.id, "readiness probes failed, attempting offline cache fallback: {probe_error}");
-            self.derive_and_store_cache_key(password, generation).await;
+            let salt = token_registration
+                .map(|(owner, _)| {
+                    owner
+                        .registration()?
+                        .map(|r| r.salt)
+                        .ok_or(ProviderError::RegistrationRequired)
+                })
+                .transpose()?;
+            self.derive_and_store_cache_key(password, generation, salt)
+                .await;
             let result = self.unlock_from_cache(generation, None).await.map_err(|cache_error| {
                 ProviderError::Unavailable(format!(
                     "readiness probe failed: {probe_error}; offline cache also unavailable: {cache_error}"
@@ -985,17 +1032,31 @@ impl WasmProvider {
             .enrollment
             .as_ref()
             .and_then(|owner| owner.revision().ok());
-        let authenticated_revision = slot.map(|(_, revision)| revision).or(revision.as_mut());
-        let confirmed_at = match self
-            .authenticate_online(&input, password, generation, slot_action)
-            .await
-        {
-            Ok(time) => time,
-            Err(error @ ProviderError::TwoFactorRequired { .. }) => {
-                guard.done = true;
-                return Err(error);
+        let mut authenticated_revision = slot.map(|(_, revision)| revision).or(revision.as_mut());
+        let (confirmed_at, registration) = if let Some((owner, field)) = token_registration {
+            let expected = authenticated_revision
+                .as_deref_mut()
+                .ok_or(ProviderError::Locked)?;
+            let salt = self
+                .authenticate_registered_token(owner, field, &input, password, generation, expected)
+                .await?;
+            *self
+                .registration_session
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some((generation, salt));
+            (SystemTime::now(), Some(salt))
+        } else {
+            match self
+                .authenticate_online(&input, password, generation, slot_action)
+                .await
+            {
+                Ok(time) => (time, None),
+                Err(error @ ProviderError::TwoFactorRequired { .. }) => {
+                    guard.done = true;
+                    return Err(error);
+                }
+                Err(error) => return Err(error),
             }
-            Err(error) => return Err(error),
         };
         self.cached
             .store(false, std::sync::atomic::Ordering::Relaxed);
@@ -1004,7 +1065,8 @@ impl WasmProvider {
         }
 
         if offline_cache {
-            self.derive_and_store_cache_key(password, generation).await;
+            self.derive_and_store_cache_key(password, generation, registration)
+                .await;
             let exported = if slot_action == Some(LoginPasswordSlotAction::Remove) {
                 None
             } else {
@@ -1036,6 +1098,85 @@ impl WasmProvider {
             }
         });
         Ok(())
+    }
+
+    async fn authenticate_registered_token(
+        &self,
+        owner: &crate::enrollment::Enrollment,
+        field: &str,
+        input: &UnlockInput,
+        password: &Zeroizing<String>,
+        generation: u64,
+        revision: &mut u64,
+    ) -> Result<[u8; 16], ProviderError> {
+        owner.check_revision(*revision)?;
+        let supplied = match input {
+            UnlockInput::Password(_) => None,
+            UnlockInput::WithRegistration {
+                registration_fields,
+                ..
+            } => Some(
+                registration_fields
+                    .get(field)
+                    .ok_or(ProviderError::RegistrationRequired)?,
+            ),
+            UnlockInput::WithAuth { auth_fields, .. } => auth_fields.get(field),
+        };
+        let current = owner.registration()?;
+        let (token, existing_salt) = match (supplied, current) {
+            (Some(token), _) => (token.clone(), None),
+            (None, Some(registration)) => {
+                let scope = owner.storage_id.clone();
+                let pass = password.clone();
+                let salt = registration.salt;
+                let token = tokio::task::spawn_blocking(move || registration.open(&scope, &pass))
+                    .await
+                    .map_err(login_task_error)?
+                    .map_err(|_| ProviderError::AuthFailed)?;
+                (token, Some(salt))
+            }
+            (None, None) => {
+                // Migrate the existing encrypted registration only after Proton accepts its PAT.
+                let legacy = self.config.id.clone();
+                let pass = password.clone();
+                let token =
+                    tokio::task::spawn_blocking(move || crate::wasm_cred::load(&legacy, &pass))
+                        .await
+                        .map_err(login_task_error)?
+                        .map_err(|_| ProviderError::AuthFailed)?
+                        .and_then(|mut fields| fields.remove(field))
+                        .ok_or(ProviderError::RegistrationRequired)?;
+                (token, None)
+            }
+        };
+        let request = UnlockRequest {
+            password: password.as_str().to_owned(),
+            registration_fields: Some(HashMap::from([(field.into(), token.as_str().to_owned())])),
+            auth_fields: None,
+            resume_session: None,
+            auth_state_b64: None,
+        };
+        let response = self.worker.unlock(generation, request, false).await?;
+        if !response.ok {
+            return Err(map_guest_error(response.error, response.error_kind));
+        }
+        if let Some(salt) = existing_salt {
+            self.worker.check_generation(generation)?;
+            return Ok(salt);
+        }
+        let scope = owner.storage_id.clone();
+        let pass = password.clone();
+        let registration = tokio::task::spawn_blocking(move || {
+            crate::wasm_cred::RegisteredToken::seal(&scope, &pass, &token)
+        })
+        .await
+        .map_err(login_task_error)?
+        .map_err(ProviderError::Unavailable)?;
+        let salt = registration.salt;
+        *revision = self.worker.commit_for_generation(generation, || {
+            owner.replace_registration(*revision, registration)
+        })?;
+        Ok(salt)
     }
 
     async fn authenticate_online(
@@ -1505,6 +1646,21 @@ impl Provider for WasmProvider {
             None
         };
         self.worker.check_generation(generation)?;
+        if let Some((owner, _)) = self.token_registration() {
+            let current = owner
+                .registration()?
+                .ok_or(ProviderError::RegistrationRequired)?;
+            if *self
+                .registration_session
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                != Some((generation, current.salt))
+            {
+                return Err(ProviderError::Unavailable(
+                    "Authenticate online with the current provider registration to sync".into(),
+                ));
+            }
+        }
         let check = self
             .enrollment
             .as_ref()

@@ -22,7 +22,7 @@ Use a matching rosec host version and keep plugin signature verification enabled
 | Alias | The alias email address is public. Alias management and mailbox destinations are not exposed. |
 | Custom | Text, hidden, TOTP and timestamp values are sensitive, named `custom.SECTION.FIELD` or `custom.FIELD`. Duplicate names reject the sync. |
 | Passkeys | Existing ES256 and Ed25519 synced credentials can sign through rosec FIDO2. Creation and counter updates are unsupported. |
-| Offline cache | Encrypted local snapshot, password and installation bound; maximum age defaults to ten days (`[provider.cache].max_age_days`). |
+| Offline cache | Encrypted local snapshot bound to the installation and PAT registration, with optional Linux login-password unlock; maximum age defaults to ten days (`[provider.cache].max_age_days`). |
 | Notifications | No push subscription; use periodic/manual full sync. |
 | Write / password change | Intentionally unsupported. Use Proton's applications to edit vault contents. |
 
@@ -113,12 +113,28 @@ fields, so use it only when you intend to display their contents. Configuration,
 fixture builds, the HTTP policy and isolated-daemon instructions are in
 the [development checks](#development-checks) below. No credentials belong in TOML.
 
+### Unlock the offline cache at Linux login
+
+With offline caching enabled, run:
+
+```sh
+rosec provider proton password add --login-password --label pam
+```
+
+Enter the local Proton provider passphrase so rosec can decrypt the registered PAT
+and authenticate with Proton. Then enter your Linux login password for PAM to
+verify. Subsequent Linux logins can open a fresh snapshot offline. To sync again,
+unlock the provider online with its local passphrase. On upgrade, the first online
+unlock imports the saved PAT and writes a registration-bound snapshot.
+
 ### Replace, renew or revoke a token
 
 For a replacement PAT, repeat the creation/grant steps with a distinct name, run
-`rosec provider auth proton`, enter the replacement and your chosen local
+`rosec provider auth proton --force`, enter the replacement and your chosen local
 passphrase, then verify a sync before deleting the old PAT. Re-registration also
-lets you choose a different local passphrase; it does not change your Proton password.
+lets you choose a different local passphrase. Each successful re-registration
+creates a new local identity, even if you enter the same PAT. Enroll the Linux
+login password again to use PAM with the new registration.
 
 ```sh
 pass-cli personal-access-token list
@@ -152,7 +168,7 @@ uses Argon2id; older host caches need an online unlock to regenerate.
 
 Register the PAT once with a separate local passphrase. The host encrypts it using
 Argon2id, a random salt and the installation key; later unlocks use the passphrase.
-Wrong passwords preserve the saved registration. Re-run `rosec provider auth` to
+Wrong passwords preserve the saved registration. Re-run `rosec provider auth proton --force` to
 replace the PAT/passphrase. Restore the installation key alongside encrypted
 credentials, or re-register if that key or passphrase is lost.
 
