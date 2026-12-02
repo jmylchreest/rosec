@@ -25,12 +25,20 @@ use std::os::unix::io::FromRawFd as _;
 use anyhow::{Context as _, Result, anyhow, bail};
 use zeroize::Zeroizing;
 
-mod daemon_identity;
 mod identity_service;
 mod pam_verifier;
 mod sandbox;
 
-use daemon_identity::daemon_proxy;
+async fn daemon_proxy(conn: zbus::Connection) -> Result<zbus::Proxy<'static>> {
+    rosec_pam::verified_daemon_proxy(conn, async |process| {
+        if std::env::args_os().any(|arg| arg == "--pam-verifier") {
+            pam_verifier::identify(&process)
+        } else {
+            rosec_pam::system_identity::identify(process).await
+        }
+    })
+    .await
+}
 
 /// Exit codes for pam_exec. PAM_SUCCESS = 0, PAM_IGNORE = 25.
 /// We use PAM_SUCCESS on success and PAM_IGNORE on any failure so that
@@ -424,18 +432,12 @@ async fn probe_once() -> Result<zbus::Proxy<'static>> {
     Ok(proxy)
 }
 
-async fn has_login_password(proxy: &zbus::Proxy<'_>, provider_id: &str) -> bool {
-    let route: Result<rosec_core::PasswordManagementStatus, zbus::Error> =
-        proxy.call("PasswordManagement", &(provider_id,)).await;
-    match route {
-        Ok((mode, slots, _)) => mode == "login-password" && !slots.is_empty(),
-        Err(error) => {
-            debug_log(&format!(
-                "local unlock status unavailable for {provider_id}: {error}"
-            ));
-            false
-        }
-    }
+async fn has_login_password(proxy: &zbus::Proxy<'_>, provider_id: &str) -> Result<bool> {
+    let (mode, slots, _): rosec_core::PasswordManagementStatus = proxy
+        .call("PasswordManagement", &(provider_id,))
+        .await
+        .context("read enrollment status")?;
+    Ok(mode == "login-password" && !slots.is_empty())
 }
 
 async fn unlock_vaults_async(password: &[u8]) -> Result<()> {
@@ -465,8 +467,17 @@ async fn unlock_vaults_async(password: &[u8]) -> Result<()> {
     // and D-Bus call — the daemon handles them in parallel.
     let mut handles = Vec::with_capacity(locked.len());
     for (id, name, kind, ..) in &locked {
-        if kind != "local" && !has_login_password(&proxy, id).await {
-            continue;
+        if kind != "local" {
+            match has_login_password(&proxy, id).await {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(error) => {
+                    debug_log(&format!(
+                        "local unlock status unavailable for {id}: {error:#}"
+                    ));
+                    continue;
+                }
+            }
         }
         let pipe_fd = make_password_pipe(password).context("create password pipe")?;
 
@@ -589,32 +600,37 @@ async fn change_vault_passwords_async(old_password: &[u8], new_password: &[u8]) 
         .await
         .context(identity_service::VerificationFailure)?;
 
+    rotate_passwords(&proxy, old_password, new_password).await
+}
+
+async fn rotate_passwords(
+    proxy: &zbus::Proxy<'_>,
+    old_password: &[u8],
+    new_password: &[u8],
+) -> Result<()> {
     debug_log("calling ProviderList");
     let providers: Vec<ProviderEntry> = proxy
         .call("ProviderList", &())
         .await
         .context("ProviderList call")?;
 
-    let mut targets = Vec::new();
+    let mut succeeded = Vec::new();
+    let mut failed = Vec::new();
     for (id, name, kind, locked, ..) in &providers {
-        if (kind == "local" && !locked) || has_login_password(&proxy, id).await {
-            targets.push((id, name));
+        if kind == "local" {
+            if *locked {
+                continue;
+            }
+        } else {
+            match has_login_password(proxy, id).await {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(error) => {
+                    failed.push((format!("{name} ({id})"), format!("{error:#}")));
+                    continue;
+                }
+            }
         }
-    }
-
-    if targets.is_empty() {
-        debug_log("no local password change targets found");
-        return Ok(());
-    }
-
-    debug_log(&format!(
-        "attempting password change on {} provider(s)",
-        targets.len()
-    ));
-
-    let mut succeeded: Vec<String> = Vec::new();
-    let mut failed: Vec<(String, String)> = Vec::new();
-    for (id, name) in &targets {
         let old_pipe = make_password_pipe(old_password).context("create old password pipe")?;
         let new_pipe = make_password_pipe(new_password).context("create new password pipe")?;
 
@@ -630,6 +646,10 @@ async fn change_vault_passwords_async(old_password: &[u8], new_password: &[u8]) 
             Ok(()) => succeeded.push(format!("{name} ({id})")),
             Err(e) => failed.push((format!("{name} ({id})"), e.to_string())),
         }
+    }
+
+    if succeeded.is_empty() && failed.is_empty() {
+        return Ok(());
     }
 
     // Always surface the partial-success picture to syslog at info / warning
@@ -661,4 +681,100 @@ async fn change_vault_passwords_async(old_password: &[u8], new_password: &[u8]) 
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[path = "../../tests/support/private_bus.rs"]
+mod private_bus;
+
+#[cfg(test)]
+mod rotation_tests {
+
+    use super::*;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    struct RotationFixture {
+        include_native: Arc<AtomicBool>,
+        rotated: Arc<AtomicBool>,
+    }
+
+    #[zbus::interface(name = "org.rosec.Daemon")]
+    impl RotationFixture {
+        fn provider_list(&self) -> Vec<ProviderEntry> {
+            let mut providers = vec![("cached", "external")];
+            if self.include_native.load(Ordering::SeqCst) {
+                providers.push(("native", "local"));
+            }
+            providers
+                .into_iter()
+                .map(|(id, kind)| {
+                    (
+                        id.into(),
+                        id.into(),
+                        kind.into(),
+                        false,
+                        false,
+                        false,
+                        0,
+                        0,
+                        vec![],
+                    )
+                })
+                .collect()
+        }
+        fn password_management(
+            &self,
+            _id: &str,
+        ) -> zbus::fdo::Result<rosec_core::PasswordManagementStatus> {
+            Err(zbus::fdo::Error::Failed(
+                "enrollment storage unavailable".into(),
+            ))
+        }
+        fn change_login_password_from_pipes(
+            &self,
+            id: &str,
+            _old: zbus::OwnedFd,
+            _new: zbus::OwnedFd,
+        ) {
+            assert_eq!(id, "native");
+            self.rotated.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn rotation_reports_lookup_failure_and_continues_other_providers() {
+        let bus = private_bus::PrivateBus::new();
+        let include_native = Arc::new(AtomicBool::new(false));
+        let rotated = Arc::new(AtomicBool::new(false));
+        let server = zbus::connection::Builder::address(bus.address.as_str())
+            .serve_at(
+                "/org/rosec/Daemon",
+                RotationFixture {
+                    include_native: Arc::clone(&include_native),
+                    rotated: Arc::clone(&rotated),
+                },
+            )
+            .build()
+            .await
+            .unwrap();
+        let client = zbus::connection::Builder::address(bus.address.as_str())
+            .build()
+            .await
+            .unwrap();
+        let proxy = zbus::Proxy::new(
+            &client,
+            server.unique_name().unwrap(),
+            "/org/rosec/Daemon",
+            "org.rosec.Daemon",
+        )
+        .await
+        .unwrap();
+        assert!(rotate_passwords(&proxy, b"old", b"new").await.is_err());
+        include_native.store(true, Ordering::SeqCst);
+        rotate_passwords(&proxy, b"old", b"new").await.unwrap();
+        assert!(rotated.load(Ordering::SeqCst));
+    }
 }

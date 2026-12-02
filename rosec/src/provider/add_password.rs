@@ -5,7 +5,7 @@
 use anyhow::{Result, bail};
 
 use crate::cli::ProviderAddPasswordArgs;
-use crate::{open_tty_owned_fd, prompt_field};
+use crate::prompt_field;
 
 use super::{PasswordManagement, default_password_label, password_management};
 
@@ -23,10 +23,8 @@ pub async fn run(args: ProviderAddPasswordArgs) -> Result<()> {
                 "Provider '{vault_id}' has an offline cache. To let your Linux login password unlock it on this installation, rerun with --login-password."
             );
         }
-        let tty = open_tty_owned_fd()?;
-        let entry_id: String = proxy
-            .call("ConfigureLoginPassword", &(vault_id, tty, &label, ""))
-            .await?;
+        let entry_id =
+            super::configure_login_password(proxy.connection(), vault_id, &label, "").await?;
         println!(
             "Enrolled Linux login password entry {entry_id} (label: {label}) for '{vault_id}' on this installation."
         );

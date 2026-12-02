@@ -416,7 +416,18 @@ fn bitwarden_sync_enrollment_requires_fresh_primary_authentication() {
 
             let server = Server::new(steps);
             let provider = fixture_provider(&server, true);
+            let published = Arc::new(AtomicBool::new(false));
+            let unlocked = Arc::clone(&published);
+            let locked = Arc::clone(&published);
+            provider
+                .set_event_callbacks(ProviderCallbacks {
+                    on_unlocked: Some(Arc::new(move || unlocked.store(true, Ordering::SeqCst))),
+                    on_locked: Some(Arc::new(move || locked.store(false, Ordering::SeqCst))),
+                    ..Default::default()
+                })
+                .unwrap();
             unlock(&provider).await;
+            assert!(published.load(Ordering::SeqCst));
             let action = LoginPasswordSlotAction::Enroll;
             assert!(
                 provider
@@ -427,6 +438,8 @@ fn bitwarden_sync_enrollment_requires_fresh_primary_authentication() {
                     .await
                     .is_err()
             );
+            assert!(!published.load(Ordering::SeqCst));
+            assert!(provider.status().await.unwrap().locked);
             assert!(provider.login_password_slot().unwrap().is_none());
 
             unlock(&provider).await;

@@ -636,6 +636,16 @@ impl WasmProvider {
         }
     }
 
+    fn publish_locked(&self) {
+        self.cached
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        self.fire_callback(|callbacks| {
+            if let Some(callback) = &callbacks.on_locked {
+                callback();
+            }
+        });
+    }
+
     fn mark_sync_failed(&self) {
         self.cached
             .store(true, std::sync::atomic::Ordering::Relaxed);
@@ -976,6 +986,7 @@ impl WasmProvider {
                         .lock()
                         .unwrap_or_else(|e| e.into_inner()) = None;
                     self.provider.worker.invalidate();
+                    self.provider.publish_locked();
                 }
             }
         }
@@ -1079,11 +1090,7 @@ impl WasmProvider {
             if slot_action == Some(LoginPasswordSlotAction::Enroll) && exported.is_none() {
                 if let Err(error) = self.lock().await {
                     warn!(provider = %self.config.id, %error, "guest lock after failed enrollment");
-                    self.fire_callback(|callbacks| {
-                        if let Some(callback) = &callbacks.on_locked {
-                            callback();
-                        }
-                    });
+                    self.publish_locked();
                 }
                 guard.done = true;
                 return Err(ProviderError::Unavailable(
@@ -1565,13 +1572,7 @@ impl Provider for WasmProvider {
         let suspended = self.suspend_login_slot();
         self.stop_notifications();
         *self.cache_key.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        self.cached
-            .store(false, std::sync::atomic::Ordering::Relaxed);
-        self.fire_callback(|callbacks| {
-            if let Some(callback) = &callbacks.on_locked {
-                callback();
-            }
-        });
+        self.publish_locked();
 
         let _operation = self.cache_operation.lock().await;
         if let Some(revision) = suspended? {
@@ -1654,16 +1655,7 @@ impl Provider for WasmProvider {
         if resp.ok {
             // Zeroize cache key and reset cache state.
             *self.cache_key.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            self.cached
-                .store(false, std::sync::atomic::Ordering::Relaxed);
-            // Note: last_cache_write is intentionally NOT reset — it reflects
-            // when the file was last written, which is useful even after lock.
-
-            self.fire_callback(|cbs| {
-                if let Some(ref cb) = cbs.on_locked {
-                    cb();
-                }
-            });
+            self.publish_locked();
             Ok(())
         } else {
             Err(map_guest_error(resp.error, resp.error_kind))
@@ -1723,7 +1715,14 @@ impl Provider for WasmProvider {
             }
             call_guest_json_no_input::<SimpleResponse>(plugin, "sync")
         });
-        let resp = self.check_remote_session(None, dispatch).await?;
+        let resp = self
+            .check_remote_session(None, dispatch)
+            .await
+            .inspect_err(|error| {
+                if !matches!(error, ProviderError::Locked | ProviderError::NotSupported) {
+                    self.mark_sync_failed();
+                }
+            })?;
         if resp.ok {
             // Sync succeeded — data confirmed live.
             let confirmed_at = SystemTime::now();

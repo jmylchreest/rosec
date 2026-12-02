@@ -6,7 +6,7 @@
 use anyhow::Result;
 
 use crate::cli::ProviderRemovePasswordArgs;
-use crate::{open_tty_owned_fd, prompt_field};
+use crate::prompt_field;
 
 use super::{PasswordManagement, password_management};
 
@@ -37,10 +37,7 @@ pub async fn run(args: &ProviderRemovePasswordArgs) -> Result<()> {
     println!("Removing password entry: {entry_id} {label_display}");
 
     if local {
-        let tty = open_tty_owned_fd()?;
-        let _: String = proxy
-            .call("ConfigureLoginPassword", &(vault_id, tty, "", entry_id))
-            .await?;
+        super::configure_login_password(proxy.connection(), vault_id, "", entry_id).await?;
         println!(
             "Removed Linux login password entry '{entry_id}' for '{vault_id}' on this installation."
         );

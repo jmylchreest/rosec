@@ -34,6 +34,8 @@ rosec provider <id> password add --login-password --label pam
 rosec provider <id> password add --label pam
 ```
 
+Before handing over the terminal for cached-provider enrollment or removal, the CLI verifies the installed daemon and pins its D-Bus connection. A hardened daemon requires the system identity service for these commands.
+
 Every enrollment, including replacement, prompts for your primary provider
 credential and verifies it online, even when the provider is already unlocked.
 After writing a fresh offline snapshot, rosec verifies your Linux login password through

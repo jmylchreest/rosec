@@ -40,7 +40,7 @@ impl Fixture {
         } else {
             "native"
         };
-        (route.into(), Vec::new(), false)
+        (route.into(), vec![("entry".into(), "laptop".into())], false)
     }
     fn list_passwords(&self, id: &str) -> Vec<(String, String)> {
         self.calls.lock().unwrap().push(format!("passwords:{id}"));
@@ -127,6 +127,17 @@ async fn both_spellings_dispatch_identically_and_scope_instance_operations() {
         assert_eq!(
             String::from_utf8_lossy(&attempt.stderr).trim_end(),
             "Error: Provider 'work' has an offline cache. To let your Linux login password unlock it on this installation, rerun with --login-password."
+        );
+    }
+    for args in [
+        &["provider", "work", "password", "add", "--login-password"][..],
+        &["provider", "work", "password", "remove", "entry"][..],
+    ] {
+        let attempt = run(&bus, args).await;
+        assert!(!attempt.status.success());
+        assert!(
+            String::from_utf8_lossy(&attempt.stderr)
+                .contains("verify rosecd before opening the enrollment terminal")
         );
     }
     let status = run(&bus, &["provider", "personal", "status"]).await;
