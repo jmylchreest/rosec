@@ -208,6 +208,35 @@ impl PluginPolicy {
         Ok(())
     }
 
+    /// Prepare host options before resolving filesystem templates. Enrollment lookup
+    /// supplies an existing device ID, while attachment may create one.
+    pub fn options_for_provider(
+        &self,
+        entry: &rosec_core::config::ProviderEntry,
+        device_id: impl FnOnce() -> anyhow::Result<Option<String>>,
+    ) -> anyhow::Result<HashMap<String, serde_json::Value>> {
+        let mut options = guest_options_for_entry(entry);
+        if let std::collections::hash_map::Entry::Vacant(device) = options.entry("device_id".into())
+            && let Some(id) = device_id()?
+        {
+            device.insert(serde_json::Value::String(id));
+        }
+        self.apply_defaults(&mut options)?;
+        Ok(options)
+    }
+
+    /// A preopened path is visible inside the guest at its mount point.
+    pub fn use_guest_paths(&self, options: &mut HashMap<String, serde_json::Value>) {
+        for preopen in &self.filesystem.preopens {
+            if let Some(key) = single_option_ref(&preopen.host_template) {
+                options.insert(
+                    key.to_owned(),
+                    serde_json::Value::String(preopen.guest_path.clone()),
+                );
+            }
+        }
+    }
+
     /// Resolve filesystem templates against user-supplied options, validating
     /// required options and template references along the way.
     pub fn resolve(

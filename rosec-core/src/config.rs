@@ -532,7 +532,9 @@ pub struct ProviderEntry {
     /// *supports* caching, but actual caching only happens when this config
     /// field is also `true`.  Set to `false` to disable caching for a
     /// provider even if it supports it — e.g. for high-security environments
-    /// where stale secrets are unacceptable.
+    /// where stale secrets are unacceptable. For managed offline snapshots,
+    /// disabling the cache revokes the Linux login-password enrollment and
+    /// removes the snapshot. Re-enabling requires a fresh online enrollment.
     ///
     /// Defaults to `true`.
     ///

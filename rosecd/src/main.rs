@@ -68,7 +68,22 @@ async fn run() -> Result<()> {
 
     let mut config = load_config(&config_path)?;
     rosec_core::config::check_local_vault_path_conflicts(&config).map_err(anyhow::Error::msg)?;
-    if let Err(error) = rosec_wasm::enrollment::reconcile(&config_path, &mut config) {
+    // Discover WASM plugins from system and user directories.
+    let plugin_registry = rosec_wasm::discovery::scan_plugins(
+        config.service.wasm_prefer,
+        config.service.wasm_verify,
+        &config.service.wasm_trusted_key,
+    );
+
+    let policy_for = |kind: &str| plugin_registry.get(kind).map(|p| &p.policy);
+    rosec_wasm::enrollment::record_cache_revocations_with_policies(
+        &config_path,
+        &config,
+        &policy_for,
+    )?;
+    if let Err(error) =
+        rosec_wasm::enrollment::reconcile_with_policies(&config_path, &mut config, &policy_for)
+    {
         tracing::warn!(%error, "will retry provider enrollment cleanup");
     }
     tracing::info!("loaded config from {}", config_path.display());
@@ -76,13 +91,6 @@ async fn run() -> Result<()> {
         "local vaults: {}, external providers: {}",
         config.provider.iter().filter(|e| e.kind == "local").count(),
         config.provider.iter().filter(|e| e.kind != "local").count()
-    );
-
-    // Discover WASM plugins from system and user directories.
-    let plugin_registry = rosec_wasm::discovery::scan_plugins(
-        config.service.wasm_prefer,
-        config.service.wasm_verify,
-        &config.service.wasm_trusted_key,
     );
 
     let router_config = RouterConfig {
@@ -1622,7 +1630,37 @@ async fn config_watcher(
             continue;
         }
 
-        if let Err(error) = rosec_wasm::enrollment::reconcile(&config_path, &mut new_config) {
+        // Use one registry for revocation and for attaching the new providers.
+        if new_config.provider.iter().any(|entry| {
+            entry.kind != "local"
+                && !loader.registry.contains_kind(&entry.kind)
+                && (!entry.offline_cache
+                    || !known
+                        .iter()
+                        .any(|(id, fp)| id == &entry.id && fp == &provider_fingerprint(entry)))
+        }) {
+            tracing::info!("hot-reload: re-scanning WASM plugins for missing provider kinds");
+            loader.registry = rosec_wasm::discovery::scan_plugins(
+                new_config.service.wasm_prefer,
+                new_config.service.wasm_verify,
+                &new_config.service.wasm_trusted_key,
+            );
+        }
+        let policy_for = |kind: &str| loader.registry.get(kind).map(|p| &p.policy);
+        if let Err(error) = rosec_wasm::enrollment::record_cache_revocations_with_policies(
+            &config_path,
+            &new_config,
+            &policy_for,
+        ) {
+            tracing::warn!(%error, "will retry offline cache policy before reloading configuration");
+            retry_cleanup = true;
+            continue;
+        }
+        if let Err(error) = rosec_wasm::enrollment::reconcile_with_policies(
+            &config_path,
+            &mut new_config,
+            &policy_for,
+        ) {
             tracing::warn!(%error, "will retry provider enrollment cleanup");
             retry_cleanup = true;
         }
@@ -1718,9 +1756,7 @@ fn update_config_watches(
 }
 
 /// Apply a new fingerprint set to `ServiceState`: remove gone/changed providers,
-/// re-scan WASM plugins if the new config references unknown kinds, then add
-/// new/changed providers.  `plugin_registry` is updated in place if a re-scan
-/// happens.
+/// then add new or changed providers using the registry selected during reload.
 #[allow(clippy::too_many_arguments)]
 async fn reconcile_providers(
     config_path: &std::path::Path,
@@ -1768,23 +1804,6 @@ async fn reconcile_providers(
                 sm.remove_provider(id);
             }
         }
-    }
-
-    let needs_rescan = new_config.provider.iter().any(|entry| {
-        let id = entry.id.as_str();
-        let is_new_or_changed = !known_ids.contains(id)
-            || known_map
-                .get(id)
-                .is_some_and(|old_fp| new_map.get(id).is_some_and(|new_fp| old_fp != new_fp));
-        is_new_or_changed && entry.kind != "local" && !loader.registry.contains_kind(&entry.kind)
-    });
-    if needs_rescan {
-        tracing::info!("hot-reload: re-scanning WASM plugins for new provider kinds");
-        loader.registry = rosec_wasm::discovery::scan_plugins(
-            new_config.service.wasm_prefer,
-            new_config.service.wasm_verify,
-            &new_config.service.wasm_trusted_key,
-        );
     }
 
     let mut added_any = false;
@@ -1940,43 +1959,16 @@ async fn build_single_provider(
                 .unwrap_or(&entry.id)
                 .to_string();
 
-            let mut guest_options = rosec_wasm::policy::guest_options_for_entry(entry);
-
-            // Inject host-managed device_id if the guest doesn't already have one.
-            // Bitwarden APIs require a stable deviceIdentifier; the WASM sandbox
-            // cannot access the filesystem, so the host provides it.
-            guest_options
-                .entry("device_id".to_string())
-                .or_insert_with(|| serde_json::Value::String(load_or_create_device_id()));
-
-            // Apply [options.defaults] BEFORE resolve and BEFORE the guest
-            // receives the option map, so the defaulted value (e.g.
-            // keyring_dir = $home/.local/share/keyrings) is visible to template
-            // resolution AND to the plugin itself.
             let policy = &discovered.policy;
-            policy
-                .apply_defaults(&mut guest_options)
-                .map_err(|e| anyhow::anyhow!("policy defaults for provider '{}': {e}", entry.id))?;
+            let mut guest_options = policy
+                .options_for_provider(entry, || Ok(Some(load_or_create_device_id())))
+                .with_context(|| format!("policy defaults for provider '{}'", entry.id))?;
             policy.report_unknown_options(&entry.id, &guest_options);
             let resolved = policy
                 .resolve(&guest_options)
                 .map_err(|e| anyhow::anyhow!("policy resolve for provider '{}': {e}", entry.id))?;
 
-            // For preopens of the exact form `host_template = "$option:KEY"`,
-            // the resolved value is a host-side path used to set up the WASI
-            // preopen and the landlock rule. Inside the WASI sandbox the
-            // plugin can only reach that directory via its `guest_path`, so
-            // rewrite the option in the map forwarded to the guest. The host
-            // keeps the host path for the preopen/landlock; the guest sees
-            // only the path it can actually open.
-            for preopen in &policy.filesystem.preopens {
-                if let Some(key) = rosec_wasm::policy::single_option_ref(&preopen.host_template) {
-                    guest_options.insert(
-                        key.to_string(),
-                        serde_json::Value::String(preopen.guest_path.clone()),
-                    );
-                }
-            }
+            policy.use_guest_paths(&mut guest_options);
 
             let effective = rosec_wasm::policy::effective_allowed_hosts(
                 policy,

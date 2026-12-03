@@ -422,6 +422,29 @@ fn cache_file_path(provider_id: &str) -> Result<PathBuf, ProviderError> {
     store_file_path(provider_id, StoreKind::Vault)
 }
 
+fn scoped_store_directory(kind: StoreKind) -> Result<PathBuf, ProviderError> {
+    Ok(data_directory()?.join("scoped").join(kind.directory()))
+}
+
+pub(crate) fn has_scoped_vault_snapshots() -> Result<bool, ProviderError> {
+    let entries = match std::fs::read_dir(scoped_store_directory(StoreKind::Vault)?) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(anyhow::Error::from(error).into()),
+    };
+    for entry in entries {
+        let name = entry.map_err(anyhow::Error::from)?.file_name();
+        if name
+            .as_encoded_bytes()
+            .strip_suffix(b".bin")
+            .is_some_and(|key| key.len() == 64 && key.iter().all(u8::is_ascii_hexdigit))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 pub(crate) fn store_file_path(
     provider_id: &str,
     kind: StoreKind,
@@ -432,12 +455,12 @@ pub(crate) fn store_file_path(
                 "Invalid scoped cache ID".into(),
             ));
         }
-        (data_directory()?.join("scoped"), key)
+        (scoped_store_directory(kind)?, key)
     } else {
         validate_provider_id(provider_id)?;
-        (data_directory()?, provider_id)
+        (data_directory()?.join(kind.directory()), provider_id)
     };
-    Ok(root.join(kind.directory()).join(format!("{name}.bin")))
+    Ok(root.join(format!("{name}.bin")))
 }
 
 pub(crate) fn validate_provider_id(provider_id: &str) -> Result<(), ProviderError> {

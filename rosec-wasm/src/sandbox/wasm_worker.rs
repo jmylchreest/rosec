@@ -1440,6 +1440,91 @@ mod tests {
     }
 
     #[test]
+    fn proton_online_unlock_uses_saved_registration_during_cache_cleanup() {
+        use rosec_core::{Capability, Provider, UnlockInput};
+        use std::fs;
+
+        crate::cache::tests::with_tmp_home(|| {
+            tokio::runtime::Runtime::new().unwrap().block_on(async {
+                let tmp = tempfile::tempdir().unwrap();
+                let path = tmp.path().join("config.toml");
+                let mut cfg = cache_fixture_config(false);
+                cfg.kind = "protonpass".into();
+                let open = |enabled| {
+                    fs::write(
+                        &path,
+                        format!(
+                            "[[provider]]\nid='{}'\nkind='protonpass'\noffline_cache={enabled}\n",
+                            cfg.id
+                        ),
+                    )
+                    .unwrap();
+                    let entry = rosec_core::config_load::load(&path)
+                        .unwrap()
+                        .config
+                        .provider
+                        .remove(0);
+                    let mut config = cfg.clone();
+                    config.offline_cache = enabled;
+                    crate::WasmProvider::new_for_config(config, &path, &entry).unwrap()
+                };
+                let provider = open(true);
+                provider
+                    .unlock(UnlockInput::WithRegistration {
+                        password: "primary".to_owned().into(),
+                        registration_fields: std::collections::HashMap::from([(
+                            "personal_access_token".into(),
+                            "test-token".to_owned().into(),
+                        )]),
+                    })
+                    .await
+                    .unwrap();
+                let snapshot = crate::cache::store_file_path(
+                    provider.cache_id(),
+                    crate::cache::StoreKind::Vault,
+                )
+                .unwrap();
+                drop(provider);
+                fs::remove_file(&snapshot).unwrap();
+                fs::create_dir(&snapshot).unwrap();
+                drop(open(false));
+                let pending = open(true);
+                assert!(!pending.capabilities().contains(&Capability::LoginPassword));
+                pending
+                    .unlock(UnlockInput::Password("primary".to_owned().into()))
+                    .await
+                    .unwrap();
+                assert!(snapshot.is_dir());
+                fs::remove_dir(&snapshot).unwrap();
+                // Simulate a legacy revocation marker that cannot be unlinked.
+                let enrollments = crate::cache::data_directory().unwrap().join("enrollments");
+                let scope = fs::read_dir(enrollments)
+                    .unwrap()
+                    .next()
+                    .unwrap()
+                    .unwrap()
+                    .path();
+                let marker = scope.join(format!("{}.revoke", cfg.id));
+                fs::create_dir(&marker).unwrap();
+                let still_pending = open(true);
+                still_pending
+                    .unlock(UnlockInput::Password("primary".to_owned().into()))
+                    .await
+                    .unwrap();
+                assert!(
+                    !still_pending
+                        .capabilities()
+                        .contains(&Capability::LoginPassword)
+                );
+                fs::remove_dir(marker).unwrap();
+                let mut loaded = rosec_core::config_load::load(&path).unwrap().config;
+                crate::enrollment::tests::reconcile(&path, &mut loaded).unwrap();
+                assert!(pending.capabilities().contains(&Capability::LoginPassword));
+            });
+        });
+    }
+
+    #[test]
     fn provider_registration_survives_restart_and_rejects_wrong_password() {
         use rosec_core::{Provider, UnlockInput};
         use zeroize::Zeroizing;
