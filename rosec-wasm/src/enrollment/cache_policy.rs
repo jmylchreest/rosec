@@ -120,13 +120,20 @@ impl Revocations {
         Ok(())
     }
 
-    fn inspect(&mut self, root: &Path, dir: &Path, config: &Config) -> Result<bool> {
+    fn inspect<'a>(
+        &mut self,
+        root: &Path,
+        dir: &Path,
+        config: &Config,
+        policy_for: &impl Fn(&str) -> Option<&'a PluginPolicy>,
+    ) -> Result<bool> {
         let mut changed = false;
         let mut snapshots_present = None;
         for entry in config.provider.iter().filter(|entry| !entry.offline_cache) {
-            let Some(configured) = crate::login_slot_policy::configured_binding(entry) else {
+            if crate::login_slot_policy::configured_binding(entry).is_none() {
                 continue;
-            };
+            }
+            let policy = policy_for(&entry.kind);
             let record = record_name(&entry.id);
             let path = dir.join(format!("{record}.owner"));
             let owner = read_record::<Owner>(&path)?;
@@ -136,8 +143,8 @@ impl Revocations {
                 None
             };
             if owner.is_none()
-                && entry.kind == "bitwarden-pm"
-                && !entry.options.contains_key("device_id")
+                && (policy.is_none()
+                    || (entry.kind == "bitwarden-pm" && !entry.options.contains_key("device_id")))
                 && receipt.is_none()
             {
                 let present = match snapshots_present {
@@ -149,7 +156,7 @@ impl Revocations {
                 }
             }
 
-            let binding = scoped_snapshot_binding(root, entry, configured)?;
+            let binding = scoped_snapshot_binding(root, entry, policy)?;
             let current = owner.as_ref().filter(|owner| owner.binding == binding);
             let receipt_owner = if owner.is_some() && current.is_none() {
                 live_receipt(dir, &record)?
@@ -226,11 +233,17 @@ pub(super) fn preserve_orphan_revocation(
 pub(super) fn scoped_snapshot_binding(
     root: &Path,
     entry: &ProviderEntry,
-    configured: [u8; 32],
+    policy: Option<&PluginPolicy>,
 ) -> Result<[u8; 32]> {
+    let policy = policy.with_context(|| {
+        format!(
+            "plugin policy for '{}' is unavailable during cache revocation",
+            entry.kind
+        )
+    })?;
     Enrollment::scope(
         root,
-        crate::login_slot_policy::snapshot_binding(entry, configured)?,
+        crate::login_slot_policy::snapshot_binding(entry, policy)?,
     )
 }
 
@@ -263,6 +276,18 @@ fn live_receipt(dir: &Path, record: &str) -> Result<Option<LogoutRecord>> {
 
 /// Validate the whole batch before a single atomic replacement makes it visible.
 pub fn record_cache_revocations(root: &Path, config: &Config) -> Result<()> {
+    let registry = enrollment_registry(config);
+    record_cache_revocations_with_policies(root, config, &|kind| {
+        registry.get(kind).map(|p| &p.policy)
+    })
+}
+
+/// Publish revocations using the policies selected for this configuration.
+pub fn record_cache_revocations_with_policies<'a>(
+    root: &Path,
+    config: &Config,
+    policy_for: &impl Fn(&str) -> Option<&'a PluginPolicy>,
+) -> Result<()> {
     if !config.provider.iter().any(|entry| {
         !entry.offline_cache && crate::login_slot_policy::configured_binding(entry).is_some()
     }) {
@@ -277,7 +302,7 @@ pub fn record_cache_revocations(root: &Path, config: &Config) -> Result<()> {
         Err(error) if error.kind() == ErrorKind::NotFound => {
             // Attach takes this lock before validating its config or creating an owner.
             // An unused provider should not require a writable data directory.
-            if !Revocations::default().inspect(root, &dir, config)?
+            if !Revocations::default().inspect(root, &dir, config, policy_for)?
                 && !dir.join(".lock").try_exists()?
             {
                 return Ok(());
@@ -292,7 +317,7 @@ pub fn record_cache_revocations(root: &Path, config: &Config) -> Result<()> {
         "configuration changed during revocation"
     );
     let mut journal = Revocations::load(&dir)?;
-    if journal.inspect(root, &dir, config)? {
+    if journal.inspect(root, &dir, config, policy_for)? {
         journal.save(&dir)?;
     } else if !journal.0.is_empty() {
         // Retry durability if an earlier rename succeeded but directory sync failed.
@@ -305,6 +330,7 @@ pub fn record_cache_revocations(root: &Path, config: &Config) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::enrollment::tests::{fixture_policy, reconcile, record_cache_revocations};
 
     fn config_at(path: &Path, text: &str) -> Config {
         fs::write(path, text).unwrap();
@@ -538,8 +564,9 @@ mod tests {
             let attach_device = |id: &str| {
                 fs::write(data.join("device_id"), id).unwrap();
                 let e = &enabled.provider[0];
-                let configured = crate::login_slot_policy::configured_binding(e).unwrap();
-                let binding = crate::login_slot_policy::snapshot_binding(e, configured).unwrap();
+                let binding =
+                    crate::login_slot_policy::snapshot_binding(e, fixture_policy(&e.kind).unwrap())
+                        .unwrap();
                 Enrollment::attach(&path, &e.id, binding, e).unwrap()
             };
             let first = dummy_snapshot(&attach_device("device-a"));
@@ -776,6 +803,92 @@ mod tests {
                 ),
             );
             record_cache_revocations(&path, &disabled).unwrap();
+        });
+    }
+
+    #[test]
+    fn policy_defaulted_endpoint_retains_registration() {
+        cache::tests::with_tmp_home(|| {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("config.toml");
+            let text = "[[provider]]\nid='work'\nkind='protonpass'\n";
+            let config = config_at(&path, text);
+            let entry = &config.provider[0];
+            let policy = crate::policy::PluginPolicy::from_toml_bytes(
+                b"schema_version=1\nkind='protonpass'\nname='Proton fixture'\n[options]\noptional=['api_url']\n[options.defaults]\napi_url='https://example.test'\n"
+            ).unwrap();
+            let mut effective = entry.clone();
+            effective
+                .options
+                .insert("api_url".into(), "https://example.test".into());
+            let binding = crate::login_slot_policy::configured_binding(&effective).unwrap();
+            let owner = Enrollment::attach(&path, &entry.id, binding, entry).unwrap();
+            let token =
+                crate::wasm_cred::RegisteredToken::seal(&owner.storage_id, "fixture", "fixture")
+                    .unwrap();
+            owner
+                .replace_registration(owner.revision().unwrap(), token)
+                .unwrap();
+            let snapshot = dummy_snapshot(&owner);
+            let mut disabled = config_at(&path, &format!("{text}offline_cache=false\n"));
+            assert!(record_cache_revocations_with_policies(&path, &disabled, &|_| None).is_err());
+            owner.current_guard().unwrap();
+            record_cache_revocations_with_policies(&path, &disabled, &|_| Some(&policy)).unwrap();
+            reconcile_with_policies(&path, &mut disabled, &|_| Some(&policy)).unwrap();
+            assert!(!snapshot.exists());
+            let replacement =
+                Enrollment::attach(&path, &entry.id, binding, &disabled.provider[0]).unwrap();
+            assert_eq!(owner.storage_id, replacement.storage_id);
+            assert_eq!(
+                replacement
+                    .registration()
+                    .unwrap()
+                    .unwrap()
+                    .open(&replacement.storage_id, "fixture")
+                    .unwrap()
+                    .as_str(),
+                "fixture"
+            );
+            reconcile_with_policies(&path, &mut disabled, &|_| Some(&policy)).unwrap();
+            replacement.current_guard().unwrap();
+        });
+    }
+
+    #[test]
+    fn missing_managed_device_defers_revocation() {
+        cache::tests::with_tmp_home(|| {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("config.toml");
+            let opts = "[provider.options]\nemail='me'\n";
+            let base = "[[provider]]\nid='work'\nkind='bitwarden-pm'\n";
+            let active = config_at(&path, &format!("{base}{opts}"));
+            let device = cache::data_directory().unwrap().join("device_id");
+            fs::create_dir_all(device.parent().unwrap()).unwrap();
+            fs::write(&device, "device-a").unwrap();
+            let e = &active.provider[0];
+            let binding =
+                crate::login_slot_policy::snapshot_binding(e, fixture_policy(&e.kind).unwrap())
+                    .unwrap();
+            let owner = Enrollment::attach(&path, &e.id, binding, e).unwrap();
+            let snapshot = dummy_snapshot(&owner);
+            fs::remove_file(&device).unwrap();
+            let mut disabled = config_at(
+                &path,
+                &format!("{base}enabled=false\noffline_cache=false\n{opts}"),
+            );
+            assert!(record_cache_revocations(&path, &disabled).is_err());
+            assert!(reconcile(&path, &mut disabled).is_err());
+            assert!(snapshot.is_file());
+            owner.current_guard().unwrap();
+            fs::write(&device, "  \n").unwrap();
+            assert!(record_cache_revocations(&path, &disabled).is_err());
+            assert!(reconcile(&path, &mut disabled).is_err());
+            owner.current_guard().unwrap();
+            fs::write(&device, "device-a").unwrap();
+            record_cache_revocations(&path, &disabled).unwrap();
+            reconcile(&path, &mut disabled).unwrap();
+            assert!(!snapshot.exists());
+            assert!(Revocations::load(&owner.directory).unwrap().0.is_empty());
         });
     }
 }

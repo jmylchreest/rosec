@@ -13,8 +13,9 @@ use sha2::{Digest, Sha256};
 
 use crate::cache::{self, login_slot};
 mod cache_policy;
-pub use cache_policy::record_cache_revocations;
+use crate::policy::PluginPolicy;
 use cache_policy::{Revocations, preserve_orphan_revocation};
+pub use cache_policy::{record_cache_revocations, record_cache_revocations_with_policies};
 
 #[derive(Debug, thiserror::Error)]
 #[error("cannot identify the provider enrollment: {cause}")]
@@ -1011,6 +1012,31 @@ pub fn detach(config_path: &Path, id: &str) -> Result<Option<ProviderEntry>> {
 
 /// Reconcile only an accepted config. Reflect completed config edits in the caller's copy.
 pub fn reconcile(config_path: &Path, config: &mut Config) -> Result<()> {
+    let registry = enrollment_registry(config);
+    reconcile_with_policies(config_path, config, &|kind| {
+        registry.get(kind).map(|p| &p.policy)
+    })
+}
+
+fn enrollment_registry(config: &Config) -> crate::PluginRegistry {
+    if !config.provider.iter().any(|entry| {
+        !entry.offline_cache && crate::login_slot_policy::configured_binding(entry).is_some()
+    }) {
+        return crate::PluginRegistry::default();
+    }
+    crate::discovery::scan_plugins(
+        config.service.wasm_prefer,
+        config.service.wasm_verify,
+        &config.service.wasm_trusted_key,
+    )
+}
+
+/// Reconcile using the same discovered policies as the provider loader.
+pub fn reconcile_with_policies<'a>(
+    config_path: &Path,
+    config: &mut Config,
+    policy_for: &impl Fn(&str) -> Option<&'a PluginPolicy>,
+) -> Result<()> {
     let dir = directory(config_path)?;
     if !dir.try_exists()? || !config_path.try_exists()? {
         return Ok(());
@@ -1026,7 +1052,7 @@ pub fn reconcile(config_path: &Path, config: &mut Config) -> Result<()> {
     let mut failure = None;
     for entry in fs::read_dir(&dir)? {
         let path = entry?.path();
-        if let Err(error) = reconcile_record(config_path, &dir, &path, config) {
+        if let Err(error) = reconcile_record(config_path, &dir, &path, config, policy_for) {
             tracing::warn!(record = %path.display(), %error, "could not reconcile provider enrollment");
             failure = Some(error);
         }
@@ -1035,7 +1061,13 @@ pub fn reconcile(config_path: &Path, config: &mut Config) -> Result<()> {
     failure.map_or(Ok(()), Err)
 }
 
-fn reconcile_record(root: &Path, dir: &Path, path: &Path, config: &mut Config) -> Result<()> {
+fn reconcile_record<'a>(
+    root: &Path,
+    dir: &Path,
+    path: &Path,
+    config: &mut Config,
+    policy_for: &impl Fn(&str) -> Option<&'a PluginPolicy>,
+) -> Result<()> {
     let Some(ext @ ("owner" | "detach" | "revoke")) = path.extension().and_then(|ext| ext.to_str())
     else {
         return Ok(());
@@ -1077,9 +1109,10 @@ fn reconcile_record(root: &Path, dir: &Path, path: &Path, config: &mut Config) -
         let Some((entry, binding)) = configured else {
             return forget(dir, record);
         };
-        if owner.configured != binding
-            || (!entry.offline_cache
-                && owner.binding != cache_policy::scoped_snapshot_binding(root, entry, binding)?)
+        if (!entry.offline_cache
+            && owner.binding
+                != cache_policy::scoped_snapshot_binding(root, entry, policy_for(&entry.kind))?)
+            || owner.configured != binding
         {
             return forget(dir, record);
         }
@@ -1106,9 +1139,36 @@ pub(crate) fn fixture_provider(config: crate::WasmProviderConfig) -> crate::Wasm
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    const ENTRY: &str = "[[provider]]\nid='work'\nkind='bitwarden-pm'\n";
+    pub(crate) fn fixture_policy(kind: &str) -> Option<&'static PluginPolicy> {
+        use std::sync::LazyLock;
+        static BITWARDEN: LazyLock<PluginPolicy> = LazyLock::new(|| {
+            PluginPolicy::from_toml_bytes(include_bytes!(
+                "../../rosec-bitwarden-pm/rosec_bitwarden_pm.wasm.policy.toml"
+            ))
+            .unwrap()
+        });
+        static PROTON: LazyLock<PluginPolicy> = LazyLock::new(|| {
+            PluginPolicy::from_toml_bytes(include_bytes!(
+                "../../rosec-protonpass/rosec_protonpass.wasm.policy.toml"
+            ))
+            .unwrap()
+        });
+        match kind {
+            "bitwarden-pm" => Some(&BITWARDEN),
+            "protonpass" => Some(&PROTON),
+            _ => None,
+        }
+    }
+    pub(crate) fn reconcile(path: &Path, cfg: &mut Config) -> Result<()> {
+        reconcile_with_policies(path, cfg, &fixture_policy)
+    }
+    pub(crate) fn record_cache_revocations(path: &Path, cfg: &Config) -> Result<()> {
+        record_cache_revocations_with_policies(path, cfg, &fixture_policy)
+    }
+    const ENTRY: &str =
+        "[[provider]]\nid='work'\nkind='bitwarden-pm'\noptions.device_id='fixture'\n";
 
     fn attach(path: &Path) -> Enrollment {
         let config = rosec_core::config_load::load(path).unwrap().config;
@@ -1131,7 +1191,7 @@ mod tests {
             for (index, id) in ids.iter().enumerate() {
                 let kind = ["bitwarden-pm", "protonpass"][index % 2];
                 entries.push_str(&format!(
-                    "[[provider]]\nid='{id}'\nkind='{kind}'\noffline_cache=false\n"
+                    "[[provider]]\nid='{id}'\nkind='{kind}'\noffline_cache=false\noptions.device_id='fixture'\n"
                 ));
             }
             fs::write(&path, &entries).unwrap();
@@ -1312,7 +1372,9 @@ mod tests {
             let tmp = tempfile::tempdir().unwrap();
             let config = tmp.path().join("config.toml");
             for kind in ["bitwarden-pm", "protonpass"] {
-                let entry = format!("[[provider]]\nid='{kind}'\nkind='{kind}'\n");
+                let entry = format!(
+                    "[[provider]]\nid='{kind}'\nkind='{kind}'\noptions.device_id='fixture'\n"
+                );
                 fs::write(&config, &entry).unwrap();
                 let open = || {
                     let loaded = rosec_core::config_load::load(&config).unwrap().config;
@@ -1831,11 +1893,7 @@ mod tests {
                 assert!(old.current_guard().is_err());
                 fs::remove_dir(&auth).unwrap();
                 if replace {
-                    fs::write(
-                        &path,
-                        format!("{ENTRY}[provider.options]\nemail='new@example.test'\n"),
-                    )
-                    .unwrap();
+                    fs::write(&path, format!("{ENTRY}options.email='new@example.test'\n")).unwrap();
                 }
                 reconcile_disk(&path);
                 let config = rosec_core::config_load::load(&path).unwrap().config;

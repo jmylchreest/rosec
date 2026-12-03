@@ -1518,7 +1518,7 @@ mod tests {
                 );
                 fs::remove_dir(marker).unwrap();
                 let mut loaded = rosec_core::config_load::load(&path).unwrap().config;
-                crate::enrollment::reconcile(&path, &mut loaded).unwrap();
+                crate::enrollment::tests::reconcile(&path, &mut loaded).unwrap();
                 assert!(pending.capabilities().contains(&Capability::LoginPassword));
             });
         });
