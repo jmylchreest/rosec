@@ -1074,7 +1074,7 @@ impl SecretsManagerFixture {
     fn open(&self) -> WasmProvider {
         let config_path = self.config_dir.path().join("config.toml");
         let mut config = rosec_core::config_load::load(&config_path).unwrap().config;
-        crate::enrollment::reconcile(&config_path, &mut config).unwrap();
+        crate::enrollment::tests::reconcile(&config_path, &mut config).unwrap();
         let entry = &config.provider[0];
         WasmProvider::new_for_config(
             WasmProviderConfig {

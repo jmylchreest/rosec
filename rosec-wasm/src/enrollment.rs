@@ -1179,6 +1179,12 @@ pub(crate) mod tests {
             ))
             .unwrap()
         });
+        static BITWARDEN_SM: LazyLock<PluginPolicy> = LazyLock::new(|| {
+            PluginPolicy::from_toml_bytes(include_bytes!(
+                "../../rosec-bitwarden-sm/rosec_bitwarden_sm.wasm.policy.toml"
+            ))
+            .unwrap()
+        });
         static PROTON: LazyLock<PluginPolicy> = LazyLock::new(|| {
             PluginPolicy::from_toml_bytes(include_bytes!(
                 "../../rosec-protonpass/rosec_protonpass.wasm.policy.toml"
@@ -1187,6 +1193,7 @@ pub(crate) mod tests {
         });
         match kind {
             "bitwarden-pm" => Some(&BITWARDEN),
+            "bitwarden-sm" => Some(&BITWARDEN_SM),
             "protonpass" => Some(&PROTON),
             _ => None,
         }
