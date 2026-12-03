@@ -408,6 +408,18 @@ impl WasmProvider {
         Ok(Some(guard))
     }
 
+    fn restore_owner_guard(
+        &self,
+        revision: Option<u64>,
+        slot_tag: Option<[u8; 32]>,
+    ) -> Result<Option<std::fs::File>, ProviderError> {
+        let guard = self.unlock_owner_guard(revision, slot_tag)?;
+        if let Some(owner) = &self.enrollment {
+            owner.require_cache_enabled()?;
+        }
+        Ok(guard)
+    }
+
     async fn unlock_from_cache(
         &self,
         generation: u64,
@@ -455,7 +467,7 @@ impl WasmProvider {
         };
 
         let tag = version.map(|v| v.tag);
-        let owner_guard = self.unlock_owner_guard(revision, tag)?;
+        let owner_guard = self.restore_owner_guard(revision, tag)?;
         let resp: SimpleResponse = self
             .worker
             .call_for_generation(generation, move |plugin| {
@@ -489,7 +501,7 @@ impl WasmProvider {
             Ok(())
         };
         let result = self.worker.commit_for_generation(generation, || {
-            let _owner = self.unlock_owner_guard(revision, tag)?;
+            let _owner = self.restore_owner_guard(revision, tag)?;
             publish()
         });
         if result.is_err() {

@@ -257,6 +257,8 @@ struct Owner {
     active_tag: Option<[u8; 32]>,
     #[serde(default)]
     snapshot_key: Option<[u8; 32]>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    offline_cache_disabled: bool,
 }
 
 pub(crate) struct SessionCheck {
@@ -388,6 +390,35 @@ fn cleanup_owner(dir: &Path, record: &str, eligible: bool) -> Result<()> {
     Ok(())
 }
 
+/// Call with the enrollment directory locked. Record revocation before removing
+/// files, so interrupted cleanup cannot revive an old snapshot on re-enable.
+fn apply_cache_policy(path: &Path, owner: &mut Owner, enabled: bool) -> Result<()> {
+    if !enabled && !owner.offline_cache_disabled {
+        owner.offline_cache_disabled = true;
+        owner.active_epoch = None;
+        owner.active_tag = None;
+        owner.snapshot_key = None;
+        owner.revision = owner
+            .revision
+            .checked_add(1)
+            .context("enrollment revision exhausted")?;
+        write_record(path, owner)?;
+    }
+    if owner.offline_cache_disabled {
+        let slot = login_slot::delete(&owner.storage_id());
+        let snapshot = cache::delete_cache_file(&format!("scoped:{}", hex(&owner.binding)));
+        let cleanup = slot.and(snapshot);
+        if enabled {
+            cleanup?;
+            owner.offline_cache_disabled = false;
+            write_record(path, owner)?;
+        } else if let Err(error) = cleanup {
+            tracing::warn!(%error, "offline cache revoked; file cleanup deferred");
+        }
+    }
+    Ok(())
+}
+
 fn forget(dir: &Path, record: &str) -> Result<()> {
     let journal = dir.join(format!("{record}.detach"));
     write_record(&journal, &Removal::Forgotten)?;
@@ -443,7 +474,9 @@ impl Enrollment {
     ) -> Result<Option<login_slot::LoginSlot>, ProviderError> {
         let _guard = self.current_guard()?;
         let owner = self.current_owner()?;
-        if owner.snapshot_key.is_none() && owner.active_tag.is_none() {
+        if owner.offline_cache_disabled
+            || (owner.snapshot_key.is_none() && owner.active_tag.is_none())
+        {
             return Ok(None);
         }
         Ok(login_slot::load(&self.storage_id, binding)?.filter(|slot| {
@@ -473,6 +506,9 @@ impl Enrollment {
         let _sync = self.sync_guard()?;
         let _guard = lock(&self.directory)?;
         let owner = self.current_owner()?;
+        if owner.offline_cache_disabled {
+            return Err(ProviderError::Locked);
+        }
         let epoch = self.epoch(&owner)?.ok_or(ProviderError::Locked)?;
         Ok((owner.revision, epoch))
     }
@@ -499,9 +535,10 @@ impl Enrollment {
     ) -> Result<T, ProviderError> {
         let _guard = lock(&self.directory)?;
         let mut owner = self.current_owner()?;
-        if authenticated_revision
-            .as_deref()
-            .is_some_and(|rev| *rev != owner.revision)
+        if owner.offline_cache_disabled
+            || authenticated_revision
+                .as_deref()
+                .is_some_and(|rev| *rev != owner.revision)
         {
             return Err(ProviderError::Locked);
         }
@@ -550,7 +587,8 @@ impl Enrollment {
     ) -> Result<(), ProviderError> {
         let _guard = lock(&self.directory)?;
         let mut owner = self.current_owner()?;
-        if self.epoch(&owner)? != Some(epoch)
+        if owner.offline_cache_disabled
+            || self.epoch(&owner)? != Some(epoch)
             || owner.revision != revision
             || owner.snapshot_key.is_some_and(|key| key != key_id)
         {
@@ -699,6 +737,7 @@ impl Enrollment {
                     active_epoch: None,
                     active_tag: None,
                     snapshot_key: None,
+                    offline_cache_disabled: false,
                     logout_id: None,
                 };
                 if crate::login_slot_policy::registration_field(&expected.kind).is_some()
@@ -716,6 +755,7 @@ impl Enrollment {
             owner.logout_id = Some(logout.id);
             write_record(&path, &owner)?;
         }
+        apply_cache_policy(&path, &mut owner, expected.offline_cache)?;
         Ok(Self {
             directory,
             record_name: record.into_owned(),
@@ -741,6 +781,13 @@ impl Enrollment {
             return Err(ProviderError::Locked);
         }
         Ok(owner)
+    }
+
+    pub(crate) fn require_cache_enabled(&self) -> Result<(), ProviderError> {
+        if self.current_owner()?.offline_cache_disabled {
+            return Err(ProviderError::NotSupported);
+        }
+        Ok(())
     }
 
     fn detach_pending(&self) -> Result<bool, ProviderError> {
@@ -944,17 +991,18 @@ fn reconcile_record(root: &Path, dir: &Path, path: &Path, config: &mut Config) -
                 config.provider.retain(|p| p.id != removed.id);
             }
         }
-    } else if !dir.join(format!("{record}.detach")).try_exists()? {
-        let configured =
-            entry_for_record(config, record).and_then(crate::login_slot_policy::configured_binding);
-        let retained = match configured {
-            Some(binding) => {
-                read_record::<Owner>(path)?.is_none_or(|owner| owner.configured == binding)
+    } else if !dir.join(format!("{record}.detach")).try_exists()?
+        && let Some(mut owner) = read_record::<Owner>(path)?
+    {
+        let configured = entry_for_record(config, record)
+            .and_then(|entry| Some((entry, crate::login_slot_policy::configured_binding(entry)?)));
+        match configured {
+            Some((entry, binding)) if owner.configured == binding => {
+                if !entry.offline_cache {
+                    apply_cache_policy(path, &mut owner, false)?;
+                }
             }
-            None => false,
-        };
-        if !retained && path.try_exists()? {
-            forget(dir, record)?;
+            _ => forget(dir, record)?,
         }
     }
     Ok(())
@@ -1163,6 +1211,87 @@ mod tests {
             assert!(first.current_guard().is_err());
         });
     }
+    #[test]
+    fn disabling_offline_cache_revokes_enrollment_across_reload_and_restart() {
+        cache::tests::with_tmp_home(|| {
+            let tmp = tempfile::tempdir().unwrap();
+            let config = tmp.path().join("config.toml");
+            for kind in ["bitwarden-pm", "protonpass"] {
+                let entry = format!("[[provider]]\nid='{kind}'\nkind='{kind}'\n");
+                fs::write(&config, &entry).unwrap();
+                let open = || {
+                    let loaded = rosec_core::config_load::load(&config).unwrap().config;
+                    let entry = &loaded.provider[0];
+                    let binding = crate::login_slot_policy::configured_binding(entry).unwrap();
+                    Enrollment::attach(&config, &entry.id, binding, entry)
+                };
+                let owner = open().unwrap();
+                let mut revision = owner.revision().unwrap();
+                if kind == "protonpass" {
+                    let credential = crate::wasm_cred::RegisteredToken::seal(
+                        &owner.storage_id,
+                        "primary",
+                        "test-token",
+                    )
+                    .unwrap();
+                    revision = owner.replace_registration(revision, credential).unwrap();
+                }
+                assert_eq!(owner.revision().unwrap(), revision);
+                let registration = owner.registration().unwrap().map(|r| r.salt);
+                let (mut revision, epoch) = owner.authorization().unwrap();
+                let snapshot =
+                    cache::store_file_path(&owner.cache_id, cache::StoreKind::Vault).unwrap();
+                let key = [1; 32];
+                let tag = [2; 32];
+                owner
+                    .publish_snapshot(key, Some(&mut revision), || Ok(()))
+                    .unwrap();
+                owner
+                    .activate(revision, epoch, key, tag, || Ok(()))
+                    .unwrap();
+                fs::create_dir_all(&snapshot).unwrap();
+
+                // A blocked unlink must still revoke the old slot and prevent re-enable.
+                fs::write(&config, format!("{entry}offline_cache=false\n")).unwrap();
+                reconcile_disk(&config);
+                let disabled = open().unwrap();
+                assert!(disabled.require_cache_enabled().is_err());
+                assert!(owner.require_active(tag).is_err());
+                assert!(
+                    owner
+                        .publish_snapshot::<()>(key, None, || panic!("stale sync"))
+                        .is_err()
+                );
+
+                fs::write(&config, &entry).unwrap();
+                assert!(open().is_err());
+                fs::remove_dir(&snapshot).unwrap();
+                fs::write(&snapshot, b"old snapshot").unwrap();
+                let reopened = open().unwrap();
+                assert!(!snapshot.exists());
+                assert!(reopened.require_active(tag).is_err());
+                assert_eq!(
+                    reopened.registration().unwrap().map(|r| r.salt),
+                    registration
+                );
+                assert!(
+                    reopened
+                        .activate(revision, epoch, key, tag, || Ok(()))
+                        .is_err()
+                );
+
+                let (mut fresh_revision, fresh_epoch) = reopened.authorization().unwrap();
+                reopened
+                    .publish_snapshot(key, Some(&mut fresh_revision), || Ok(()))
+                    .unwrap();
+                reopened
+                    .activate(fresh_revision, fresh_epoch, key, [3; 32], || Ok(()))
+                    .unwrap();
+                assert!(reopened.require_active([3; 32]).is_ok());
+            }
+        });
+    }
+
     #[test]
     fn interrupted_session_check_requires_new_auth_even_after_cache_restore() {
         cache::tests::with_tmp_home(|| {
