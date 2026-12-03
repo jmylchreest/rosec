@@ -13,8 +13,8 @@ use sha2::{Digest, Sha256};
 
 use crate::cache::{self, login_slot};
 mod cache_policy;
-use cache_policy::Revocations;
 pub use cache_policy::record_cache_revocations;
+use cache_policy::{Revocations, preserve_orphan_revocation};
 
 #[derive(Debug, thiserror::Error)]
 #[error("cannot identify the provider enrollment: {cause}")]
@@ -399,7 +399,7 @@ fn cleanup_owner(dir: &Path, record: &str, eligible_id: Option<&str>) -> Result<
         let store = owner.storage_id();
         if owner.offline_cache_disabled
             || path.with_extension("revoke").try_exists()?
-            || Revocations::load(dir)?.contains(&owner)
+            || Revocations::load(dir)?.contains(&owner.binding)
         {
             cache::delete_cache_file(&format!("scoped:{}", hex(&owner.binding)))?;
         }
@@ -410,22 +410,8 @@ fn cleanup_owner(dir: &Path, record: &str, eligible_id: Option<&str>) -> Result<
         unlink(&path.with_extension("revoke"))?;
         unlink(&path)?;
     } else if let Some(id) = eligible_id {
-        migrate_orphan_marker(dir, record, id)?;
+        preserve_orphan_revocation(dir, record, id, None)?;
         LogoutReceipt::retire(dir, record, None)?;
-    }
-    Ok(())
-}
-
-/// Older revocations named only the provider ID. Recover the original binding
-/// before replacing the last logout receipt that can identify the missing owner.
-fn migrate_orphan_marker(dir: &Path, record: &str, id: &str) -> Result<()> {
-    let marker = dir.join(format!("{record}.revoke"));
-    if marker.try_exists()? {
-        let binding = read_record::<LogoutRecord>(&LogoutReceipt::path(dir, record)?)?
-            .and_then(|receipt| receipt.binding)
-            .context("cannot identify the owner of the pending cache revocation")?;
-        Revocations::load(dir)?.record(dir, &binding, id)?;
-        unlink(&marker)?;
     }
     Ok(())
 }
@@ -446,10 +432,10 @@ fn apply_cache_policy(
     let marker = path.with_extension("revoke");
     let dir = path.parent().context("missing enrollment directory")?;
     let mut batch = Revocations::load(dir)?;
-    if !enabled && !owner.offline_cache_disabled && !batch.contains(owner) {
-        batch.record(dir, &owner.binding, id)?;
-    }
-    if !owner.offline_cache_disabled && (batch.contains(owner) || marker.try_exists()?) {
+    if !owner.offline_cache_disabled
+        && (!enabled || batch.contains(&owner.binding) || marker.try_exists()?)
+    {
+        batch.record(dir, &owner.binding, id, Some(owner.nonce))?;
         owner.offline_cache_disabled = true;
         owner.active_epoch = None;
         owner.active_tag = None;
@@ -793,7 +779,12 @@ impl Enrollment {
                 if previous.is_some() {
                     forget(&directory, &record)?;
                 } else {
-                    migrate_orphan_marker(&directory, &record, id)?;
+                    preserve_orphan_revocation(
+                        &directory,
+                        &record,
+                        id,
+                        (!expected.offline_cache).then_some(binding),
+                    )?;
                 }
                 let mut owner = Owner {
                     registration: None,
@@ -851,7 +842,7 @@ impl Enrollment {
             .ok_or(ProviderError::Locked)?;
         if self.detach_pending()?
             || (!owner.offline_cache_disabled
-                && (Revocations::load(&self.directory)?.contains(&owner)
+                && (Revocations::load(&self.directory)?.contains(&owner.binding)
                     || path
                         .with_extension("revoke")
                         .try_exists()
@@ -1065,7 +1056,7 @@ fn reconcile_record(root: &Path, dir: &Path, path: &Path, config: &mut Config) -
         if !path.with_extension("owner").try_exists()?
             && let Some(entry) = entry_for_record(config, record)
         {
-            migrate_orphan_marker(dir, record, &entry.id)?;
+            preserve_orphan_revocation(dir, record, &entry.id, None)?;
         }
     } else if ext == "detach" {
         if let Some(removal) = read_record(path)? {
@@ -1092,9 +1083,9 @@ fn reconcile_record(root: &Path, dir: &Path, path: &Path, config: &mut Config) -
         {
             return forget(dir, record);
         }
-        if (!entry.offline_cache || entry.enabled || owner.offline_cache_disabled)
-            && let CacheCleanup::Deferred(error) =
-                apply_cache_policy(path, &mut owner, &entry.id, entry.offline_cache)?
+        // A dormant provider can still have a revocation published before its owner was updated.
+        if let CacheCleanup::Deferred(error) =
+            apply_cache_policy(path, &mut owner, &entry.id, entry.offline_cache)?
         {
             return Err(error.context("offline cache cleanup is pending"));
         }

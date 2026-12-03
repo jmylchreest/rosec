@@ -1,12 +1,27 @@
 //! Atomic publication of cache revocations for one configuration scope.
 use super::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 
-// Keys are the same scoped account hashes used for vault snapshot filenames.
-// Values identify the owner record to inspect, even if the configured ID is reused.
+// Keys are the scoped account hashes used for vault snapshots. Login wrappers
+// use a separate per-owner nonce that can disappear when an owner is replaced.
 #[derive(Default, Serialize, Deserialize)]
 #[serde(transparent)]
-pub(super) struct Revocations(BTreeMap<String, String>);
+pub(super) struct Revocations(BTreeMap<String, Revocation>);
+
+#[derive(Serialize, Deserialize)]
+struct Revocation {
+    id: String,
+    slot_owners: BTreeSet<[u8; 16]>,
+}
+
+impl Revocation {
+    fn delete_slots(&self) -> Result<()> {
+        for nonce in &self.slot_owners {
+            login_slot::delete(&format!("scoped:{}", hex(nonce)))?;
+        }
+        Ok(())
+    }
+}
 
 const JOURNAL: &str = ".cache-revocations.json";
 const MAX_JOURNAL_BYTES: u64 = 4 * 1024 * 1024;
@@ -14,7 +29,32 @@ const MAX_JOURNAL_BYTES: u64 = 4 * 1024 * 1024;
 impl Revocations {
     pub(super) fn load(dir: &Path) -> Result<Self> {
         match crate::bounded_file::read(&dir.join(JOURNAL), MAX_JOURNAL_BYTES) {
-            Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+            Ok(bytes) => {
+                #[derive(Deserialize)]
+                #[serde(untagged)]
+                enum Journal {
+                    Current(Revocations),
+                    Legacy(BTreeMap<String, String>),
+                }
+
+                Ok(match serde_json::from_slice(&bytes)? {
+                    Journal::Current(journal) => journal,
+                    Journal::Legacy(accounts) => Self(
+                        accounts
+                            .into_iter()
+                            .map(|(binding, id)| {
+                                (
+                                    binding,
+                                    Revocation {
+                                        id,
+                                        slot_owners: BTreeSet::new(),
+                                    },
+                                )
+                            })
+                            .collect(),
+                    ),
+                })
+            }
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(Self::default()),
             Err(error) => Err(error.into()),
         }
@@ -35,23 +75,46 @@ impl Revocations {
             .context("cache revocations were published; directory sync is pending")
     }
 
-    pub(super) fn contains(&self, owner: &Owner) -> bool {
-        !self.0.is_empty() && self.0.contains_key(&hex(&owner.binding))
+    pub(super) fn contains(&self, binding: &[u8; 32]) -> bool {
+        !self.0.is_empty() && self.0.contains_key(&hex(binding))
     }
 
-    pub(super) fn record(&mut self, dir: &Path, binding: &[u8; 32], id: &str) -> Result<()> {
-        if let std::collections::btree_map::Entry::Vacant(slot) = self.0.entry(hex(binding)) {
-            slot.insert(id.to_owned());
-            self.save(dir)?;
-        } else {
-            sync_record_directory(dir)?;
+    fn include(&mut self, binding: String, id: &str, owner: Option<u128>) -> bool {
+        match self.0.entry(binding) {
+            Entry::Vacant(slot) => {
+                slot.insert(Revocation {
+                    id: id.to_owned(),
+                    slot_owners: owner.map(u128::to_be_bytes).into_iter().collect(),
+                });
+                true
+            }
+            Entry::Occupied(mut slot) => {
+                owner.is_some_and(|nonce| slot.get_mut().slot_owners.insert(nonce.to_be_bytes()))
+            }
         }
-        Ok(())
     }
 
-    /// Both the login slot and the scoped vault snapshot have been cleaned up.
+    pub(super) fn record(
+        &mut self,
+        dir: &Path,
+        binding: &[u8; 32],
+        id: &str,
+        owner: Option<u128>,
+    ) -> Result<()> {
+        if self.include(hex(binding), id, owner) {
+            self.save(dir)
+        } else {
+            sync_record_directory(dir)
+        }
+    }
+
+    /// Finish cleanup for previous owners before acknowledging the account.
     pub(super) fn acknowledge(&mut self, dir: &Path, owner: &Owner) -> Result<()> {
-        if !self.0.is_empty() && self.0.remove(&hex(&owner.binding)).is_some() {
+        if !self.0.is_empty()
+            && let Entry::Occupied(slot) = self.0.entry(hex(&owner.binding))
+        {
+            slot.get().delete_slots()?;
+            slot.remove();
             self.save(dir)?;
         }
         Ok(())
@@ -67,10 +130,15 @@ impl Revocations {
             let record = record_name(&entry.id);
             let path = dir.join(format!("{record}.owner"));
             let owner = read_record::<Owner>(&path)?;
+            let receipt = if owner.is_none() {
+                live_receipt(dir, &record)?
+            } else {
+                None
+            };
             if owner.is_none()
                 && entry.kind == "bitwarden-pm"
                 && !entry.options.contains_key("device_id")
-                && !LogoutReceipt::path(dir, &record)?.try_exists()?
+                && receipt.is_none()
             {
                 let present = match snapshots_present {
                     Some(present) => present,
@@ -82,24 +150,24 @@ impl Revocations {
             }
 
             let binding = scoped_snapshot_binding(root, entry, configured)?;
-            let current = owner.filter(|owner| owner.binding == binding);
+            let current = owner.as_ref().filter(|owner| owner.binding == binding);
+            let receipt_owner = if owner.is_some() && current.is_none() {
+                live_receipt(dir, &record)?
+            } else {
+                receipt
+            }
+            .filter(|receipt| receipt.binding == Some(binding))
+            .and_then(|receipt| receipt.owner);
             let binding = hex(&binding);
-            if current
-                .as_ref()
-                .is_none_or(|owner| owner.offline_cache_disabled)
+            if current.is_none_or(|owner| owner.offline_cache_disabled)
+                && receipt_owner.is_none()
+                && !cache::store_file_path(&format!("scoped:{binding}"), cache::StoreKind::Vault)?
+                    .try_exists()?
             {
-                let snapshot =
-                    cache::store_file_path(&format!("scoped:{binding}"), cache::StoreKind::Vault)?;
-                if !snapshot.try_exists()?
-                    && (current.is_some() || !has_live_receipt(dir, &record, &binding)?)
-                {
-                    continue;
-                }
+                continue;
             }
-            if let std::collections::btree_map::Entry::Vacant(slot) = self.0.entry(binding) {
-                slot.insert(entry.id.clone());
-                changed = true;
-            }
+            let nonce = current.map(|owner| owner.nonce).or(receipt_owner);
+            changed |= self.include(binding, &entry.id, nonce);
         }
         Ok(changed)
     }
@@ -111,7 +179,7 @@ impl Revocations {
         let previous_len = journal.0.len();
         let mut failure = None;
         journal.0.retain(
-            |binding, id| match clean_retired_snapshot(dir, binding, id) {
+            |binding, target| match clean_retired_snapshot(dir, binding, target) {
                 Ok(removed) => !removed,
                 Err(error) => {
                     failure = Some(error);
@@ -126,6 +194,35 @@ impl Revocations {
     }
 }
 
+/// A missing owner's receipt may be the last copy of its slot nonce, especially
+/// for journals written before slot owners were recorded. Preserve it before
+/// replacing or retiring the receipt.
+pub(super) fn preserve_orphan_revocation(
+    dir: &Path,
+    record: &str,
+    id: &str,
+    disabling: Option<[u8; 32]>,
+) -> Result<()> {
+    let marker = dir.join(format!("{record}.revoke"));
+    let legacy = marker.try_exists()?;
+    let mut batch = Revocations::load(dir)?;
+    if !legacy && disabling.is_none() && batch.0.is_empty() {
+        return Ok(());
+    }
+    let receipt = read_record::<LogoutRecord>(&LogoutReceipt::path(dir, record)?)?;
+    if let Some((binding, nonce)) = receipt.and_then(|r| Some((r.binding?, r.owner))) {
+        if legacy || disabling == Some(binding) || batch.contains(&binding) {
+            batch.record(dir, &binding, id, nonce)?;
+        }
+    } else if legacy {
+        anyhow::bail!("cannot identify the owner of the pending cache revocation");
+    }
+    if legacy {
+        unlink(&marker)?;
+    }
+    Ok(())
+}
+
 pub(super) fn scoped_snapshot_binding(
     root: &Path,
     entry: &ProviderEntry,
@@ -137,13 +234,14 @@ pub(super) fn scoped_snapshot_binding(
     )
 }
 
-fn clean_retired_snapshot(dir: &Path, binding: &str, id: &str) -> Result<bool> {
-    let record = record_name(id);
+fn clean_retired_snapshot(dir: &Path, binding: &str, target: &Revocation) -> Result<bool> {
+    let record = record_name(&target.id);
     let path = dir.join(format!("{record}.owner"));
     if read_record::<Owner>(&path)?.is_some_and(|owner| hex(&owner.binding) == binding) {
         return Ok(false);
     }
     cache::delete_cache_file(&format!("scoped:{binding}"))?;
+    target.delete_slots()?;
     // A missing owner can return after an enrollment storage outage.
     ensure!(
         !has_live_receipt(dir, &record, binding)?,
@@ -153,8 +251,14 @@ fn clean_retired_snapshot(dir: &Path, binding: &str, id: &str) -> Result<bool> {
 }
 
 fn has_live_receipt(dir: &Path, record: &str, binding: &str) -> Result<bool> {
-    let receipt = read_record::<LogoutRecord>(&LogoutReceipt::path(dir, record)?)?;
-    Ok(receipt.is_some_and(|r| r.owner.is_some() && r.binding.is_some_and(|b| hex(&b) == binding)))
+    Ok(live_receipt(dir, record)?.is_some_and(|r| r.binding.is_some_and(|b| hex(&b) == binding)))
+}
+
+fn live_receipt(dir: &Path, record: &str) -> Result<Option<LogoutRecord>> {
+    Ok(
+        read_record::<LogoutRecord>(&LogoutReceipt::path(dir, record)?)?
+            .filter(|r| r.owner.is_some()),
+    )
 }
 
 /// Validate the whole batch before a single atomic replacement makes it visible.
@@ -548,6 +652,130 @@ mod tests {
             assert!(!data.join("enrollments").exists());
             fs::write(store.join(format!("{}.bin", "a".repeat(64))), b"snapshot").unwrap();
             assert!(record_cache_revocations(&path, &config).is_err());
+        });
+    }
+
+    #[test]
+    fn dormant_provider_finishes_published_revocation() {
+        cache::tests::with_tmp_home(|| {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("config.toml");
+            let base = "[[provider]]\nid='work'\nkind='protonpass'\n";
+            let initial = config_at(&path, base);
+            let owner = open(&path, &initial.provider[0]);
+            let snapshot = dummy_snapshot(&owner);
+            let disabled = config_at(&path, &format!("{base}offline_cache=false\n"));
+            record_cache_revocations(&path, &disabled).unwrap();
+            // Restart after publication and before the owner update.
+            let mut dormant = config_at(&path, &format!("{base}enabled=false\n"));
+            record_cache_revocations(&path, &dormant).unwrap();
+            fs::remove_file(&snapshot).unwrap();
+            fs::create_dir(&snapshot).unwrap();
+            assert!(reconcile(&path, &mut dormant).is_err());
+            fs::remove_dir(&snapshot).unwrap();
+            fs::write(&snapshot, b"old snapshot").unwrap();
+            reconcile(&path, &mut dormant).unwrap();
+            assert!(!snapshot.exists());
+            assert!(Revocations::load(&owner.directory).unwrap().0.is_empty());
+        });
+    }
+
+    #[test]
+    fn replacement_removes_original_login_wrapper() {
+        for legacy in [false, true] {
+            cache::tests::with_tmp_home(|| {
+                let tmp = tempfile::tempdir().unwrap();
+                let path = tmp.path().join("config.toml");
+                let base = "[[provider]]\nid='work'\nkind='protonpass'\n";
+                let initial = config_at(&path, base);
+                let owner = open(&path, &initial.provider[0]);
+                let snapshot = dummy_snapshot(&owner);
+                let wrapper = cache::store_file_path(&owner.storage_id, cache::StoreKind::Vault)
+                    .unwrap()
+                    .with_extension("login-slots");
+                let key = cache::derive_cache_key(b"fixture", "primary", "work").unwrap();
+                let slot = login_slot::LoginSlot::wrap(
+                    &owner.binding,
+                    b"fixture",
+                    b"login",
+                    key,
+                    "slot".into(),
+                    "PAM".into(),
+                )
+                .unwrap();
+                let (mut revision, epoch) = owner.authorization().unwrap();
+                owner
+                    .publish_snapshot(
+                        slot.key_id,
+                        SnapshotRevision::Authenticated(&mut revision),
+                        || Ok(()),
+                    )
+                    .unwrap();
+                owner.save_slot(revision, epoch, slot).unwrap();
+                assert!(wrapper.is_file());
+                let disabled = config_at(&path, &format!("{base}offline_cache=false\n"));
+                record_cache_revocations(&path, &disabled).unwrap();
+                fs::rename(
+                    owner.directory.join("work.owner"),
+                    owner.directory.join("work.saved"),
+                )
+                .unwrap();
+                if legacy {
+                    // Old journals named only the provider. Its receipt still identifies the wrapper.
+                    write_record(
+                        &owner.directory.join(JOURNAL),
+                        &BTreeMap::from([(hex(&owner.binding), "work")]),
+                    )
+                    .unwrap();
+                } else {
+                    fs::remove_file(&owner.logout.path).unwrap();
+                }
+                let saved = wrapper.with_extension("saved");
+                fs::rename(&wrapper, &saved).unwrap();
+                fs::create_dir(&wrapper).unwrap();
+                let mut restored = config_at(&path, base);
+                let replacement = open(&path, &restored.provider[0]);
+                assert_ne!(owner.storage_id, replacement.storage_id);
+                replacement.current_guard().unwrap();
+                assert!(replacement.require_cache_enabled().is_err());
+                assert!(reconcile(&path, &mut restored).is_err());
+                assert!(!Revocations::load(&owner.directory).unwrap().0.is_empty());
+                fs::remove_dir(&wrapper).unwrap();
+                fs::rename(saved, &wrapper).unwrap();
+                reconcile(&path, &mut restored).unwrap();
+                replacement.require_cache_enabled().unwrap();
+                assert!(!snapshot.exists());
+                assert!(Revocations::load(&owner.directory).unwrap().0.is_empty());
+                assert!(!wrapper.exists());
+            });
+        }
+    }
+
+    #[test]
+    fn retired_receipt_with_empty_store_skips_device_lookup() {
+        cache::tests::with_tmp_home(|| {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("config.toml");
+            let base = "[[provider]]\nid='work'\nkind='bitwarden-pm'\n";
+            let initial = config_at(
+                &path,
+                &format!("{base}[provider.options]\nemail='a'\ndevice_id='old'\n"),
+            );
+            let owner = open(&path, &initial.provider[0]);
+            detach(&path, "work").unwrap();
+            let receipt = read_record::<LogoutRecord>(&owner.logout.path)
+                .unwrap()
+                .unwrap();
+            assert!(receipt.owner.is_none());
+            assert!(!cache::has_scoped_vault_snapshots().unwrap());
+            fs::write(cache::data_directory().unwrap().join("device_id"), [255]).unwrap();
+            let disabled = config_at(
+                &path,
+                &format!(
+                    "{base}enabled=false\noffline_cache=false\n[provider.options]\nemail='b'\n"
+                ),
+            );
+            record_cache_revocations(&path, &disabled).unwrap();
         });
     }
 }
