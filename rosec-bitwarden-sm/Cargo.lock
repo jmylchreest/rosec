@@ -430,6 +430,7 @@ dependencies = [
  "extism-pdk",
  "hkdf",
  "hmac",
+ "rmp-serde",
  "serde",
  "serde_json",
  "sha2",

@@ -1225,6 +1225,16 @@ impl WasmProvider {
         result
     }
 
+    fn guest_unlock_password(&self, password: &str) -> String {
+        // The SM passphrase only protects local storage. Older SM guests still
+        // require the password field in the request, so send an empty string.
+        if self.config.kind == "bitwarden-sm" {
+            String::new()
+        } else {
+            password.to_owned()
+        }
+    }
+
     async fn authenticate_registered_token(
         &self,
         owner: &crate::enrollment::Enrollment,
@@ -1277,7 +1287,7 @@ impl WasmProvider {
             }
         };
         let request = UnlockRequest {
-            password: password.as_str().to_owned(),
+            password: self.guest_unlock_password(password),
             registration_fields: Some(HashMap::from([(field.into(), token.as_str().to_owned())])),
             auth_fields: None,
             resume_session: None,
@@ -1337,7 +1347,7 @@ impl WasmProvider {
         let request = UnlockRequest {
             resume_session: None,
             auth_state_b64,
-            password: password.as_str().to_owned(),
+            password: self.guest_unlock_password(password),
             registration_fields,
             auth_fields,
         };
@@ -1424,7 +1434,7 @@ impl WasmProvider {
         let request = UnlockRequest {
             resume_session: None,
             auth_state_b64: None,
-            password: password.as_str().to_owned(),
+            password: self.guest_unlock_password(password),
             registration_fields: Some(fields_to_plain(&fields)),
             auth_fields: None,
         };

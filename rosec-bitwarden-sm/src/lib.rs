@@ -87,16 +87,51 @@ struct OnlineSession {
     bearer_expires_at_epoch: u64,
 }
 
-const CACHE_VERSION: u32 = 1;
+const CACHE_VERSION: u32 = 2;
 const MAX_SNAPSHOT_BYTES: usize = 24 * 1024 * 1024;
 const MAX_ENCODED_SNAPSHOT_BYTES: usize = MAX_SNAPSHOT_BYTES.div_ceil(3) * 4;
+const MAX_SNAPSHOT_SECRETS: usize = 100_000;
 
 #[derive(Deserialize)]
 struct OfflineSnapshot {
     version: u32,
     organization_id: String,
     last_sync_epoch_secs: u64,
+    #[serde(deserialize_with = "read_snapshot_secrets")]
     secrets: Vec<DecryptedSecret>,
+}
+
+fn read_snapshot_secrets<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<DecryptedSecret>, D::Error> {
+    struct Secrets;
+    impl<'de> serde::de::Visitor<'de> for Secrets {
+        type Value = Vec<DecryptedSecret>;
+
+        fn expecting(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            fmt.write_str("a bounded array of secrets")
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            // MessagePack declares the count up front. Grow only for records
+            // actually present so a truncated array cannot reserve its declared size.
+            if seq
+                .size_hint()
+                .is_none_or(|count| count > MAX_SNAPSHOT_SECRETS)
+            {
+                return Err(serde::de::Error::custom("Invalid snapshot item count"));
+            }
+            let mut secrets = Vec::new();
+            while let Some(secret) = seq.next_element()? {
+                secrets.push(secret);
+            }
+            Ok(secrets)
+        }
+    }
+    deserializer.deserialize_seq(Secrets)
 }
 
 impl OfflineSnapshot {
@@ -109,7 +144,8 @@ impl OfflineSnapshot {
         if length > MAX_SNAPSHOT_BYTES {
             return None;
         }
-        let snapshot: Self = serde_json::from_slice(&bytes[..length]).ok()?;
+        // The slice reader borrows string bytes, including quotes and newlines.
+        let snapshot: Self = rmp_serde::from_slice(&bytes[..length]).ok()?;
         let mut ids = HashSet::new();
         if snapshot.version != CACHE_VERSION
             || snapshot.organization_id != organization_id
@@ -340,7 +376,7 @@ pub fn unlock(Json(req): Json<UnlockRequest>) -> FnResult<Json<SimpleResponse>> 
     let raw_token = req
         .registration_fields
         .as_ref()
-        .and_then(|rf| rf.get("access_token"))
+        .and_then(|fields| fields.access_token.as_ref())
         .map(|token| token.as_str())
         .unwrap_or("");
 
@@ -709,16 +745,21 @@ pub fn export_cache(_: ()) -> FnResult<Json<ExportCacheResponse>> {
         last_sync_epoch_secs: auth.last_sync_epoch_secs,
         secrets: &auth.secrets,
     };
-    let size = json_size(&snapshot)?;
-    if size > MAX_SNAPSHOT_BYTES {
+    let bytes = if auth.secrets.len() <= MAX_SNAPSHOT_SECRETS {
+        serialize_sensitive(MAX_SNAPSHOT_BYTES, |writer| {
+            rmp_serde::encode::write(writer, &snapshot)
+        })?
+    } else {
+        None
+    };
+    let Some(bytes) = bytes else {
         return Ok(Json(ExportCacheResponse {
             ok: false,
             error: Some("Offline snapshot exceeds the size limit".into()),
             error_kind: Some(ErrorKind::InvalidInput),
             blob_b64: None,
         }));
-    }
-    let bytes = sensitive_json_bytes(&snapshot, size)?;
+    };
     Ok(Json(ExportCacheResponse {
         ok: true,
         error: None,
@@ -729,7 +770,10 @@ pub fn export_cache(_: ()) -> FnResult<Json<ExportCacheResponse>> {
 
 // Size the output before writing any plaintext. Growing a Vec while serializing
 // can release partially filled allocations before Zeroizing gets to wipe them.
-fn json_size(value: &impl Serialize) -> serde_json::Result<usize> {
+fn serialize_sensitive<E>(
+    limit: usize,
+    write: impl Fn(&mut dyn std::io::Write) -> Result<(), E>,
+) -> Result<Option<Zeroizing<Vec<u8>>>, E> {
     struct ByteCount(usize);
     impl std::io::Write for ByteCount {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
@@ -742,17 +786,13 @@ fn json_size(value: &impl Serialize) -> serde_json::Result<usize> {
         }
     }
     let mut count = ByteCount(0);
-    serde_json::to_writer(&mut count, value)?;
-    Ok(count.0)
-}
-
-fn sensitive_json_bytes(
-    value: &impl Serialize,
-    size: usize,
-) -> serde_json::Result<Zeroizing<Vec<u8>>> {
-    let mut bytes = Zeroizing::new(vec![0; size]);
-    serde_json::to_writer(bytes.as_mut_slice(), value)?;
-    Ok(bytes)
+    write(&mut count)?;
+    if count.0 > limit {
+        return Ok(None);
+    }
+    let mut bytes = Zeroizing::new(vec![0; count.0]);
+    write(&mut bytes.as_mut_slice())?;
+    Ok(Some(bytes))
 }
 
 pub fn restore_cache(Json(req): Json<RestoreCacheRequest>) -> FnResult<Json<SimpleResponse>> {
@@ -806,7 +846,10 @@ mod sensitive_exports {
     #[plugin_fn]
     pub fn export_cache() -> FnResult<Memory> {
         let Json(response) = super::export_cache(())?;
-        let bytes = sensitive_json_bytes(&response, json_size(&response)?)?;
+        let bytes = serialize_sensitive(MAX_ENCODED_SNAPSHOT_BYTES + 1024, |writer| {
+            serde_json::to_writer(writer, &response)
+        })?
+        .ok_or_else(|| Error::msg("Offline snapshot response exceeds the size limit"))?;
         Ok(Memory::from_bytes(bytes.as_slice())?)
     }
 
@@ -1001,20 +1044,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn snapshot_encoding_sizes_escaped_fields_and_rejects_invalid_base64() {
-        let snapshot = serde_json::json!({
-            "version": CACHE_VERSION,
-            "organization_id": "fixture",
-            "last_sync_epoch_secs": 1,
-            "secrets": [{"id": "s", "key": "test", "value": "quoted\"\nvalue", "note": "λ"}],
-        });
-        let size = json_size(&snapshot).unwrap();
-        let bytes = sensitive_json_bytes(&snapshot, size).unwrap();
-        assert_eq!(bytes.as_slice(), serde_json::to_vec(&snapshot).unwrap());
-        assert!(sensitive_json_bytes(&snapshot, size - 1).is_err());
+    fn snapshot_round_trips_multiline_strings_in_a_bounded_buffer() {
+        let secret = (
+            "s",
+            "test",
+            "quoted\"\nvalue",
+            "line one\nλ",
+            None::<&str>,
+            None::<&str>,
+        );
+        let snapshot = (CACHE_VERSION, "fixture", 1_u64, [secret]);
+        let write = |writer: &mut dyn std::io::Write| rmp_serde::encode::write(writer, &snapshot);
+        let bytes = serialize_sensitive(MAX_SNAPSHOT_BYTES, write)
+            .unwrap()
+            .unwrap();
+        assert_eq!(bytes.as_slice(), rmp_serde::to_vec(&snapshot).unwrap());
+        assert!(
+            serialize_sensitive(bytes.len() - 1, write)
+                .unwrap()
+                .is_none()
+        );
         let mut encoded = B64.encode(bytes.as_slice());
         let restored = OfflineSnapshot::decode(&encoded, "fixture").unwrap();
         assert_eq!(restored.secrets[0].value.as_str(), "quoted\"\nvalue");
+        assert_eq!(restored.secrets[0].note.as_str(), "line one\nλ");
         encoded.push('!');
         assert!(OfflineSnapshot::decode(&encoded, "fixture").is_none());
     }
@@ -1027,7 +1080,14 @@ mod tests {
             "last_sync_epoch_secs": 42,
             "secrets": [{"id": "item", "key": "example", "value": "test", "note": ""}],
         });
-        let encode = |value: &serde_json::Value| B64.encode(serde_json::to_vec(value).unwrap());
+        let encode = |value: &serde_json::Value| B64.encode(rmp_serde::to_vec(value).unwrap());
+        assert!(
+            OfflineSnapshot::decode(
+                &B64.encode(serde_json::to_vec(&snapshot).unwrap()),
+                "expected-org"
+            )
+            .is_none()
+        );
         assert!(OfflineSnapshot::decode(&encode(&snapshot), "expected-org").is_some());
         assert!(OfflineSnapshot::decode(&encode(&snapshot), "different-org").is_none());
         snapshot["version"] = serde_json::json!(CACHE_VERSION + 1);
@@ -1036,5 +1096,17 @@ mod tests {
         let duplicate = snapshot["secrets"][0].clone();
         snapshot["secrets"].as_array_mut().unwrap().push(duplicate);
         assert!(OfflineSnapshot::decode(&encode(&snapshot), "expected-org").is_none());
+    }
+
+    #[test]
+    fn snapshot_rejects_an_excessive_item_count() {
+        let mut bytes = rmp_serde::to_vec(&(CACHE_VERSION, "fixture", 1_u64, [(); 0])).unwrap();
+        assert_eq!(bytes.pop(), Some(0x90)); // Empty fixarray.
+        bytes.push(0xdd); // array32.
+        bytes.extend_from_slice(&(MAX_SNAPSHOT_SECRETS as u32 + 1).to_be_bytes());
+        let error = rmp_serde::from_slice::<OfflineSnapshot>(&bytes)
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("Invalid snapshot item count"));
     }
 }

@@ -1173,10 +1173,14 @@ fn bitwarden_sm_offline_restores_latest_sync_and_revokes_on_disable() {
                 )
                 .unwrap()
                 .unwrap();
-                let payload =
-                    String::from_utf8(STANDARD.decode(encoded.as_slice()).unwrap()).unwrap();
-                assert!(!payload.contains("fixture-machine-token"));
-                assert!(!payload.contains("fixture-bearer"));
+                let payload = STANDARD.decode(encoded.as_slice()).unwrap();
+                for credential in [b"fixture-machine-token".as_slice(), b"fixture-bearer"] {
+                    assert!(
+                        !payload
+                            .windows(credential.len())
+                            .any(|part| part == credential)
+                    );
+                }
             }
             drop(provider);
             drop(server);
