@@ -1118,14 +1118,105 @@ async fn enroll_secrets_manager(fixture: &SecretsManagerFixture) -> WasmProvider
 }
 
 fn secrets_manager_registration() -> UnlockInput {
+    secrets_manager_registration_with(PASSWORD, "fixture-machine-token")
+}
+
+fn secrets_manager_registration_with(password: &str, client_secret: &str) -> UnlockInput {
     let token = format!(
-        "0.00000000-0000-0000-0000-000000000001.fixture-machine-token:{}",
+        "0.00000000-0000-0000-0000-000000000001.{client_secret}:{}",
         STANDARD.encode([0; 16]),
     );
     UnlockInput::WithRegistration {
-        password: PASSWORD.to_owned().into(),
+        password: password.to_owned().into(),
         registration_fields: HashMap::from([("access_token".into(), token.into())]),
     }
+}
+
+#[test]
+#[ignore = "requires the compiled Bitwarden SM WASM guest; run in provider CI"]
+fn bitwarden_sm_offline_optional_health_route_allows_online_unlock_and_sync() {
+    crate::cache::tests::with_tmp_home(|| {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            for cache_enabled in [false, true] {
+                let mut steps = VecDeque::new();
+                for value in ["initial", "updated"] {
+                    let mut sync = secrets_manager_sync_steps(value, 3600);
+                    if cache_enabled {
+                        sync[0].reply = Reply::Json(404, json!({}));
+                    } else {
+                        sync.pop_front(); // Online-only operations go straight to Bitwarden.
+                    }
+                    steps.extend(sync);
+                }
+                let server = Server::new(steps);
+                let fixture = SecretsManagerFixture::new(&server.url);
+                fixture.configure_cache(cache_enabled);
+                let provider = fixture.open();
+                provider
+                    .unlock(secrets_manager_registration())
+                    .await
+                    .unwrap();
+                provider.sync().await.unwrap();
+                assert!(!provider.status().await.unwrap().cached);
+                assert_eq!(
+                    provider
+                        .get_secret_attr("fixture-secret", "password")
+                        .await
+                        .unwrap()
+                        .as_slice(),
+                    b"updated"
+                );
+            }
+        });
+    });
+}
+
+#[test]
+#[ignore = "requires the compiled Bitwarden SM WASM guest; run in provider CI"]
+fn bitwarden_sm_offline_forced_registration_revokes_only_a_verified_current_token() {
+    crate::cache::tests::with_tmp_home(|| {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let mut steps = secrets_manager_sync_steps("enrolled", 3600);
+            for expected in [
+                "client_secret=replacement",
+                "client_secret=fixture-machine-token",
+                "client_secret=fixture-machine-token",
+            ] {
+                let mut denial = secrets_manager_login(400, json!({"error": "invalid_client"}));
+                denial.body_contains = expected;
+                steps.extend([secrets_manager_ready(), denial]);
+            }
+            let server = Server::new(steps);
+            let fixture = SecretsManagerFixture::new(&server.url);
+            drop(enroll_secrets_manager(&fixture).await);
+            for input in [
+                secrets_manager_registration_with(PASSWORD, "replacement"),
+                secrets_manager_registration_with("different passphrase", "fixture-machine-token"),
+            ] {
+                assert!(matches!(
+                    fixture.open().unlock(input).await,
+                    Err(ProviderError::AuthFailed)
+                ));
+                fixture
+                    .open()
+                    .unlock_with_login_password("linux-password".to_owned().into())
+                    .await
+                    .unwrap();
+            }
+            assert!(matches!(
+                fixture.open().unlock(secrets_manager_registration()).await,
+                Err(ProviderError::AuthFailed)
+            ));
+            let restarted = fixture.open();
+            assert!(restarted.login_password_slot().unwrap().is_none());
+            assert!(
+                restarted
+                    .unlock_with_login_password("linux-password".to_owned().into())
+                    .await
+                    .is_err()
+            );
+        });
+    });
 }
 
 #[test]

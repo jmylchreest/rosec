@@ -1257,18 +1257,27 @@ impl WasmProvider {
             ),
             UnlockInput::WithAuth { auth_fields, .. } => auth_fields.get(field),
         };
-        let current = owner.registration()?;
+        // Forced SM registration may submit the saved token, or use a new
+        // password to replace it. Only a verified match can revoke the old slot.
+        let current = owner
+            .registration()?
+            .filter(|_| supplied.is_none() || self.config.kind == "bitwarden-sm");
         let (token, existing_salt) = match (supplied, current) {
-            (Some(token), _) => (token.clone(), None),
-            (None, Some(registration)) => {
+            (Some(token), None) => (token.clone(), None),
+            (supplied, Some(registration)) => {
                 let scope = owner.storage_id.clone();
                 let pass = password.clone();
                 let salt = registration.salt;
-                let token = tokio::task::spawn_blocking(move || registration.open(&scope, &pass))
+                let saved = tokio::task::spawn_blocking(move || registration.open(&scope, &pass))
                     .await
-                    .map_err(login_task_error)?
-                    .map_err(|_| ProviderError::AuthFailed)?;
-                (token, Some(salt))
+                    .map_err(login_task_error)?;
+                match supplied {
+                    Some(candidate) => {
+                        let matches = saved.is_ok_and(|token| token == *candidate);
+                        (candidate.clone(), matches.then_some(salt))
+                    }
+                    None => (saved.map_err(|_| ProviderError::AuthFailed)?, Some(salt)),
+                }
             }
             (None, None) => {
                 if !owner.legacy_import_allowed()? {
@@ -1308,7 +1317,9 @@ impl WasmProvider {
             }
             return Err(error);
         }
-        if let Some(salt) = existing_salt {
+        if let Some(salt) = existing_salt
+            && supplied.is_none()
+        {
             self.worker.check_generation(generation)?;
             return Ok(RegisteredTokenAuth::Online(salt));
         }
@@ -2329,13 +2340,14 @@ pub(crate) fn evaluate_probe(
             match result {
                 Ok(resp) => {
                     let status = resp.status().as_u16();
-                    if status == *expected_status {
-                        Ok(())
-                    } else {
-                        Err(format!(
-                            "HTTP {method} {url}: got status {status}, expected {expected_status}"
-                        ))
+                    if let Some(expected) = expected_status
+                        && status != *expected
+                    {
+                        return Err(format!(
+                            "HTTP {method} {url}: got status {status}, expected {expected}"
+                        ));
                     }
+                    Ok(())
                 }
                 Err(e) => Err(format!("HTTP {method} {url}: {e}")),
             }
@@ -2795,6 +2807,28 @@ mod bitwarden_tests;
 mod tests {
     use super::*;
     use crate::protocol::{ErrorKind, TwoFactorMethod as ProtoTwoFactorMethod};
+
+    #[test]
+    fn http_probe_requires_200_unless_the_guest_overrides_it() {
+        use crate::protocol::ReadinessProbe;
+        let mut probe = serde_json::json!({"kind": "http", "url": "https://example.org/alive"});
+        for (field, expected) in [
+            (None, Some(200)),
+            (Some(serde_json::json!(204)), Some(204)),
+            (Some(serde_json::Value::Null), None),
+        ] {
+            if let Some(field) = field {
+                probe["expected_status"] = field;
+            }
+            let ReadinessProbe::Http {
+                expected_status, ..
+            } = serde_json::from_value(probe.clone()).unwrap()
+            else {
+                panic!("expected an HTTP probe");
+            };
+            assert_eq!(expected_status, expected);
+        }
+    }
 
     #[test]
     fn map_2fa_totp_method() {

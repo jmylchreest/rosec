@@ -465,9 +465,9 @@ pub enum ReadinessProbe {
         /// HTTP method (default: `"HEAD"`).
         #[serde(default = "default_probe_http_method")]
         method: String,
-        /// Expected HTTP status code (default: 200).
+        /// Omit for HTTP 200, or use null to accept any HTTP response.
         #[serde(default = "default_probe_expected_status")]
-        expected_status: u16,
+        expected_status: Option<u16>,
         /// Probe timeout in seconds (default: 5).
         #[serde(default = "default_probe_timeout")]
         timeout_secs: u32,
@@ -487,8 +487,8 @@ fn default_probe_http_method() -> String {
     "HEAD".into()
 }
 
-fn default_probe_expected_status() -> u16 {
-    200
+fn default_probe_expected_status() -> Option<u16> {
+    Some(200)
 }
 
 fn default_probe_timeout() -> u32 {

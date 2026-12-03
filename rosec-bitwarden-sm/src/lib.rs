@@ -886,12 +886,13 @@ pub fn readiness_probes(_: ()) -> FnResult<Json<serde_json::Value>> {
     let guard = STATE.lock();
     let probes: Vec<_> = guard
         .iter()
+        .filter(|state| state.config.scoped_sm_cache)
         .map(|state| {
             serde_json::json!({
                 "kind": "http",
                 "url": format!("{}/alive", state.config.urls.api_url),
                 "method": "GET",
-                "expected_status": 200,
+                "expected_status": null,
                 "timeout_secs": 5,
             })
         })

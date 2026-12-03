@@ -67,7 +67,7 @@ rosec provider my-sm-project unlock
 rosec provider my-sm-project unlock --force
 ```
 
-With `--force`, enter the key encryption password and the complete machine account token. A successful replacement retires the previous login-password enrollment.
+With `--force`, enter the key encryption password and the complete machine account token. A successful replacement retires the previous login-password enrollment. If you enter the saved token with its current key encryption password and Bitwarden rejects it, Rosec revokes that enrollment. A rejected replacement token leaves the existing enrollment available.
 
 ## Unlock flow
 
@@ -95,6 +95,12 @@ finite cache lifetime has elapsed, the next scheduled check requests a full sync
 even if the secrets are unchanged. A temporary identity or API outage allows an
 ordinary password unlock to use a fresh snapshot. Authenticate online with your
 key encryption password to resume sync after an offline unlock.
+
+With offline caching enabled, Rosec sends a credential-free `GET` to the API
+server’s `/alive` route before online unlock and sync. Any HTTP response,
+including a proxy’s `404`, lets the real request proceed. If the server cannot
+be reached, an ordinary password unlock can use a fresh encrypted snapshot.
+With caching disabled, Rosec contacts the identity and secrets APIs directly.
 
 Setting `offline_cache = false` revokes the Linux login-password enrollment and
 removes the snapshot. Re-enabling it requires a fresh online enrollment. A
