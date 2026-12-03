@@ -41,7 +41,6 @@ pub fn load(path: &Path) -> Result<LoadedConfig> {
     let mut loader = Loader::default();
     let mut value = Value::Table(toml::Table::new());
     loader.file(&path, true, &mut value)?;
-    apply_provider_defaults(&mut value);
     let config = value.try_into().map_err(|_| {
         anyhow::anyhow!(
             "invalid configuration in {} (values omitted)",
@@ -52,18 +51,6 @@ pub fn load(path: &Path) -> Result<LoadedConfig> {
         config,
         watch_dirs: loader.watch_dirs,
     })
-}
-
-fn apply_provider_defaults(config: &mut Value) {
-    if let Some(providers) = config.get_mut("provider").and_then(Value::as_array_mut) {
-        for provider in providers.iter_mut().filter_map(Value::as_table_mut) {
-            if provider.get("kind").and_then(Value::as_str) == Some("bitwarden-sm") {
-                provider
-                    .entry("offline_cache")
-                    .or_insert(Value::Boolean(false));
-            }
-        }
-    }
 }
 
 #[derive(Default)]
@@ -196,7 +183,7 @@ mod tests {
             )
             .unwrap();
             assert_eq!(
-                load(&config).unwrap().config.provider[0].offline_cache,
+                load(&config).unwrap().config.provider[0].offline_cache_enabled(),
                 expected
             );
         }

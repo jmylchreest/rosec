@@ -16,6 +16,10 @@ use serde::{Deserialize, Serialize};
 pub struct InitRequest {
     pub provider_id: String,
     pub provider_name: String,
+    /// The host can bind SM snapshots to this configuration and registration,
+    /// and the user has explicitly enabled them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub scoped_sm_cache: bool,
     pub options: HashMap<String, serde_json::Value>,
 }
 

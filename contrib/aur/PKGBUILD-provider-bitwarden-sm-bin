@@ -17,7 +17,7 @@ arch=('any')
 url="https://github.com/jmylchreest/rosec"
 license=('MIT')
 depends=(
-    'rosec'
+    'rosec>=@VERSION@'
 )
 provides=('rosec-provider-bitwarden-sm')
 conflicts=('rosec-provider-bitwarden-sm')

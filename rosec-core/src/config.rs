@@ -544,8 +544,8 @@ pub struct ProviderEntry {
     /// kind          = "bitwarden-pm"
     /// offline_cache = false   # never fall back to cached secrets
     /// ```
-    #[serde(default = "default_true")]
-    pub offline_cache: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    offline_cache: Option<bool>,
 
     /// Age policy applied when restoring this provider's offline vault.
     #[serde(default)]
@@ -694,7 +694,7 @@ impl std::fmt::Debug for ProviderEntry {
             .field("wasm_memory_limit_mib", &self.wasm_memory_limit_mib)
             .field("return_attr", &self.return_attr)
             .field("match_attr", &self.match_attr)
-            .field("offline_cache", &self.offline_cache)
+            .field("offline_cache", &self.offline_cache_enabled())
             .field("cache", &self.cache)
             .field("tls_mode", &self.tls_mode)
             .field("tls_mode_probe", &self.tls_mode_probe)
@@ -708,6 +708,19 @@ impl std::fmt::Debug for ProviderEntry {
 const DEFAULT_CACHE_SYNC_MODIFIER: f64 = 0.2;
 
 impl ProviderEntry {
+    /// Resolve the offline cache policy even when reading a single provider entry.
+    pub fn offline_cache_enabled(&self) -> bool {
+        self.offline_cache.unwrap_or(self.kind != "bitwarden-sm")
+    }
+
+    /// Fingerprint the effective settings. Existing detach journals include
+    /// the resolved cache boolean even when the TOML omits it.
+    pub fn effective_settings(&self) -> serde_json::Result<serde_json::Value> {
+        let mut settings = serde_json::to_value(self)?;
+        settings["offline_cache"] = self.offline_cache_enabled().into();
+        Ok(settings)
+    }
+
     /// Effective cached-mode sync modifier, clamped to `(0.0, 5.0]`.
     ///
     /// Returns [`DEFAULT_CACHE_SYNC_MODIFIER`] when the field is `None`.
@@ -1399,7 +1412,7 @@ mod tests {
                 cfg.provider[0].cache.max_age(),
                 Duration::from_secs(days * 86_400)
             );
-            assert!(!cfg.provider[0].offline_cache);
+            assert!(!cfg.provider[0].offline_cache_enabled());
         }
     }
 

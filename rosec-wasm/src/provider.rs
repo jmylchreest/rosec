@@ -153,6 +153,14 @@ struct SlotVersion {
     tag: [u8; 32],
 }
 
+enum RegisteredTokenAuth {
+    Online([u8; 16]),
+    RemoteUnavailable {
+        salt: [u8; 16],
+        error: ProviderError,
+    },
+}
+
 struct LoginSlotAuthorization {
     token: u128,
     action: LoginPasswordSlotAction,
@@ -194,7 +202,7 @@ impl WasmProvider {
     }
 
     fn build(
-        config: WasmProviderConfig,
+        mut config: WasmProviderConfig,
         scope: Option<(&std::path::Path, &rosec_core::config::ProviderEntry)>,
     ) -> Result<Self, ProviderError> {
         if config.id.starts_with("scoped:") {
@@ -212,10 +220,12 @@ impl WasmProvider {
             }
         }
 
-        // The worker thread builds the Plugin under per-provider Landlock,
-        // calls init_guest, eagerly queries the metadata slices, and starts
-        // multiplexing call requests + watch events. Block-waits on the
-        // worker's init signal before returning.
+        let login_binding = scope.and_then(|_| crate::login_slot_policy::binding(&config));
+        if config.kind == "bitwarden-sm" {
+            config.offline_cache &= login_binding.is_some()
+                && scope.is_some_and(|(_, entry)| entry.offline_cache_enabled());
+        }
+        // The worker initializes the guest with this policy on startup and after each recreation.
         let (worker, init) = crate::sandbox::wasm_worker::WasmWorker::spawn(config.clone())?;
 
         debug!(
@@ -229,13 +239,13 @@ impl WasmProvider {
         );
 
         let mut capabilities = init.capabilities;
-        let login_binding = (init.supports_cache_abi
-            && capabilities.contains(&Capability::OfflineCache))
-        .then(|| crate::login_slot_policy::binding(&config))
-        .flatten();
-
+        // SM keeps its scoped machine-token registration when caching is disabled.
         let (enrollment, degraded_enrollment) = match (scope, login_binding) {
-            (Some((path, entry)), Some(binding)) => {
+            (Some((path, entry)), Some(binding))
+                if init.supports_cache_abi
+                    && (config.kind == "bitwarden-sm"
+                        || capabilities.contains(&Capability::OfflineCache)) =>
+            {
                 use crate::enrollment::EnrollmentState;
                 match EnrollmentState::open(path, entry, binding)
                     .map_err(|error| ProviderError::Other(error.into()))?
@@ -247,7 +257,13 @@ impl WasmProvider {
             _ => (None, None),
         };
 
-        if enrollment.is_some() && config.offline_cache {
+        if config.kind == "bitwarden-sm" && enrollment.is_none() {
+            capabilities.retain(|capability| *capability != Capability::OfflineCache);
+        }
+        if enrollment.is_some()
+            && config.offline_cache
+            && capabilities.contains(&Capability::OfflineCache)
+        {
             capabilities.push(Capability::LoginPassword);
         }
 
@@ -1052,13 +1068,9 @@ impl WasmProvider {
                         .ok_or(ProviderError::RegistrationRequired)
                 })
                 .transpose()?;
-            self.derive_and_store_cache_key(password, generation, salt)
+            let result = self
+                .restore_after_remote_failure(password, generation, salt, probe_error)
                 .await;
-            let result = self.unlock_from_cache(generation, None).await.map_err(|cache_error| {
-                ProviderError::Unavailable(format!(
-                    "readiness probe failed: {probe_error}; offline cache also unavailable: {cache_error}"
-                ))
-            });
             guard.done = result.is_ok();
             return result;
         }
@@ -1073,9 +1085,26 @@ impl WasmProvider {
             let expected = authenticated_revision
                 .as_deref_mut()
                 .ok_or(ProviderError::Locked)?;
-            let salt = self
+            let salt = match self
                 .authenticate_registered_token(owner, field, &input, password, generation, expected)
-                .await?;
+                .await?
+            {
+                RegisteredTokenAuth::Online(salt) => salt,
+                RegisteredTokenAuth::RemoteUnavailable { salt, error } => {
+                    if self.config.kind != "bitwarden-sm"
+                        || !offline_cache
+                        || slot_action.is_some()
+                        || !matches!(input, UnlockInput::Password(_))
+                    {
+                        return Err(error);
+                    }
+                    let result = self
+                        .restore_after_remote_failure(password, generation, Some(salt), error)
+                        .await;
+                    guard.done = result.is_ok();
+                    return result;
+                }
+            };
             *self
                 .registration_session
                 .lock()
@@ -1141,6 +1170,24 @@ impl WasmProvider {
         Ok(())
     }
 
+    async fn restore_after_remote_failure(
+        &self,
+        password: &str,
+        generation: u64,
+        salt: Option<[u8; 16]>,
+        remote_error: ProviderError,
+    ) -> Result<(), ProviderError> {
+        self.derive_and_store_cache_key(password, generation, salt)
+            .await;
+        self.unlock_from_cache(generation, None)
+            .await
+            .map_err(|cache_error| {
+                ProviderError::Unavailable(format!(
+                    "{remote_error}; offline cache also unavailable: {cache_error}"
+                ))
+            })
+    }
+
     /// The caller holds the account sync guard. Only a check of the current
     /// credential can revoke enrollment; cancellation after dispatch stays fenced.
     async fn check_remote_session(
@@ -1186,7 +1233,7 @@ impl WasmProvider {
         password: &Zeroizing<String>,
         generation: u64,
         revision: &mut u64,
-    ) -> Result<[u8; 16], ProviderError> {
+    ) -> Result<RegisteredTokenAuth, ProviderError> {
         owner.check_revision(*revision)?;
         let supplied = match input {
             UnlockInput::Password(_) => None,
@@ -1243,11 +1290,17 @@ impl WasmProvider {
             dispatch.await??
         };
         if !response.ok {
-            return Err(map_guest_error(response.error, response.error_kind));
+            let error = map_guest_error(response.error, response.error_kind);
+            if let Some(salt) = existing_salt
+                && matches!(error, ProviderError::Unavailable(_))
+            {
+                return Ok(RegisteredTokenAuth::RemoteUnavailable { salt, error });
+            }
+            return Err(error);
         }
         if let Some(salt) = existing_salt {
             self.worker.check_generation(generation)?;
-            return Ok(salt);
+            return Ok(RegisteredTokenAuth::Online(salt));
         }
         let scope = owner.storage_id.clone();
         let pass = password.clone();
@@ -1261,7 +1314,7 @@ impl WasmProvider {
         *revision = self.worker.commit_for_generation(generation, || {
             owner.replace_registration(*revision, registration)
         })?;
-        Ok(salt)
+        Ok(RegisteredTokenAuth::Online(salt))
     }
 
     async fn authenticate_online(
@@ -1985,6 +2038,19 @@ impl Provider for WasmProvider {
     /// If the guest does not export the function, falls back to the trait
     /// default (`Ok(true)` — assume changed, trigger a full sync).
     async fn check_remote_changed(&self) -> Result<bool, ProviderError> {
+        // Renew an expiring snapshot through a full sync even when delta polls
+        // keep finding no changes. Leave half its lifetime for retries.
+        let max_age = self.config.cache.max_age();
+        if self.offline_cache_enabled()
+            && !max_age.is_zero()
+            && self
+                .last_cache_write
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_none_or(|last| last.elapsed().map_or(true, |age| age >= max_age / 2))
+        {
+            return Ok(true);
+        }
         let iso8601 = match self.last_synced_at() {
             Some(dt) => dt.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string(),
             None => {
@@ -2338,6 +2404,7 @@ pub(crate) fn init_guest(
     let init_req = InitRequest {
         provider_id: config.id.clone(),
         provider_name: config.name.clone(),
+        scoped_sm_cache: config.kind == "bitwarden-sm" && config.offline_cache,
         options,
     };
     let init_resp: InitResponse = call_guest_json(plugin, "init", &init_req).0?;

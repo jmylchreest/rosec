@@ -389,7 +389,7 @@ fn unlink(path: &Path) -> Result<()> {
 }
 
 fn target(entry: &ProviderEntry) -> Result<[u8; 32]> {
-    let mut value = serde_json::to_value(entry)?;
+    let mut value = entry.effective_settings()?;
     value.sort_all_objects();
     Ok(Sha256::digest(serde_json::to_vec(&value)?).into())
 }
@@ -784,7 +784,7 @@ impl Enrollment {
                         &directory,
                         &record,
                         id,
-                        (!expected.offline_cache).then_some(binding),
+                        (!expected.offline_cache_enabled()).then_some(binding),
                     )?;
                 }
                 let mut owner = Owner {
@@ -815,7 +815,7 @@ impl Enrollment {
             write_record(&path, &owner)?;
         }
         if let CacheCleanup::Deferred(error) =
-            apply_cache_policy(&path, &mut owner, id, expected.offline_cache)?
+            apply_cache_policy(&path, &mut owner, id, expected.offline_cache_enabled())?
         {
             tracing::warn!(%error, "offline cache revoked; cleanup deferred");
         }
@@ -825,7 +825,7 @@ impl Enrollment {
             logout,
             storage_id: owner.storage_id(),
             cache_id: format!("scoped:{}", hex(&binding)),
-            cache_cleanup_pending: expected.offline_cache && owner.offline_cache_disabled,
+            cache_cleanup_pending: expected.offline_cache_enabled() && owner.offline_cache_disabled,
             binding,
         })
     }
@@ -1001,7 +1001,7 @@ pub fn detach(config_path: &Path, id: &str) -> Result<Option<ProviderEntry>> {
                 }
                 return Ok(None);
             };
-            rosec_core::config_edit::check_provider_removable(config_path, id)?;
+            rosec_core::config_edit::check_provider_removable(config_path, entry)?;
             let fingerprint = Removal::Explicit(target(entry)?);
             write_record(&journal, &fingerprint)?;
             fingerprint
@@ -1020,7 +1020,8 @@ pub fn reconcile(config_path: &Path, config: &mut Config) -> Result<()> {
 
 fn enrollment_registry(config: &Config) -> crate::PluginRegistry {
     if !config.provider.iter().any(|entry| {
-        !entry.offline_cache && crate::login_slot_policy::configured_binding(entry).is_some()
+        !entry.offline_cache_enabled()
+            && crate::login_slot_policy::configured_binding(entry).is_some()
     }) {
         return crate::PluginRegistry::default();
     }
@@ -1109,7 +1110,7 @@ fn reconcile_record<'a>(
         let Some((entry, binding)) = configured else {
             return forget(dir, record);
         };
-        if (!entry.offline_cache
+        if (!entry.offline_cache_enabled()
             && owner.binding
                 != cache_policy::scoped_snapshot_binding(root, entry, policy_for(&entry.kind))?)
             || owner.configured != binding
@@ -1118,7 +1119,7 @@ fn reconcile_record<'a>(
         }
         // A dormant provider can still have a revocation published before its owner was updated.
         if let CacheCleanup::Deferred(error) =
-            apply_cache_policy(path, &mut owner, &entry.id, entry.offline_cache)?
+            apply_cache_policy(path, &mut owner, &entry.id, entry.offline_cache_enabled())?
         {
             return Err(error.context("offline cache cleanup is pending"));
         }

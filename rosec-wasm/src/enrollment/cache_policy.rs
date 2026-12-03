@@ -129,7 +129,11 @@ impl Revocations {
     ) -> Result<bool> {
         let mut changed = false;
         let mut snapshots_present = None;
-        for entry in config.provider.iter().filter(|entry| !entry.offline_cache) {
+        for entry in config
+            .provider
+            .iter()
+            .filter(|entry| !entry.offline_cache_enabled())
+        {
             if crate::login_slot_policy::configured_binding(entry).is_none() {
                 continue;
             }
@@ -289,7 +293,8 @@ pub fn record_cache_revocations_with_policies<'a>(
     policy_for: &impl Fn(&str) -> Option<&'a PluginPolicy>,
 ) -> Result<()> {
     if !config.provider.iter().any(|entry| {
-        !entry.offline_cache && crate::login_slot_policy::configured_binding(entry).is_some()
+        !entry.offline_cache_enabled()
+            && crate::login_slot_policy::configured_binding(entry).is_some()
     }) {
         return Ok(());
     }

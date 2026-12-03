@@ -19,6 +19,9 @@ use serde::{Deserialize, Serialize};
 pub struct InitRequest {
     pub provider_id: String,
     pub provider_name: String,
+    /// Older hosts omit this field. User-controlled options cannot enable it.
+    #[serde(default)]
+    pub scoped_sm_cache: bool,
     pub options: HashMap<String, serde_json::Value>,
 }
 
