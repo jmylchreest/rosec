@@ -536,7 +536,7 @@ pub struct ProviderEntry {
     /// disabling the cache revokes the Linux login-password enrollment and
     /// removes the snapshot. Re-enabling requires a fresh online enrollment.
     ///
-    /// Defaults to `true`.
+    /// Defaults to true except for Bitwarden Secrets Manager.
     ///
     /// ```toml
     /// [[provider]]

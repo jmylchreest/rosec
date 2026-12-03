@@ -42,7 +42,8 @@ You will be prompted for:
 1. **Key encryption password** — used to encrypt the access token at rest; stored locally, never sent to Bitwarden
 2. **Access token** — a Bitwarden SM machine account access token (format: `<id>.<secret>`)
 
-The access token is encrypted with the key encryption password and stored at `~/.local/share/rosec/providers/<id>.smcred`. It is decrypted only when the provider unlocks.
+Rosec encrypts the access token locally using the key encryption password.
+After the first successful online unlock, existing encrypted registrations can migrate to the provider’s configuration-scoped storage.
 
 ## Config
 
@@ -52,7 +53,8 @@ id   = "my-sm-project"
 kind = "bitwarden-sm"
 
 [provider.options]
-# base_url = "https://vault.bitwarden.eu"   # omit for bitwarden.com US
+organization_id = "your-organization-id"
+# server_url = "https://vault.bitwarden.eu"   # omit for bitwarden.com US
 ```
 
 ## Authenticating
@@ -69,9 +71,30 @@ When `--force` is used, you are prompted for both the key encryption password an
 
 ## Unlock flow
 
-SM providers always require an interactive passphrase — there is no auto-unlock path without PAM. The passphrase is used to derive the decryption key for the stored access token; it is never stored.
+Online unlock uses the key encryption password to open the stored machine account token.
+Rosec uses that token to fetch the secrets this machine account can read.
 
-SM providers participate in the opportunistic unlock sweep: if you unlock one SM provider, rosec tries the same passphrase against other locked SM providers.
+### Enable offline unlock
+
+Add `offline_cache = true` to the provider entry, above `[provider.options]`.
+Then authenticate online to create the first encrypted, read-only snapshot.
+
+To enroll your Linux login password for the snapshot, run:
+
+```bash
+rosec provider my-sm-project password add --login-password --label pam
+```
+
+Rosec binds the snapshot to this provider, server, organization, and machine account
+token registration. The snapshot holds secret data. It excludes the machine account
+token and the Bitwarden session token. The `[provider.cache].max_age_days` setting
+controls how long offline unlock can use the last confirmed sync. Authenticate online
+with your key encryption password to resume sync after a PAM unlock.
+
+Setting `offline_cache = false` revokes the Linux login-password enrollment and
+removes the snapshot. Re-enabling it requires a fresh online enrollment. A
+confirmed rejection of the registered machine account token revokes the PAM
+enrollment when Rosec next checks the token online.
 
 ## Accessing secrets
 

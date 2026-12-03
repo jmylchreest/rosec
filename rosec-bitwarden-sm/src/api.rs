@@ -36,6 +36,23 @@ fn check_http_status(status: u16) -> Result<(), SmError> {
     }
 }
 
+fn login_rejection(status: u16, body: &[u8]) -> SmError {
+    #[derive(Deserialize)]
+    struct OAuthError {
+        error: String,
+    }
+
+    let denied = matches!(status, 400 | 401)
+        && serde_json::from_slice::<OAuthError>(body).is_ok_and(|response| {
+            matches!(response.error.as_str(), "invalid_client" | "invalid_grant")
+        });
+    if denied {
+        SmError::AuthFailed
+    } else {
+        SmError::Api(format!("SM login failed (status {status})"))
+    }
+}
+
 /// A parsed Bitwarden SM access token.
 ///
 /// Token format: `0.{access_token_id}.{client_secret}:{base64_16_byte_enc_key}`
@@ -256,8 +273,7 @@ pub fn login(urls: &SmUrls, token: &AccessToken) -> Result<LoginResponse, SmErro
     let status = resp.status_code();
     check_http_status(status)?;
     if !(200..300).contains(&status) {
-        let text = String::from_utf8_lossy(&resp.body()).to_string();
-        return Err(SmError::Api(format!("SM login failed ({status}): {text}")));
+        return Err(login_rejection(status, &resp.body()));
     }
 
     let login_resp: LoginResponse = serde_json::from_slice(&resp.body())
@@ -427,6 +443,7 @@ pub fn check_secrets_changed(
 }
 
 /// A fully decrypted SM secret.
+#[derive(Serialize, Deserialize)]
 pub struct DecryptedSecret {
     pub id: String,
     pub key: String,
@@ -528,6 +545,20 @@ mod tests {
                 crate::protocol::ErrorKind::Unavailable
             ));
         }
+    }
+
+    #[test]
+    fn only_structured_identity_rejections_revoke_enrollment() {
+        for (status, body) in [
+            (400, br#"{"error":"invalid_client"}"#.as_slice()),
+            (401, br#"{"error":"invalid_grant"}"#.as_slice()),
+        ] {
+            assert!(matches!(login_rejection(status, body), SmError::AuthFailed));
+        }
+        assert!(matches!(
+            login_rejection(401, b"proxy error"),
+            SmError::Api(_)
+        ));
     }
 
     #[test]

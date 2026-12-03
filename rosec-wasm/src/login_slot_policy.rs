@@ -8,6 +8,7 @@ use sha2::{Digest, Sha256};
 pub(crate) fn registration_field(kind: &str) -> Option<&'static str> {
     match kind {
         "protonpass" => Some("personal_access_token"),
+        "bitwarden-sm" => Some("access_token"),
         _ => None,
     }
 }
@@ -26,6 +27,19 @@ fn identity(id: &str, kind: &str, options: &HashMap<String, Value>) -> Option<[u
             let identity =
                 serde_json::to_vec(&(id, kind, option("email"), option("device_id"), server))
                     .ok()?;
+            Some(Sha256::digest(identity).into())
+        }
+        "bitwarden-sm" => {
+            let option = |name| options.get(name).and_then(Value::as_str);
+            let organization = option("organization_id").filter(|id| !id.is_empty())?;
+            let server = match option("server_url") {
+                Some(url) => ("custom", url.trim_end_matches('/')),
+                None if option("region").is_some_and(|r| r.eq_ignore_ascii_case("eu")) => {
+                    ("region", "eu")
+                }
+                None => ("region", "us"),
+            };
+            let identity = serde_json::to_vec(&(id, kind, organization, server)).ok()?;
             Some(Sha256::digest(identity).into())
         }
         "protonpass" => {

@@ -922,3 +922,171 @@ fn bitwarden_sync_login_password_recovers_session_and_clears_revoked_slot() {
         });
     });
 }
+
+fn secrets_manager_sync_steps(value: &str) -> VecDeque<Step> {
+    let mut mac = Hmac::<Sha256>::new_from_slice(b"bitwarden-accesstoken").unwrap();
+    mac.update(&[0; 16]);
+    let mut token_key = [0; 64];
+    hkdf::Hkdf::<Sha256>::from_prk(&mac.finalize().into_bytes())
+        .unwrap()
+        .expand(b"sm-access-token", &mut token_key)
+        .unwrap();
+    let org_key = [42; 64];
+    let payload = json!({"encryptionKey": STANDARD.encode(org_key)});
+    VecDeque::from([
+        Step {
+            path: "/api/alive",
+            body_contains: "",
+            reply: Reply::Json(200, json!(null)),
+        },
+        Step {
+            path: "/identity/connect/token",
+            body_contains: "client_secret=fixture-machine-token",
+            reply: Reply::Json(
+                200,
+                json!({
+                    "access_token": "fixture-bearer",
+                    "expires_in": 3600,
+                    "encrypted_payload": encrypt(&token_key, payload.to_string().as_bytes()),
+                }),
+            ),
+        },
+        Step {
+            path: "/api/organizations/fixture-org/secrets",
+            body_contains: "",
+            reply: Reply::Json(200, json!({"secrets": [{"id": "fixture-secret"}]})),
+        },
+        Step {
+            path: "/api/secrets/get-by-ids",
+            body_contains: "fixture-secret",
+            reply: Reply::Json(
+                200,
+                json!({"data": [{
+                    "id": "fixture-secret",
+                    "key": encrypt(&org_key, b"Fixture SM secret"),
+                    "value": encrypt(&org_key, value.as_bytes()),
+                }]}),
+            ),
+        },
+        Step {
+            path: "/api/organizations/fixture-org/projects",
+            body_contains: "",
+            reply: Reply::Json(200, json!({"data": []})),
+        },
+    ])
+}
+
+#[test]
+#[ignore = "requires the compiled Bitwarden SM WASM guest; run in provider CI"]
+fn bitwarden_sm_offline_restores_latest_sync_and_revokes_on_disable() {
+    use rosec_core::LoginPasswordSlotAction;
+
+    crate::cache::tests::with_tmp_home(|| {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let mut steps = secrets_manager_sync_steps("initial");
+            steps.extend(secrets_manager_sync_steps("updated"));
+            let server = Server::new(steps);
+            let url = server.url.clone();
+            let root = tempfile::tempdir().unwrap();
+            let config_path = root.path().join("config.toml");
+            let config_text = |offline_cache| format!(
+                "[[provider]]\nid='sm-fixture'\nkind='bitwarden-sm'\noffline_cache={offline_cache}\n[provider.options]\norganization_id='fixture-org'\nserver_url='{url}'\n"
+            );
+            std::fs::write(&config_path, config_text(true)).unwrap();
+            let wasm_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../rosec-bitwarden-sm/target/wasm32-wasip1/release/rosec_bitwarden_sm.wasm");
+            let wasm_bytes = Arc::new(std::fs::read(&wasm_path).unwrap());
+            let mut probe = extism::Plugin::new(wasm_bytes.as_slice(), [], true).unwrap();
+            probe.call::<_, Vec<u8>>("plugin_manifest", ()).unwrap();
+            drop(probe);
+            let open = || {
+                let mut config = rosec_core::config_load::load(&config_path).unwrap().config;
+                crate::enrollment::reconcile(&config_path, &mut config).unwrap();
+                let entry = &config.provider[0];
+                WasmProvider::new_for_config(
+                    WasmProviderConfig {
+                        id: entry.id.clone(),
+                        name: "SM fixture".into(),
+                        kind: entry.kind.clone(),
+                        wasm_path: wasm_path.display().to_string(),
+                        wasm_bytes: Arc::clone(&wasm_bytes),
+                        allowed_hosts: vec!["127.0.0.1".into(), url.clone()],
+                        wasm_memory_limit_mib: Default::default(),
+                        allowed_paths: vec![],
+                        allowed_files: vec![],
+                        options: crate::policy::guest_options_for_entry(entry),
+                        offline_cache: entry.offline_cache,
+                        cache: Default::default(),
+                        tls_mode: rosec_core::config::TlsMode::Bundled,
+                        tls_mode_probe: rosec_core::config::TlsMode::Bundled,
+                        unlock_timeout_secs: 30,
+                    },
+                    &config_path,
+                    entry,
+                )
+                .unwrap()
+            };
+            let provider = open();
+            let token = format!(
+                "0.00000000-0000-0000-0000-000000000001.fixture-machine-token:{}",
+                STANDARD.encode([0; 16]),
+            );
+            let grant = provider
+                .authenticate_login_password_slot(
+                    UnlockInput::WithRegistration {
+                        password: PASSWORD.to_owned().into(),
+                        registration_fields: HashMap::from([("access_token".into(), token.into())]),
+                    },
+                    LoginPasswordSlotAction::Enroll,
+                )
+                .await
+                .unwrap();
+            provider
+                .enroll_login_password(grant, "linux-password".to_owned().into(), "PAM".into())
+                .await
+                .unwrap();
+            provider.sync().await.unwrap();
+            let cache_id = provider.cache_id().to_owned();
+            let registered_token = provider.enrollment.as_ref().unwrap()
+                .registration().unwrap().unwrap().salt;
+            {
+                let key = provider.cache_key.lock().unwrap();
+                let (encoded, _) = crate::cache::read_cache_file(
+                    &cache_id, key.as_ref().unwrap(), crate::cache::DEFAULT_MAX_CACHE_AGE,
+                ).unwrap().unwrap();
+                let payload = String::from_utf8(STANDARD.decode(encoded.as_slice()).unwrap()).unwrap();
+                assert!(!payload.contains("fixture-machine-token"));
+                assert!(!payload.contains("fixture-bearer"));
+            }
+            drop(provider);
+            drop(server);
+
+            let offline = open();
+            assert!(offline.unlock_with_login_password("wrong".to_owned().into()).await.is_err());
+            offline.unlock_with_login_password("linux-password".to_owned().into()).await.unwrap();
+            assert_eq!(
+                offline.get_secret_attr("fixture-secret", "password").await.unwrap().as_slice(),
+                b"updated",
+            );
+            assert!(offline.status().await.unwrap().cached);
+            drop(offline);
+
+            std::fs::write(&config_path, config_text(false)).unwrap();
+            let disabled = open();
+            assert!(!disabled.capabilities().contains(&Capability::LoginPassword));
+            assert!(!crate::cache::store_file_path(&cache_id, crate::cache::StoreKind::Vault)
+                .unwrap().exists());
+            drop(disabled);
+
+            std::fs::write(&config_path, config_text(true)).unwrap();
+            let reenabled = open();
+            assert_eq!(
+                reenabled.enrollment.as_ref().unwrap().registration().unwrap().unwrap().salt,
+                registered_token,
+            );
+            assert!(reenabled.login_password_slot().unwrap().is_none());
+            assert!(reenabled.unlock_with_login_password("linux-password".to_owned().into())
+                .await.is_err());
+        });
+    });
+}

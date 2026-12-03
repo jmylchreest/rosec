@@ -30,4 +30,4 @@ base64 = "0.23"
 block-padding = "0.4"
 
 # Zeroize for secret scrubbing
-zeroize = { version = "1", features = ["derive"] }
+zeroize = { version = "1", features = ["derive", "serde"] }

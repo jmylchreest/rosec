@@ -21,11 +21,12 @@ mod crypto;
 mod error;
 mod protocol;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, MutexGuard};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use extism_pdk::*;
+use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use crate::api::{AccessToken, DecryptedSecret, SmUrls, fetch_secrets, login};
@@ -72,20 +73,53 @@ struct GuestConfig {
     urls: SmUrls,
 }
 
-/// Authenticated state — populated by `unlock`, cleared by `lock`.
+/// Secret data from a live session or the host's encrypted offline cache.
 struct AuthState {
-    /// Raw access token (kept for re-sync).
-    access_token: Zeroizing<String>,
-    /// Decrypted secrets.
     secrets: Vec<DecryptedSecret>,
-    /// Short-lived Bearer JWT cached for delta-sync checks.
-    bearer: Zeroizing<String>,
-    /// Unix epoch seconds when `bearer` expires (per identity-server `expires_in`).
-    bearer_expires_at_epoch: u64,
-    /// Unix epoch seconds of the last successful sync.
     last_sync_epoch_secs: u64,
-    /// ISO-8601 UTC timestamp of the last successful sync (for delta-sync).
-    last_synced_iso8601: String,
+    session: Option<OnlineSession>,
+}
+
+struct OnlineSession {
+    access_token: Zeroizing<String>,
+    bearer: Zeroizing<String>,
+    bearer_expires_at_epoch: u64,
+}
+
+const CACHE_VERSION: u32 = 1;
+const MAX_SNAPSHOT_BYTES: usize = 24 * 1024 * 1024;
+const MAX_ENCODED_SNAPSHOT_BYTES: usize = MAX_SNAPSHOT_BYTES.div_ceil(3) * 4;
+
+#[derive(Deserialize)]
+struct OfflineSnapshot {
+    version: u32,
+    organization_id: String,
+    last_sync_epoch_secs: u64,
+    secrets: Vec<DecryptedSecret>,
+}
+
+impl OfflineSnapshot {
+    fn decode(blob: &str, organization_id: &str) -> Option<Self> {
+        if blob.len() > MAX_ENCODED_SNAPSHOT_BYTES {
+            return None;
+        }
+        let bytes = Zeroizing::new(B64.decode(blob).ok()?);
+        if bytes.len() > MAX_SNAPSHOT_BYTES {
+            return None;
+        }
+        let snapshot: Self = serde_json::from_slice(&bytes).ok()?;
+        let mut ids = HashSet::new();
+        if snapshot.version != CACHE_VERSION
+            || snapshot.organization_id != organization_id
+            || !snapshot
+                .secrets
+                .iter()
+                .all(|secret| !secret.id.is_empty() && ids.insert(secret.id.as_str()))
+        {
+            return None;
+        }
+        Some(snapshot)
+    }
 }
 
 /// Refresh the bearer ahead of its expiry by this margin so a delta-sync probe
@@ -148,37 +182,6 @@ fn now_epoch_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// Format epoch seconds as an ISO-8601 UTC timestamp for delta-sync.
-///
-/// Simple formatter — no chrono dependency.  Outputs `"YYYY-MM-DDTHH:MM:SS.000Z"`.
-fn epoch_to_iso8601(secs: u64) -> String {
-    let s = secs;
-    let second = s % 60;
-    let m = s / 60;
-    let minute = m % 60;
-    let h = m / 60;
-    let hour = h % 24;
-    let days = h / 24;
-
-    // Compute year/month/day from days since epoch (2000-03-01 epoch trick).
-    let z = days + 719468;
-    let era = z / 146097;
-    let doe = z - era * 146097;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if month <= 2 { y + 1 } else { y };
-
-    format!(
-        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.000Z",
-        year, month, day, hour, minute, second
-    )
-}
-
-/// Build an error `SimpleResponse` from a `SmError`.
 fn simple_err(e: &SmError) -> SimpleResponse {
     SimpleResponse {
         ok: false,
@@ -322,6 +325,9 @@ pub fn status(_input: ()) -> FnResult<Json<StatusResponse>> {
 /// so the host prompts the user to enter their access token.
 #[cfg_attr(target_family = "wasm", plugin_fn)]
 pub fn unlock(Json(req): Json<UnlockRequest>) -> FnResult<Json<SimpleResponse>> {
+    #[cfg(target_family = "wasm")]
+    wipe_input();
+
     let mut guard = STATE.lock();
 
     let Some(state) = guard.as_mut() else {
@@ -338,7 +344,7 @@ pub fn unlock(Json(req): Json<UnlockRequest>) -> FnResult<Json<SimpleResponse>> 
         .registration_fields
         .as_ref()
         .and_then(|rf| rf.get("access_token"))
-        .map(String::as_str)
+        .map(|token| token.as_str())
         .unwrap_or("");
 
     if raw_token.is_empty() {
@@ -369,12 +375,13 @@ pub fn unlock(Json(req): Json<UnlockRequest>) -> FnResult<Json<SimpleResponse>> 
             let count = secrets.len();
             let now = now_epoch_secs();
             state.auth = Some(AuthState {
-                access_token: Zeroizing::new(raw_token.to_string()),
                 secrets,
-                bearer,
-                bearer_expires_at_epoch: now.saturating_add(expires_in),
                 last_sync_epoch_secs: now,
-                last_synced_iso8601: epoch_to_iso8601(now),
+                session: Some(OnlineSession {
+                    access_token: Zeroizing::new(raw_token.to_string()),
+                    bearer,
+                    bearer_expires_at_epoch: now.saturating_add(expires_in),
+                }),
             });
             extism_pdk::info!(
                 "SM provider unlocked: provider_id={} secrets={count}",
@@ -425,8 +432,15 @@ pub fn sync(_input: ()) -> FnResult<Json<SimpleResponse>> {
         }));
     };
 
-    // Re-parse the cached access token and fetch fresh secrets.
-    let token = match AccessToken::parse(&auth.access_token) {
+    let Some(session) = auth.session.as_mut() else {
+        return Ok(Json(SimpleResponse {
+            ok: false,
+            error: Some("Unlock again online to refresh the cached secrets".into()),
+            error_kind: Some(ErrorKind::Unavailable),
+            two_factor_methods: None,
+        }));
+    };
+    let token = match AccessToken::parse(&session.access_token) {
         Ok(t) => t,
         Err(e) => {
             extism_pdk::warn!("SM sync: access token parse failed: {e}");
@@ -444,10 +458,9 @@ pub fn sync(_input: ()) -> FnResult<Json<SimpleResponse>> {
             let count = secrets.len();
             let now = now_epoch_secs();
             auth.secrets = secrets;
-            auth.bearer = bearer;
-            auth.bearer_expires_at_epoch = now.saturating_add(expires_in);
+            session.bearer = bearer;
+            session.bearer_expires_at_epoch = now.saturating_add(expires_in);
             auth.last_sync_epoch_secs = now;
-            auth.last_synced_iso8601 = epoch_to_iso8601(now);
             extism_pdk::info!("SM secrets synced: secrets={count}");
             Ok(Json(simple_ok()))
         }
@@ -647,13 +660,124 @@ pub fn get_secret_attr(Json(req): Json<SecretAttrRequest>) -> FnResult<Json<Secr
 
 /// Return the capabilities this plugin supports.
 ///
-/// SM supports `Sync` only.  `PasswordChange` is handled host-side by
-/// `WasmProvider` (re-encrypts stored credentials).
 #[cfg_attr(target_family = "wasm", plugin_fn)]
 pub fn capabilities(_input: ()) -> FnResult<Json<CapabilitiesResponse>> {
     Ok(Json(CapabilitiesResponse {
-        capabilities: vec!["sync".to_string()],
+        capabilities: vec!["sync".to_string(), "offline_cache".to_string()],
     }))
+}
+
+/// Export only secret data from a successful online unlock or sync.
+#[cfg_attr(target_family = "wasm", plugin_fn)]
+pub fn export_cache(_: ()) -> FnResult<Json<ExportCacheResponse>> {
+    #[derive(Serialize)]
+    struct Snapshot<'a> {
+        version: u32,
+        organization_id: &'a str,
+        last_sync_epoch_secs: u64,
+        secrets: &'a [DecryptedSecret],
+    }
+
+    let guard = STATE.lock();
+    let Some((state, auth)) = guard.as_ref().and_then(|state| {
+        let auth = state.auth.as_ref()?;
+        auth.session.as_ref()?;
+        Some((state, auth))
+    }) else {
+        return Ok(Json(ExportCacheResponse {
+            ok: false,
+            error: Some("Online snapshot required".into()),
+            error_kind: Some(ErrorKind::Locked),
+            blob_b64: None,
+        }));
+    };
+    let bytes = Zeroizing::new(serde_json::to_vec(&Snapshot {
+        version: CACHE_VERSION,
+        organization_id: &state.config.org_id,
+        last_sync_epoch_secs: auth.last_sync_epoch_secs,
+        secrets: &auth.secrets,
+    })?);
+    if bytes.len() > MAX_SNAPSHOT_BYTES {
+        return Ok(Json(ExportCacheResponse {
+            ok: false,
+            error: Some("Offline snapshot exceeds the size limit".into()),
+            error_kind: Some(ErrorKind::InvalidInput),
+            blob_b64: None,
+        }));
+    }
+    Ok(Json(ExportCacheResponse {
+        ok: true,
+        error: None,
+        error_kind: None,
+        blob_b64: Some(Zeroizing::new(B64.encode(bytes.as_slice()))),
+    }))
+}
+
+#[cfg_attr(target_family = "wasm", plugin_fn)]
+pub fn restore_cache(Json(req): Json<RestoreCacheRequest>) -> FnResult<Json<SimpleResponse>> {
+    #[cfg(target_family = "wasm")]
+    wipe_input();
+
+    let mut guard = STATE.lock();
+    let Some(state) = guard.as_mut() else {
+        return Ok(Json(simple_err(&SmError::Http(
+            "plugin not initialised".into(),
+        ))));
+    };
+    state.auth = None;
+    let Some(snapshot) = OfflineSnapshot::decode(&req.blob_b64, &state.config.org_id) else {
+        return Ok(Json(SimpleResponse {
+            ok: false,
+            error: Some("Invalid offline snapshot".into()),
+            error_kind: Some(ErrorKind::InvalidInput),
+            two_factor_methods: None,
+        }));
+    };
+    state.auth = Some(AuthState {
+        secrets: snapshot.secrets,
+        last_sync_epoch_secs: snapshot.last_sync_epoch_secs,
+        session: None,
+    });
+    Ok(Json(simple_ok()))
+}
+
+#[cfg(target_family = "wasm")]
+fn wipe_input() {
+    #[link(wasm_import_module = "extism:host/env")]
+    unsafe extern "C" {
+        fn input_offset() -> u64;
+    }
+    let offset = unsafe { input_offset() };
+    let length = unsafe { extism_pdk::extism::input_length() };
+    let zeros = [0u8; 4096];
+    for start in (0..length).step_by(zeros.len()) {
+        let len = (length - start).min(zeros.len() as u64);
+        extism_pdk::memory::internal::store(
+            MemoryHandle {
+                offset: offset + start,
+                length: len,
+            },
+            &zeros[..len as usize],
+        );
+    }
+}
+
+#[cfg_attr(target_family = "wasm", plugin_fn)]
+pub fn readiness_probes(_: ()) -> FnResult<Json<serde_json::Value>> {
+    let guard = STATE.lock();
+    let probes: Vec<_> = guard
+        .iter()
+        .map(|state| {
+            serde_json::json!({
+                "kind": "http",
+                "url": format!("{}/alive", state.config.urls.api_url),
+                "method": "GET",
+                "expected_status": 200,
+                "timeout_secs": 5,
+            })
+        })
+        .collect();
+    Ok(Json(serde_json::json!({ "probes": probes })))
 }
 
 /// Return attribute descriptors for SM secrets.
@@ -763,7 +887,7 @@ pub fn check_remote_changed(
         }));
     };
 
-    let Some(auth) = state.auth.as_mut() else {
+    let Some(session) = state.auth.as_mut().and_then(|auth| auth.session.as_mut()) else {
         // Locked — assume changed.
         return Ok(Json(CheckRemoteChangedResponse {
             ok: true,
@@ -778,12 +902,12 @@ pub fn check_remote_changed(
     // expired and force a full secrets re-fetch via the `assume changed`
     // fallback below.
     let now = now_epoch_secs();
-    if now.saturating_add(BEARER_REFRESH_MARGIN_SECS) >= auth.bearer_expires_at_epoch {
-        match AccessToken::parse(&auth.access_token) {
+    if now.saturating_add(BEARER_REFRESH_MARGIN_SECS) >= session.bearer_expires_at_epoch {
+        match AccessToken::parse(&session.access_token) {
             Ok(token) => match login(&state.config.urls, &token) {
                 Ok(resp) => {
-                    auth.bearer = Zeroizing::new(resp.access_token);
-                    auth.bearer_expires_at_epoch = now.saturating_add(resp.expires_in);
+                    session.bearer = Zeroizing::new(resp.access_token);
+                    session.bearer_expires_at_epoch = now.saturating_add(resp.expires_in);
                     extism_pdk::debug!("SM bearer refreshed for delta-sync probe");
                 }
                 Err(e) => {
@@ -812,7 +936,7 @@ pub fn check_remote_changed(
 
     match crate::api::check_secrets_changed(
         &state.config.urls,
-        &auth.bearer,
+        &session.bearer,
         &state.config.org_id,
         &req.last_synced_iso8601,
     ) {
@@ -835,5 +959,29 @@ pub fn check_remote_changed(
                 has_changes: true,
             }))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn offline_snapshot_validates_version_org_and_secret_ids() {
+        let mut snapshot = serde_json::json!({
+            "version": CACHE_VERSION,
+            "organization_id": "expected-org",
+            "last_sync_epoch_secs": 42,
+            "secrets": [{"id": "item", "key": "example", "value": "test", "note": ""}],
+        });
+        let encode = |value: &serde_json::Value| B64.encode(serde_json::to_vec(value).unwrap());
+        assert!(OfflineSnapshot::decode(&encode(&snapshot), "expected-org").is_some());
+        assert!(OfflineSnapshot::decode(&encode(&snapshot), "different-org").is_none());
+        snapshot["version"] = serde_json::json!(CACHE_VERSION + 1);
+        assert!(OfflineSnapshot::decode(&encode(&snapshot), "expected-org").is_none());
+        snapshot["version"] = serde_json::json!(CACHE_VERSION);
+        let duplicate = snapshot["secrets"][0].clone();
+        snapshot["secrets"].as_array_mut().unwrap().push(duplicate);
+        assert!(OfflineSnapshot::decode(&encode(&snapshot), "expected-org").is_none());
     }
 }

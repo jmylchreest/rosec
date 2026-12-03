@@ -45,15 +45,15 @@ pub struct StatusResponse {
 #[derive(Serialize, Deserialize)]
 pub struct UnlockRequest {
     /// The user's unlock password (used by the host for credential persistence).
-    pub password: String,
+    pub password: zeroize::Zeroizing<String>,
     /// Additional registration fields (for first-time setup).
     /// For SM: `registration_fields["access_token"]` contains the raw access token.
     #[serde(default)]
-    pub registration_fields: Option<HashMap<String, String>>,
+    pub registration_fields: Option<HashMap<String, zeroize::Zeroizing<String>>>,
     /// Additional auth fields for the current unlock attempt (e.g. a 2FA
     /// token).  Ephemeral per-unlock — not persisted across sessions.
     #[serde(default)]
-    pub auth_fields: Option<HashMap<String, String>>,
+    pub auth_fields: Option<HashMap<String, zeroize::Zeroizing<String>>>,
 }
 
 impl std::fmt::Debug for UnlockRequest {
@@ -73,6 +73,20 @@ impl std::fmt::Debug for UnlockRequest {
             )
             .finish()
     }
+}
+
+/// An opaque snapshot that the host encrypts before writing to disk.
+#[derive(Serialize)]
+pub struct ExportCacheResponse {
+    pub ok: bool,
+    pub error: Option<String>,
+    pub error_kind: Option<ErrorKind>,
+    pub blob_b64: Option<zeroize::Zeroizing<String>>,
+}
+
+#[derive(Deserialize)]
+pub struct RestoreCacheRequest {
+    pub blob_b64: zeroize::Zeroizing<String>,
 }
 
 /// Returned by `unlock`, `lock`, `sync`.
