@@ -1173,6 +1173,63 @@ fn bitwarden_sm_offline_optional_health_route_allows_online_unlock_and_sync() {
 
 #[test]
 #[ignore = "requires the compiled Bitwarden SM WASM guest; run in provider CI"]
+fn bitwarden_sm_offline_disabled_allows_online_unlock_when_owner_cannot_be_replaced() {
+    use std::os::unix::fs::PermissionsExt;
+
+    crate::cache::tests::with_tmp_home(|| {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let mut steps = VecDeque::new();
+            for value in ["registration", "unlock", "sync"] {
+                let mut online = secrets_manager_sync_steps(value, 3600);
+                online.pop_front(); // Online-only operations skip the readiness probe.
+                steps.extend(online);
+            }
+            let server = Server::new(steps);
+            let fixture = SecretsManagerFixture::new(&server.url);
+            fixture.configure_cache(false);
+            let provider = fixture.open();
+            provider
+                .unlock(secrets_manager_registration())
+                .await
+                .unwrap();
+            provider.lock().await.unwrap();
+
+            let owner = provider.enrollment.as_ref().unwrap();
+            let revision = owner.revision().unwrap();
+            let root = crate::cache::data_directory().unwrap().join("enrollments");
+            let dir = std::fs::read_dir(root)
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
+            let permissions = std::fs::metadata(&dir).unwrap().permissions();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+            let result = async {
+                provider
+                    .unlock(UnlockInput::Password(PASSWORD.to_owned().into()))
+                    .await?;
+                provider.sync().await
+            }
+            .await;
+            std::fs::set_permissions(dir, permissions).unwrap();
+
+            result.unwrap();
+            assert_eq!(owner.revision().unwrap(), revision);
+            assert_eq!(
+                provider
+                    .get_secret_attr("fixture-secret", "password")
+                    .await
+                    .unwrap()
+                    .as_slice(),
+                b"sync"
+            );
+        });
+    });
+}
+
+#[test]
+#[ignore = "requires the compiled Bitwarden SM WASM guest; run in provider CI"]
 fn bitwarden_sm_offline_forced_registration_revokes_only_a_verified_current_token() {
     crate::cache::tests::with_tmp_home(|| {
         tokio::runtime::Runtime::new().unwrap().block_on(async {

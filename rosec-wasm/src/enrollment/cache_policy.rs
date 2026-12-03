@@ -360,6 +360,30 @@ mod tests {
     }
 
     #[test]
+    fn removing_sm_cache_opt_in_revokes_the_snapshot_before_reenable() {
+        cache::tests::with_tmp_home(|| {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("config.toml");
+            let entry =
+                "[[provider]]\nid='sm'\nkind='bitwarden-sm'\noptions.organization_id='org'\n";
+            let opted_in = format!("{entry}offline_cache=true\n");
+            let enabled = config_at(&path, &opted_in);
+            let owner = open(&path, &enabled.provider[0]);
+            let snapshot = dummy_snapshot(&owner);
+
+            let default_policy = config_at(&path, entry);
+            record_cache_revocations(&path, &default_policy).unwrap();
+            assert!(owner.current_guard().is_err());
+            let mut reenabled = config_at(&path, &opted_in);
+            reconcile(&path, &mut reenabled).unwrap();
+            assert!(!snapshot.exists());
+            open(&path, &reenabled.provider[0])
+                .require_cache_enabled()
+                .unwrap();
+        });
+    }
+
+    #[test]
     fn cache_policy_targets_the_configured_account() {
         cache::tests::with_tmp_home(|| {
             let tmp = tempfile::tempdir().unwrap();

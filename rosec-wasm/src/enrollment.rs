@@ -691,7 +691,10 @@ impl Enrollment {
         }
         let previous_epoch = owner.active_epoch;
         let previous_tag = owner.active_tag;
-        self.suspend_owner(&mut owner)?;
+        // A durably disabled owner with no active slot already fences offline unlock.
+        if !owner.offline_cache_disabled || previous_epoch.is_some() || previous_tag.is_some() {
+            self.suspend_owner(&mut owner)?;
+        }
         if let Some(revision) = authenticated_revision {
             *revision = owner.revision;
         }
