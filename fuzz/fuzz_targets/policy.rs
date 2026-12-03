@@ -30,33 +30,34 @@ fuzz_target!(|input: &[u8]| {
     let empty = HashMap::new();
     let _ = policy.resolve(&empty);
 
-    // Every declared option supplied: templates expand, and the resolved
-    // preopen / allowed-file permission sets are built.
-    let mut options: HashMap<String, serde_json::Value> = policy
-        .options
-        .required
-        .iter()
-        .chain(policy.options.optional.iter())
-        .map(|key| (key.clone(), serde_json::Value::String("/fuzz".to_string())))
-        .collect();
-    let _ = policy.apply_defaults(&mut options);
-    if let Ok(resolved) = policy.resolve(&options) {
-        std::hint::black_box(&resolved);
-    }
-
-    // Network permissions: the policy baseline extended by one additional
-    // host, then replaced wholesale by the policy's own host list.
+    // Omit optional values first so defaults can supply paths and URL hosts.
+    // Supplying them on the second pass exercises explicit overrides.
     let additional = ["fuzz.invalid".to_string()];
-    std::hint::black_box(effective_allowed_hosts(
-        &policy,
-        None,
-        &additional,
-        &options,
-    ));
-    std::hint::black_box(effective_allowed_hosts(
-        &policy,
-        Some(&policy.network.allowed_hosts),
-        &[],
-        &options,
-    ));
+    for optional_keys in [&[][..], policy.options.optional.as_slice()] {
+        let mut options: HashMap<_, _> = policy
+            .options
+            .required
+            .iter()
+            .chain(optional_keys)
+            .map(|key| (key.clone(), serde_json::Value::String("/fuzz".to_string())))
+            .collect();
+        if policy.apply_defaults(&mut options).is_err() {
+            continue;
+        }
+        if let Ok(resolved) = policy.resolve(&options) {
+            std::hint::black_box(&resolved);
+        }
+        std::hint::black_box(effective_allowed_hosts(
+            &policy,
+            None,
+            &additional,
+            &options,
+        ));
+        std::hint::black_box(effective_allowed_hosts(
+            &policy,
+            Some(&policy.network.allowed_hosts),
+            &[],
+            &options,
+        ));
+    }
 });
