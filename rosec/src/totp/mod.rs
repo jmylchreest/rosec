@@ -98,7 +98,11 @@ pub(super) fn collect_totp_seed_prompt() -> Result<zeroize::Zeroizing<String>> {
             .stdout
             .take()
             .ok_or_else(|| anyhow::anyhow!("prompt stdout pipe is unavailable"))?;
-        let readers = rosec_core::prompt::read_response_channels(response_reader, stdout);
+        let readers = rosec_core::prompt::read_response_channels(
+            response_reader,
+            stdout,
+            std::time::Instant::now() + rosec_core::prompt::PROMPT_RESPONSE_TIMEOUT,
+        );
 
         if let Some(mut stdin) = child.stdin.take() {
             use std::io::Write;
@@ -153,7 +157,11 @@ pub(super) fn collect_totp_seed_qr() -> Result<zeroize::Zeroizing<String>> {
         .stdout
         .take()
         .ok_or_else(|| anyhow::anyhow!("prompt stdout pipe is unavailable"))?;
-    let readers = rosec_core::prompt::read_response_channels(response_reader, stdout);
+    let readers = rosec_core::prompt::read_response_channels(
+        response_reader,
+        stdout,
+        std::time::Instant::now() + rosec_core::prompt::PROMPT_RESPONSE_TIMEOUT,
+    );
 
     if let Some(mut stdin) = child.stdin.take() {
         use std::io::Write;

@@ -49,46 +49,138 @@ pub fn attach_response_fd(command: &mut std::process::Command, source_fd: RawFd)
 /// Read a built-in prompt's private response and its legacy stdout fallback.
 /// New prompt helpers write to the private socket; older helpers ignore the
 /// descriptor and continue to write to stdout. The caller must pipe stdout.
+/// Upper bound for a single prompt reply. Replies are small JSON documents, so
+/// this stops a compromised or buggy helper from streaming without end.
+pub const MAX_PROMPT_RESPONSE_BYTES: usize = 64 * 1024;
+
+/// Default budget for reading a reply, matching the wait callers apply to the
+/// prompt subprocess.
+pub const PROMPT_RESPONSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// After the stdout fallback produces a reply, wait at most this long for the
+/// preferred private channel before settling for stdout.
+const PRIVATE_CHANNEL_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
+
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ResponseChannel {
+    Private,
+    Stdout,
+}
+
+/// Read a built-in prompt's private response and its legacy stdout fallback.
+/// New prompt helpers write to the private socket; older helpers ignore the
+/// descriptor and continue to write to stdout. The caller must pipe stdout.
+///
+/// Each reader stops at the first newline-terminated reply (bounded by
+/// [`MAX_PROMPT_RESPONSE_BYTES`]), so a descendant that keeps a write descriptor
+/// open cannot make the caller wait once the helper has replied. The private
+/// channel is preferred; the stdout fallback is used only when the private
+/// channel closes without a reply.
 #[cfg(unix)]
 pub struct PromptResponseReaders {
-    private_reader: std::thread::JoinHandle<std::io::Result<zeroize::Zeroizing<Vec<u8>>>>,
-    stdout_reader: std::thread::JoinHandle<std::io::Result<zeroize::Zeroizing<Vec<u8>>>>,
+    responses: std::sync::mpsc::Receiver<(
+        ResponseChannel,
+        std::io::Result<zeroize::Zeroizing<Vec<u8>>>,
+    )>,
+    deadline: std::time::Instant,
 }
 
 #[cfg(unix)]
 pub fn read_response_channels(
     private_reader: UnixStream,
     stdout: impl std::io::Read + Send + 'static,
+    deadline: std::time::Instant,
 ) -> PromptResponseReaders {
+    let (sender, responses) = std::sync::mpsc::channel();
+    let private_sender = sender.clone();
+    std::thread::spawn(move || {
+        let _ = private_sender.send((ResponseChannel::Private, read_reply(private_reader)));
+    });
+    std::thread::spawn(move || {
+        let _ = sender.send((ResponseChannel::Stdout, read_reply(stdout)));
+    });
     PromptResponseReaders {
-        private_reader: std::thread::spawn(move || read_zeroizing(private_reader)),
-        stdout_reader: std::thread::spawn(move || read_zeroizing(stdout)),
+        responses,
+        deadline,
     }
 }
 
 #[cfg(unix)]
 impl PromptResponseReaders {
     pub fn read(self) -> std::io::Result<zeroize::Zeroizing<Vec<u8>>> {
-        let mut private = self
-            .private_reader
-            .join()
-            .map_err(|_| std::io::Error::other("prompt response reader panicked"))??;
-        let stdout = self
-            .stdout_reader
-            .join()
-            .map_err(|_| std::io::Error::other("prompt stdout reader panicked"))??;
-        if private.is_empty() {
-            private = stdout;
+        let mut stdout_reply = None;
+        let mut private_closed = false;
+        let mut deadline = self.deadline;
+        loop {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return stdout_reply.take().unwrap_or_else(|| Err(no_reply()));
+            }
+            match self.responses.recv_timeout(deadline - now) {
+                Ok((ResponseChannel::Private, result)) => match result {
+                    Ok(reply) if !reply.is_empty() => return Ok(reply),
+                    _ => {
+                        private_closed = true;
+                        if let Some(reply) = stdout_reply.take() {
+                            return reply;
+                        }
+                    }
+                },
+                Ok((ResponseChannel::Stdout, result)) => {
+                    if private_closed {
+                        return result;
+                    }
+                    stdout_reply = Some(result);
+                    let grace = std::time::Instant::now() + PRIVATE_CHANNEL_GRACE;
+                    if grace < deadline {
+                        deadline = grace;
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    return stdout_reply.take().unwrap_or_else(|| Err(no_reply()));
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return stdout_reply.take().unwrap_or_else(|| {
+                        Err(std::io::Error::other("prompt response readers stopped"))
+                    });
+                }
+            }
         }
-        Ok(private)
     }
 }
 
 #[cfg(unix)]
-fn read_zeroizing(mut reader: impl std::io::Read) -> std::io::Result<zeroize::Zeroizing<Vec<u8>>> {
-    let mut bytes = zeroize::Zeroizing::new(Vec::new());
-    reader.read_to_end(&mut bytes)?;
-    Ok(bytes)
+fn no_reply() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        "no prompt reply arrived before the response deadline",
+    )
+}
+
+/// Read exactly one newline-terminated reply, bounded by
+/// [`MAX_PROMPT_RESPONSE_BYTES`]. EOF before a newline returns what was read.
+pub fn read_reply(mut reader: impl std::io::Read) -> std::io::Result<zeroize::Zeroizing<Vec<u8>>> {
+    let mut reply = zeroize::Zeroizing::new(Vec::new());
+    let mut chunk = zeroize::Zeroizing::new([0u8; 4096]);
+    loop {
+        let read = reader.read(&mut chunk[..])?;
+        if read == 0 {
+            return Ok(reply);
+        }
+        let newline = chunk[..read].iter().position(|byte| *byte == b'\n');
+        let take = newline.map_or(read, |position| position + 1);
+        if reply.len() + take > MAX_PROMPT_RESPONSE_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "prompt reply exceeded the maximum size",
+            ));
+        }
+        reply.extend_from_slice(&chunk[..take]);
+        if newline.is_some() {
+            return Ok(reply);
+        }
+    }
 }
 
 use serde::Serialize;
@@ -248,7 +340,8 @@ mod tests {
         let mut child = command.spawn().unwrap();
         drop(child_socket);
         let stdout = child.stdout.take().unwrap();
-        let readers = read_response_channels(reader, stdout);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let readers = read_response_channels(reader, stdout, deadline);
         let status = child.wait().unwrap();
         let response = readers.read().unwrap();
         assert!(status.success());
@@ -267,10 +360,57 @@ mod tests {
         let mut child = command.spawn().unwrap();
         drop(child_socket);
         let stdout = child.stdout.take().unwrap();
-        let readers = read_response_channels(reader, stdout);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let readers = read_response_channels(reader, stdout, deadline);
         let status = child.wait().unwrap();
         let response = readers.read().unwrap();
         assert!(status.success());
         assert_eq!(&*response, b"legacy");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn response_reader_stops_at_one_reply_when_a_descendant_holds_a_descriptor() {
+        use std::os::fd::AsRawFd as _;
+        use std::process::{Command, Stdio};
+
+        // The helper replies on the private channel and leaves a background
+        // descendant holding both the stdout and private write descriptors.
+        let (reader, child_socket) = response_socket_pair().unwrap();
+        let mut command = Command::new("/bin/sh");
+        command
+            .arg("-c")
+            .arg("( sleep 5 ) & printf '{\"private\":\"reply\"}\\n' >&3")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        attach_response_fd(&mut command, child_socket.as_raw_fd());
+        let mut child = command.spawn().unwrap();
+        drop(child_socket);
+        let stdout = child.stdout.take().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let readers = read_response_channels(reader, stdout, deadline);
+        let status = child.wait().unwrap();
+
+        let started = std::time::Instant::now();
+        let response = readers.read().unwrap();
+        assert!(status.success());
+        assert_eq!(&*response, b"{\"private\":\"reply\"}\n");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "the reader waited for a channel the helper had already answered"
+        );
+    }
+
+    #[test]
+    fn reply_reader_rejects_messages_over_the_size_bound() {
+        let oversized = vec![b'a'; MAX_PROMPT_RESPONSE_BYTES + 1];
+        let error = read_reply(std::io::Cursor::new(oversized)).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn reply_reader_stops_at_the_first_newline() {
+        let reply = read_reply(std::io::Cursor::new(b"first\nsecond\n")).unwrap();
+        assert_eq!(&*reply, b"first\n");
     }
 }

@@ -69,6 +69,7 @@ fn start_response_readers(
     Ok(rosec_core::prompt::read_response_channels(
         private_reader,
         stdout,
+        Instant::now() + PROMPT_WAIT_TIMEOUT,
     ))
 }
 

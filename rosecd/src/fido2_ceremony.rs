@@ -20,6 +20,9 @@ use zeroize::Zeroizing;
 
 use crate::fido2::Fido2Registry;
 
+/// How long a passkey ceremony waits for the user's prompt.
+const PROMPT_TIMEOUT: Duration = Duration::from_secs(120);
+
 /// [`PasskeyStore`] backed by the live [`Fido2Registry`] and the providers.
 /// The registry indexes metadata (base64url ids); the engine speaks raw
 /// bytes, so this adapter is where the two representations meet.
@@ -163,7 +166,7 @@ impl PromptGesture {
     /// Spawn rosec-prompt with `request` JSON, returning its private response
     /// on a success exit (`0`), or `None` on denial / failure / timeout.
     async fn run(&self, request: serde_json::Value) -> Option<zeroize::Zeroizing<String>> {
-        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::io::AsyncWriteExt as _;
 
         let has_display =
             std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("DISPLAY").is_some();
@@ -173,7 +176,6 @@ impl PromptGesture {
             return None;
         }
 
-        use std::io::Read as _;
         use std::os::fd::AsRawFd as _;
 
         let mut response_channel = if self.private_response {
@@ -210,28 +212,18 @@ impl PromptGesture {
                 return None;
             }
         };
+        let deadline = tokio::time::Instant::now() + PROMPT_TIMEOUT;
         let private_reader = response_channel.take().map(|(reader, child_response)| {
             drop(child_response);
-            tokio::task::spawn_blocking(move || {
-                let mut response = zeroize::Zeroizing::new(Vec::new());
-                let mut reader = reader;
-                reader.read_to_end(&mut response).map(|_| response)
-            })
+            tokio::task::spawn_blocking(move || rosec_core::prompt::read_reply(reader))
         });
         let mut child_stdout = child.stdout.take()?;
-        let stdout_reader = tokio::spawn(async move {
-            let mut response = zeroize::Zeroizing::new(Vec::new());
-            child_stdout
-                .read_to_end(&mut response)
-                .await
-                .map(|_| response)
-        });
+        let stdout_reader = tokio::spawn(async move { read_reply_async(&mut child_stdout).await });
         if let Some(mut stdin) = child.stdin.take() {
             let _ = stdin.write_all(request.to_string().as_bytes()).await;
         }
 
-        const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
-        let status = match tokio::time::timeout(TIMEOUT, child.wait()).await {
+        let status = match tokio::time::timeout_at(deadline, child.wait()).await {
             Ok(Ok(s)) => s,
             _ => {
                 let _ = child.kill().await;
@@ -241,17 +233,25 @@ impl PromptGesture {
         if !status.success() {
             return None;
         }
-        let private = if let Some(reader) = private_reader {
-            reader.await.ok()?.ok()?
-        } else {
-            zeroize::Zeroizing::new(Vec::new())
-        };
-        let stdout = stdout_reader.await.ok()?.ok()?;
-        let mut response = if private.is_empty() { stdout } else { private };
-        if response.is_empty() {
-            return None;
+
+        // A helper that exits 0 without writing a reply still approves a
+        // confirmation: for custom helpers the exit status is the contract.
+        // Account selection keeps requiring a valid `selected` reply below.
+        let mut reply = zeroize::Zeroizing::new(Vec::new());
+        if let Some(reader) = private_reader
+            && let Ok(Ok(Ok(private))) = tokio::time::timeout_at(deadline, reader).await
+            && !private.is_empty()
+        {
+            reply = private;
+            stdout_reader.abort();
         }
-        let response = String::from_utf8(std::mem::take(&mut *response)).ok()?;
+        if reply.is_empty()
+            && let Ok(Ok(Ok(stdout))) = tokio::time::timeout_at(deadline, stdout_reader).await
+            && !stdout.is_empty()
+        {
+            reply = stdout;
+        }
+        let response = String::from_utf8(std::mem::take(&mut *reply)).ok()?;
         Some(zeroize::Zeroizing::new(response))
     }
 }
@@ -537,6 +537,35 @@ async fn with_keepalive<F: std::future::Future>(
     }
 }
 
+/// Read one newline-terminated prompt reply, bounded so a stuck descendant
+/// cannot stream unbounded data into the daemon.
+async fn read_reply_async(
+    reader: &mut (impl tokio::io::AsyncRead + Unpin),
+) -> std::io::Result<zeroize::Zeroizing<Vec<u8>>> {
+    use tokio::io::AsyncReadExt as _;
+
+    let mut reply = zeroize::Zeroizing::new(Vec::new());
+    let mut chunk = zeroize::Zeroizing::new([0u8; 4096]);
+    loop {
+        let read = reader.read(&mut chunk[..]).await?;
+        if read == 0 {
+            return Ok(reply);
+        }
+        let newline = chunk[..read].iter().position(|byte| *byte == b'\n');
+        let take = newline.map_or(read, |position| position + 1);
+        if reply.len() + take > rosec_core::prompt::MAX_PROMPT_RESPONSE_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "prompt reply exceeded the maximum size",
+            ));
+        }
+        reply.extend_from_slice(&chunk[..take]);
+        if newline.is_some() {
+            return Ok(reply);
+        }
+    }
+}
+
 /// Write a CTAPHID message as one or more `UHID_INPUT2` reports.
 async fn write_message(async_fd: &AsyncFd<File>, msg: &Message) {
     for report in split_message(msg) {
@@ -579,4 +608,44 @@ fn set_nonblocking(f: &File) -> std::io::Result<()> {
         return Err(std::io::Error::last_os_error());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn custom_gesture(prompt: &std::path::Path) -> PromptGesture {
+        PromptGesture {
+            prompt: prompt.to_string_lossy().into_owned(),
+            private_response: false,
+            sandbox: SandboxConfig::default(),
+            theme: serde_json::json!({}),
+        }
+    }
+
+    #[tokio::test]
+    async fn custom_helper_exit_status_approves_a_confirmation() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = std::env::temp_dir().join(format!("rosec-fido2-prompt-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let helper = dir.join("prompt.sh");
+        std::fs::write(&helper, "#!/bin/sh\ncat >/dev/null\nexit 0\n").unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let gesture = custom_gesture(&helper);
+        assert!(
+            gesture
+                .confirm(ConfirmAction::Authenticate, "example.com", "alice")
+                .await,
+            "a custom helper that exits 0 without writing stdout must approve"
+        );
+        assert_eq!(
+            gesture.select("example.com", &["alice".to_string()]).await,
+            None,
+            "account selection still requires a valid selected reply"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

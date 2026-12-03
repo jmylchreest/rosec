@@ -6,7 +6,6 @@
 //! pipe and is never written to a terminal.
 
 use anyhow::{Result, bail};
-use std::io::IsTerminal as _;
 use zeroize::Zeroizing;
 
 #[cfg(unix)]
@@ -87,10 +86,30 @@ pub(crate) fn write_response_bytes(bytes: &[u8]) -> Result<()> {
         bail!("private prompt response channel is unavailable")
     }
 
-    if std::io::stdout().is_terminal() {
+    if !stdout_is_pipe() {
         bail!("prompt response requires a RoSec caller or a stdout pipe")
     }
     write_legacy_response_to(std::io::stdout().lock(), bytes)
+}
+
+/// Legacy callers read one reply from the prompt's stdout pipe. Require a FIFO
+/// so a redirected regular file can never capture prompt responses.
+#[cfg(unix)]
+fn stdout_is_pipe() -> bool {
+    // SAFETY: fstat writes into initialized local storage for the inherited
+    // stdout descriptor, which the prompt process owns.
+    unsafe {
+        let mut stat: libc::stat = std::mem::zeroed();
+        if libc::fstat(libc::STDOUT_FILENO, &mut stat) != 0 {
+            return false;
+        }
+        stat.st_mode & libc::S_IFMT == libc::S_IFIFO
+    }
+}
+
+#[cfg(not(unix))]
+fn stdout_is_pipe() -> bool {
+    false
 }
 
 fn write_legacy_response_to(mut writer: impl std::io::Write, bytes: &[u8]) -> Result<()> {
@@ -193,6 +212,38 @@ mod tests {
         let mut stdout = Vec::new();
         write_legacy_response_to(&mut stdout, b"{\"field\":\"fixture\"}\n").unwrap();
         assert_eq!(stdout, b"{\"field\":\"fixture\"}\n");
+    }
+
+    #[test]
+    fn legacy_transport_rejects_a_regular_file_stdout() {
+        const CHILD: &str = "ROSEC_PROMPT_LEGACY_FILE_TEST_CHILD";
+        const MARKER: &str = "rosec-legacy-file-response";
+        if std::env::var_os(CHILD).is_some() {
+            write_response_bytes(MARKER.as_bytes()).unwrap();
+            return;
+        }
+
+        let path = std::env::temp_dir().join(format!(
+            "rosec-prompt-legacy-stdout-{}.log",
+            std::process::id()
+        ));
+        let file = std::fs::File::create(&path).unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "output::tests::legacy_transport_rejects_a_regular_file_stdout",
+                "--nocapture",
+            ])
+            .env_remove(rosec_core::prompt::PROMPT_RESPONSE_ENV)
+            .env(CHILD, "1")
+            .stdout(std::process::Stdio::from(file))
+            .stderr(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        let written = std::fs::read(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert!(!output.status.success());
+        assert!(!String::from_utf8_lossy(&written).contains(MARKER));
     }
 
     #[test]
