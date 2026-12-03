@@ -291,7 +291,25 @@ fn hex(bytes: &[u8]) -> String {
 #[derive(Serialize, Deserialize)]
 enum Removal {
     Explicit([u8; 32]),
+    ExplicitV2([u8; 32]),
     Forgotten,
+}
+
+impl Removal {
+    fn matches(&self, entry: &ProviderEntry) -> Result<bool> {
+        match self {
+            Self::Explicit(expected) => {
+                // Original journals used true for omitted offline_cache on every provider.
+                let mut settings = serde_json::to_value(entry)?;
+                if settings.get("offline_cache").is_none() {
+                    settings["offline_cache"] = true.into();
+                }
+                Ok(hash_settings(settings)? == *expected)
+            }
+            Self::ExplicitV2(expected) => Ok(target(entry)? == *expected),
+            Self::Forgotten => Ok(false),
+        }
+    }
 }
 
 // Linux limits each filename component to 255 bytes, including its extension.
@@ -389,7 +407,10 @@ fn unlink(path: &Path) -> Result<()> {
 }
 
 fn target(entry: &ProviderEntry) -> Result<[u8; 32]> {
-    let mut value = entry.effective_settings()?;
+    hash_settings(entry.effective_settings()?)
+}
+
+fn hash_settings(mut value: serde_json::Value) -> Result<[u8; 32]> {
     value.sort_all_objects();
     Ok(Sha256::digest(serde_json::to_vec(&value)?).into())
 }
@@ -953,7 +974,15 @@ fn finish_detach(
     let config = rosec_core::config_load::load(config_path)?.config;
     ensure!(config_path.try_exists()?, "config file is missing");
     let current = entry_for_record(&config, record);
-    let explicit = matches!(removal, Removal::Explicit(_));
+    let remove_entry = match current {
+        Some(entry) if removal.matches(entry)? => {
+            // The journal can outlive a config edit. Verify the entry is still
+            // removable from the root before retiring its scoped registration.
+            rosec_core::config_edit::check_provider_removable(config_path, entry)?;
+            Some(entry)
+        }
+        _ => None,
+    };
     cleanup_owner(
         dir,
         record,
@@ -962,10 +991,7 @@ fn finish_detach(
             .map(|entry| entry.id.as_str()),
     )?;
     let mut removed = None;
-    if let Removal::Explicit(expected) = removal
-        && let Some(current) = current
-        && target(current)? == expected
-    {
+    if let Some(current) = remove_entry {
         if crate::login_slot_policy::configured_binding(current).is_none()
             && fits_legacy_filename(&current.id, ".bin")
         {
@@ -974,7 +1000,7 @@ fn finish_detach(
         rosec_core::config_edit::remove_matching_provider(config_path, current)?;
         removed = Some(current.clone());
     }
-    if explicit && removed.is_none() {
+    if !matches!(removal, Removal::Forgotten) && removed.is_none() {
         let config = config_path.canonicalize()?;
         File::open(config.parent().context("config path has no parent")?)?.sync_all()?;
     }
@@ -1002,7 +1028,7 @@ pub fn detach(config_path: &Path, id: &str) -> Result<Option<ProviderEntry>> {
                 return Ok(None);
             };
             rosec_core::config_edit::check_provider_removable(config_path, entry)?;
-            let fingerprint = Removal::Explicit(target(entry)?);
+            let fingerprint = Removal::ExplicitV2(target(entry)?);
             write_record(&journal, &fingerprint)?;
             fingerprint
         }
@@ -1093,7 +1119,7 @@ fn reconcile_record<'a>(
         }
     } else if ext == "detach" {
         if let Some(removal) = read_record(path)? {
-            let _config_lock = if matches!(removal, Removal::Explicit(_)) {
+            let _config_lock = if !matches!(removal, Removal::Forgotten) {
                 Some(rosec_core::config_edit::lock_config(root)?)
             } else {
                 None
@@ -1879,6 +1905,69 @@ pub(crate) mod tests {
             assert!(account.require_active([2; 32]).is_err());
         });
     }
+    #[test]
+    fn detach_recovery_uses_the_cache_default_of_the_journal_writer() {
+        cache::tests::with_tmp_home(|| {
+            let temp = tempfile::tempdir().unwrap();
+            let source =
+                "[[provider]]\nid='work'\nkind='bitwarden-sm'\noptions={organization_id='org'}\n";
+            for (version, policy_at_detach, should_remove) in [
+                ("Explicit", true, true),
+                ("Explicit", false, false),
+                ("ExplicitV2", false, true),
+                ("ExplicitV2", true, false),
+            ] {
+                let path = temp
+                    .path()
+                    .join(format!("{version}-{policy_at_detach}.toml"));
+                fs::write(&path, source).unwrap();
+                let config: Config =
+                    toml::from_str(&format!("{source}offline_cache={policy_at_detach}")).unwrap();
+                // Historical journal writers hashed the entire serialized entry with a boolean.
+                let mut value = serde_json::to_value(&config.provider[0]).unwrap();
+                value.sort_all_objects();
+                let digest: [u8; 32] = Sha256::digest(serde_json::to_vec(&value).unwrap()).into();
+                let dir = directory(&path).unwrap();
+                fs::create_dir_all(&dir).unwrap();
+                let journal = dir.join("work.detach");
+                write_record(&journal, &serde_json::json!({(version): digest})).unwrap();
+
+                reconcile_disk(&path);
+                let current = rosec_core::config_load::load(&path).unwrap().config;
+                assert_eq!(current.provider.is_empty(), should_remove);
+                assert!(!journal.exists());
+            }
+        });
+    }
+
+    #[test]
+    fn recovered_detach_keeps_the_sm_owner_until_the_entry_is_removable() {
+        cache::tests::with_tmp_home(|| {
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join("config.toml");
+            let source = "[[provider]]\nid='work'\nkind='bitwarden-sm'\n[provider.options]\norganization_id='test-org'\n";
+            fs::write(&path, source).unwrap();
+            let owner = attach(&path);
+            let config = rosec_core::config_load::load(&path).unwrap().config;
+            let journal = owner.directory.join("work.detach");
+            write_record(
+                &journal,
+                &Removal::ExplicitV2(target(&config.provider[0]).unwrap()),
+            )
+            .unwrap();
+
+            fs::write(temp.path().join("providers.toml"), source).unwrap();
+            fs::write(&path, "include=['providers.toml']\n").unwrap();
+            assert!(detach(&path, "work").is_err());
+            assert!(owner.directory.join("work.owner").is_file());
+            assert!(journal.is_file());
+
+            fs::write(&path, source).unwrap();
+            assert!(detach(&path, "work").unwrap().is_some());
+            assert!(!journal.exists());
+        });
+    }
+
     #[test]
     fn failed_detach_recovers_and_preserves_replacement_config() {
         cache::tests::with_tmp_home(|| {

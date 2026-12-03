@@ -713,8 +713,7 @@ impl ProviderEntry {
         self.offline_cache.unwrap_or(self.kind != "bitwarden-sm")
     }
 
-    /// Fingerprint the effective settings. Existing detach journals include
-    /// the resolved cache boolean even when the TOML omits it.
+    /// Include the resolved cache policy when comparing or fingerprinting entries.
     pub fn effective_settings(&self) -> serde_json::Result<serde_json::Value> {
         let mut settings = serde_json::to_value(self)?;
         settings["offline_cache"] = self.offline_cache_enabled().into();
