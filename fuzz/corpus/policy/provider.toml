@@ -1,0 +1,26 @@
+schema_version = 1
+kind = "keepassxc-file"
+name = "KeePassXC (file)"
+version = "0.0.1"
+
+[network]
+allowed_hosts = ["api.example.invalid"]
+
+[[filesystem.preopens]]
+host_template = "$option:path"
+guest_path = "/store"
+mode = "rw"
+
+[[filesystem.allowed_files]]
+host_template = "$option:key_file"
+optional = true
+
+[[filesystem.allowed_files]]
+host_template = "$home/.config/keepassxc/keepassxc.ini"
+
+[options]
+required = ["path"]
+optional = ["key_file", "base_url"]
+
+[options.defaults]
+base_url = "https://example.invalid"
