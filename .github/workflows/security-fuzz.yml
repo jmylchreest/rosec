@@ -26,7 +26,7 @@ jobs:
       - name: Cache Cargo registry and build artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: "fuzz -> fuzz/target"
+          workspaces: fuzz
 
       - name: Install cargo-fuzz
         run: cargo install cargo-fuzz --locked

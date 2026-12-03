@@ -5,7 +5,12 @@ on:
   push:
     branches: [main]
   pull_request:
-  workflow_call: {}
+  workflow_call:
+    inputs:
+      fuzz_policy:
+        description: Run the WASM policy fuzzer before building a tagged release.
+        type: boolean
+        default: false
 
 env:
   CARGO_TERM_COLOR: always
@@ -191,6 +196,10 @@ jobs:
           else
             echo 'docs=false' >> "$GITHUB_OUTPUT"
           fi
+  fuzz:
+    if: inputs.fuzz_policy == true
+    uses: ./.github/workflows/security-fuzz.yml
+
   complete:
     name: CI complete
     runs-on: ${{ github.event_name != 'pull_request' && 'rosec-linux' || 'ubuntu-24.04' }}
@@ -202,16 +211,20 @@ jobs:
       - providers
       - msrv
       - docs
+      - fuzz
     if: always()
     steps:
       - env:
           RESULTS: ${{ toJSON(needs) }}
+          FUZZ_REQUIRED: ${{ inputs.fuzz_policy == true }}
         run: |
           python3 - <<'PYTHON'
           import json, os
           needs = json.loads(os.environ['RESULTS'])
           for job in ('scope', 'test', 'clippy', 'fmt', 'msrv'):
               assert needs[job]['result'] == 'success', f"{job} did not succeed"
+          expected_fuzz = 'success' if os.environ['FUZZ_REQUIRED'] == 'true' else 'skipped'
+          assert needs['fuzz']['result'] == expected_fuzz, f"fuzz: expected {expected_fuzz}"
           for job in ('providers', 'docs'):
               required = needs['scope']['outputs'].get(job) == 'true'
               expected = 'success' if required else 'skipped'

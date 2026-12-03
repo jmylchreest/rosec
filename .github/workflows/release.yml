@@ -143,20 +143,14 @@ jobs:
       - security-audit
     if: needs.prepare.outputs.should_skip != 'true'
     uses: ./.github/workflows/ci.yml
-  # Fuzzing gate — the WASM policy parser is fuzzed on tagged releases before
-  # anything is built, signed or published.
-  fuzz:
-    name: Security fuzzing
-    needs: prepare
-    if: startsWith(github.ref, 'refs/tags/v') && needs.prepare.outputs.should_skip != 'true'
-    uses: ./.github/workflows/security-fuzz.yml
+    with:
+      fuzz_policy: ${{ startsWith(github.ref, 'refs/tags/v') }}
   build:
     name: Build (${{ matrix.target }})
     runs-on: ${{ matrix.cross && 'ubuntu-latest' || 'rosec-linux' }}
     needs:
       - prepare
       - ci
-      - fuzz
     if: needs.prepare.outputs.should_skip != 'true'
     strategy:
       fail-fast: false

@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 
 use libfuzzer_sys::fuzz_target;
-use rosec_wasm::policy::{PluginPolicy, effective_allowed_hosts};
+use rosec_wasm::policy::{PluginPolicy, URL_HOST_OPTIONS, effective_allowed_hosts};
 
 /// Policy files are small; a larger input only slows the fuzzer without adding
 /// parser states.
@@ -30,33 +30,41 @@ fuzz_target!(|input: &[u8]| {
     let empty = HashMap::new();
     let _ = policy.resolve(&empty);
 
-    // Every declared option supplied: templates expand, and the resolved
-    // preopen / allowed-file permission sets are built.
-    let mut options: HashMap<String, serde_json::Value> = policy
-        .options
-        .required
-        .iter()
-        .chain(policy.options.optional.iter())
-        .map(|key| (key.clone(), serde_json::Value::String("/fuzz".to_string())))
-        .collect();
-    let _ = policy.apply_defaults(&mut options);
-    if let Ok(resolved) = policy.resolve(&options) {
-        std::hint::black_box(&resolved);
-    }
-
-    // Network permissions: the policy baseline extended by one additional
-    // host, then replaced wholesale by the policy's own host list.
+    // The first pass leaves optional values unset. The second supplies overrides.
     let additional = ["fuzz.invalid".to_string()];
-    std::hint::black_box(effective_allowed_hosts(
-        &policy,
-        None,
-        &additional,
-        &options,
-    ));
-    std::hint::black_box(effective_allowed_hosts(
-        &policy,
-        Some(&policy.network.allowed_hosts),
-        &[],
-        &options,
-    ));
+    for optional_keys in [&[][..], policy.options.optional.as_slice()] {
+        let mut options: HashMap<_, _> = policy
+            .options
+            .required
+            .iter()
+            .chain(optional_keys)
+            .map(|key| {
+                let value = if URL_HOST_OPTIONS.contains(&key.as_str()) {
+                    "https://configured.invalid"
+                } else {
+                    "/fuzz"
+                };
+                (key.clone(), serde_json::Value::from(value))
+            })
+            .collect();
+        // Only explicitly configured URLs contribute hosts to the daemon’s allow-list.
+        std::hint::black_box(effective_allowed_hosts(
+            &policy,
+            None,
+            &additional,
+            &options,
+        ));
+        std::hint::black_box(effective_allowed_hosts(
+            &policy,
+            Some(&policy.network.allowed_hosts),
+            &[],
+            &options,
+        ));
+
+        if policy.apply_defaults(&mut options).is_ok()
+            && let Ok(resolved) = policy.resolve(&options)
+        {
+            std::hint::black_box(&resolved);
+        }
+    }
 });
