@@ -1496,7 +1496,7 @@ mod tests {
                     .unwrap();
                 assert!(snapshot.is_dir());
                 fs::remove_dir(&snapshot).unwrap();
-                // Keep the marker in place after snapshot cleanup succeeds.
+                // Simulate a legacy revocation marker that cannot be unlinked.
                 let enrollments = crate::cache::data_directory().unwrap().join("enrollments");
                 let scope = fs::read_dir(enrollments)
                     .unwrap()
@@ -1505,7 +1505,6 @@ mod tests {
                     .unwrap()
                     .path();
                 let marker = scope.join(format!("{}.revoke", cfg.id));
-                fs::remove_file(&marker).unwrap();
                 fs::create_dir(&marker).unwrap();
                 let still_pending = open(true);
                 still_pending

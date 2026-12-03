@@ -393,7 +393,7 @@ fn target(entry: &ProviderEntry) -> Result<[u8; 32]> {
     Ok(Sha256::digest(serde_json::to_vec(&value)?).into())
 }
 
-fn cleanup_owner(dir: &Path, record: &str, eligible: bool) -> Result<()> {
+fn cleanup_owner(dir: &Path, record: &str, eligible_id: Option<&str>) -> Result<()> {
     let path = dir.join(format!("{record}.owner"));
     if let Some(owner) = read_record::<Owner>(&path)? {
         let store = owner.storage_id();
@@ -409,33 +409,45 @@ fn cleanup_owner(dir: &Path, record: &str, eligible: bool) -> Result<()> {
         LogoutReceipt::retire(dir, record, Some(owner.binding))?;
         unlink(&path.with_extension("revoke"))?;
         unlink(&path)?;
-    } else if eligible {
+    } else if let Some(id) = eligible_id {
+        migrate_orphan_marker(dir, record, id)?;
         LogoutReceipt::retire(dir, record, None)?;
     }
     Ok(())
 }
 
-/// Publish the policy separately so an interrupted owner replacement can be retried
-/// even if the next configuration enables caching.
-fn record_revocation(path: &Path) -> Result<()> {
-    let marker = path.with_extension("revoke");
-    if !marker.try_exists()? {
-        write_record(&marker, &())?;
-    } else {
-        // A previous publication may have failed while syncing the directory.
-        sync_record_directory(marker.parent().context("missing enrollment directory")?)?;
+/// Older revocations named only the provider ID. Recover the original binding
+/// before replacing the last logout receipt that can identify the missing owner.
+fn migrate_orphan_marker(dir: &Path, record: &str, id: &str) -> Result<()> {
+    let marker = dir.join(format!("{record}.revoke"));
+    if marker.try_exists()? {
+        let binding = read_record::<LogoutRecord>(&LogoutReceipt::path(dir, record)?)?
+            .and_then(|receipt| receipt.binding)
+            .context("cannot identify the owner of the pending cache revocation")?;
+        Revocations::load(dir)?.record(dir, &binding, id)?;
+        unlink(&marker)?;
     }
     Ok(())
 }
 
+enum CacheCleanup {
+    Complete,
+    Deferred(anyhow::Error),
+}
+
 /// The caller holds the enrollment directory lock. Once the owner records the
 /// revocation, online authentication can continue while unlink is retried.
-fn apply_cache_policy(path: &Path, owner: &mut Owner, enabled: bool) -> Result<()> {
+fn apply_cache_policy(
+    path: &Path,
+    owner: &mut Owner,
+    id: &str,
+    enabled: bool,
+) -> Result<CacheCleanup> {
     let marker = path.with_extension("revoke");
     let dir = path.parent().context("missing enrollment directory")?;
     let mut batch = Revocations::load(dir)?;
-    if !enabled && !batch.contains(owner) {
-        record_revocation(path)?;
+    if !enabled && !owner.offline_cache_disabled && !batch.contains(owner) {
+        batch.record(dir, &owner.binding, id)?;
     }
     if !owner.offline_cache_disabled && (batch.contains(owner) || marker.try_exists()?) {
         owner.offline_cache_disabled = true;
@@ -452,17 +464,14 @@ fn apply_cache_policy(path: &Path, owner: &mut Owner, enabled: bool) -> Result<(
         let slot = login_slot::delete(&owner.storage_id());
         let snapshot = cache::delete_cache_file(&format!("scoped:{}", hex(&owner.binding)));
         if let Err(error) = slot.and(snapshot) {
-            tracing::warn!(%error, "offline cache revoked; file cleanup deferred");
-            return Ok(());
+            return Ok(CacheCleanup::Deferred(error.into()));
         }
         if let Err(error) = batch.acknowledge(dir, owner) {
-            tracing::warn!(%error, "offline cache revoked; journal cleanup deferred");
-            return Ok(());
+            return Ok(CacheCleanup::Deferred(error));
         }
         if enabled {
             if let Err(error) = unlink(&marker) {
-                tracing::warn!(%error, "offline cache revoked; marker cleanup deferred");
-                return Ok(());
+                return Ok(CacheCleanup::Deferred(error));
             }
             owner.offline_cache_disabled = false;
             owner.revision = owner
@@ -472,13 +481,13 @@ fn apply_cache_policy(path: &Path, owner: &mut Owner, enabled: bool) -> Result<(
             write_record(path, owner)?;
         }
     }
-    Ok(())
+    Ok(CacheCleanup::Complete)
 }
 
 fn forget(dir: &Path, record: &str) -> Result<()> {
     let journal = dir.join(format!("{record}.detach"));
     write_record(&journal, &Removal::Forgotten)?;
-    cleanup_owner(dir, record, false)?;
+    cleanup_owner(dir, record, None)?;
     unlink(&journal)
 }
 
@@ -783,6 +792,8 @@ impl Enrollment {
             previous => {
                 if previous.is_some() {
                     forget(&directory, &record)?;
+                } else {
+                    migrate_orphan_marker(&directory, &record, id)?;
                 }
                 let mut owner = Owner {
                     registration: None,
@@ -811,7 +822,11 @@ impl Enrollment {
             owner.logout_id = Some(logout.id);
             write_record(&path, &owner)?;
         }
-        apply_cache_policy(&path, &mut owner, expected.offline_cache)?;
+        if let CacheCleanup::Deferred(error) =
+            apply_cache_policy(&path, &mut owner, id, expected.offline_cache)?
+        {
+            tracing::warn!(%error, "offline cache revoked; cleanup deferred");
+        }
         Ok(Self {
             directory,
             record_name: record.into_owned(),
@@ -951,8 +966,8 @@ fn finish_detach(
         dir,
         record,
         current
-            .and_then(crate::login_slot_policy::configured_binding)
-            .is_some(),
+            .filter(|entry| crate::login_slot_policy::configured_binding(entry).is_some())
+            .map(|entry| entry.id.as_str()),
     )?;
     let mut removed = None;
     if let Removal::Explicit(expected) = removal
@@ -1017,7 +1032,7 @@ pub fn reconcile(config_path: &Path, config: &mut Config) -> Result<()> {
         "configuration changed during reload"
     );
 
-    let mut failure = Revocations::clean_retired(&dir).err();
+    let mut failure = None;
     for entry in fs::read_dir(&dir)? {
         let path = entry?.path();
         if let Err(error) = reconcile_record(config_path, &dir, &path, config) {
@@ -1025,11 +1040,13 @@ pub fn reconcile(config_path: &Path, config: &mut Config) -> Result<()> {
             failure = Some(error);
         }
     }
+    Revocations::clean_retired(&dir)?;
     failure.map_or(Ok(()), Err)
 }
 
 fn reconcile_record(root: &Path, dir: &Path, path: &Path, config: &mut Config) -> Result<()> {
-    let Some(ext @ ("owner" | "detach")) = path.extension().and_then(|ext| ext.to_str()) else {
+    let Some(ext @ ("owner" | "detach" | "revoke")) = path.extension().and_then(|ext| ext.to_str())
+    else {
         return Ok(());
     };
     let record = path
@@ -1044,7 +1061,13 @@ fn reconcile_record(root: &Path, dir: &Path, path: &Path, config: &mut Config) -
     } else {
         cache::validate_provider_id(record)?;
     }
-    if ext == "detach" {
+    if ext == "revoke" {
+        if !path.with_extension("owner").try_exists()?
+            && let Some(entry) = entry_for_record(config, record)
+        {
+            migrate_orphan_marker(dir, record, &entry.id)?;
+        }
+    } else if ext == "detach" {
         if let Some(removal) = read_record(path)? {
             let _config_lock = if matches!(removal, Removal::Explicit(_)) {
                 Some(rosec_core::config_edit::lock_config(root)?)
@@ -1069,12 +1092,11 @@ fn reconcile_record(root: &Path, dir: &Path, path: &Path, config: &mut Config) -
         {
             return forget(dir, record);
         }
-        if !entry.offline_cache || entry.enabled {
-            apply_cache_policy(path, &mut owner, entry.offline_cache)?;
-            ensure!(
-                !entry.offline_cache || !owner.offline_cache_disabled,
-                "offline cache cleanup is pending"
-            );
+        if (!entry.offline_cache || entry.enabled || owner.offline_cache_disabled)
+            && let CacheCleanup::Deferred(error) =
+                apply_cache_policy(path, &mut owner, &entry.id, entry.offline_cache)?
+        {
+            return Err(error.context("offline cache cleanup is pending"));
         }
     }
     Ok(())
@@ -1337,7 +1359,8 @@ mod tests {
 
                 // A blocked unlink must still revoke the old slot and prevent re-enable.
                 fs::write(&config, format!("{entry}offline_cache=false\n")).unwrap();
-                reconcile_disk(&config);
+                let mut disabled_config = rosec_core::config_load::load(&config).unwrap().config;
+                assert!(reconcile(&config, &mut disabled_config).is_err());
                 let disabled = open().unwrap();
                 assert!(disabled.require_cache_enabled().is_err());
                 assert!(owner.require_active(tag).is_err());
@@ -1423,7 +1446,7 @@ mod tests {
             let saved = path.with_extension("saved");
             fs::rename(&path, &saved).unwrap();
             fs::create_dir(&path).unwrap();
-            assert!(apply_cache_policy(&path, &mut prior, false).is_err());
+            assert!(apply_cache_policy(&path, &mut prior, "work", false).is_err());
             fs::remove_dir(&path).unwrap();
             fs::rename(saved, path).unwrap();
             assert!(owner.require_active([2; 32]).is_err());
@@ -1445,7 +1468,8 @@ mod tests {
                 cache::store_file_path(&owner.cache_id, cache::StoreKind::Vault).unwrap();
             fs::create_dir_all(&snapshot).unwrap();
             fs::write(&config, format!("{ENTRY}offline_cache=false\n")).unwrap();
-            reconcile_disk(&config);
+            let mut disabled = rosec_core::config_load::load(&config).unwrap().config;
+            assert!(reconcile(&config, &mut disabled).is_err());
             assert!(detach(&config, "work").is_err());
             assert!(owner.directory.join("work.owner").is_file());
             assert!(owner.directory.join("work.detach").is_file());

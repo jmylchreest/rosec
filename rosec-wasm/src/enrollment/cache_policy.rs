@@ -39,6 +39,16 @@ impl Revocations {
         !self.0.is_empty() && self.0.contains_key(&hex(&owner.binding))
     }
 
+    pub(super) fn record(&mut self, dir: &Path, binding: &[u8; 32], id: &str) -> Result<()> {
+        if let std::collections::btree_map::Entry::Vacant(slot) = self.0.entry(hex(binding)) {
+            slot.insert(id.to_owned());
+            self.save(dir)?;
+        } else {
+            sync_record_directory(dir)?;
+        }
+        Ok(())
+    }
+
     /// Both the login slot and the scoped vault snapshot have been cleaned up.
     pub(super) fn acknowledge(&mut self, dir: &Path, owner: &Owner) -> Result<()> {
         if !self.0.is_empty() && self.0.remove(&hex(&owner.binding)).is_some() {
@@ -49,6 +59,7 @@ impl Revocations {
 
     fn inspect(&mut self, root: &Path, dir: &Path, config: &Config) -> Result<bool> {
         let mut changed = false;
+        let mut snapshots_present = None;
         for entry in config.provider.iter().filter(|entry| !entry.offline_cache) {
             let Some(configured) = crate::login_slot_policy::configured_binding(entry) else {
                 continue;
@@ -57,10 +68,17 @@ impl Revocations {
             let path = dir.join(format!("{record}.owner"));
             let owner = read_record::<Owner>(&path)?;
             if owner.is_none()
-                && !cache::scoped_store_directory(cache::StoreKind::Vault)?.try_exists()?
+                && entry.kind == "bitwarden-pm"
+                && !entry.options.contains_key("device_id")
                 && !LogoutReceipt::path(dir, &record)?.try_exists()?
             {
-                continue;
+                let present = match snapshots_present {
+                    Some(present) => present,
+                    None => *snapshots_present.insert(cache::has_scoped_vault_snapshots()?),
+                };
+                if !present {
+                    continue;
+                }
             }
 
             let binding = scoped_snapshot_binding(root, entry, configured)?;
@@ -362,7 +380,7 @@ mod tests {
                 ),
             );
             record_cache_revocations(&path, &disabled).unwrap();
-            reconcile(&path, &mut disabled).unwrap();
+            assert!(reconcile(&path, &mut disabled).is_err());
             assert!(owner.require_cache_enabled().is_err());
             fs::rename(
                 owner.directory.join("work.owner"),
@@ -439,6 +457,97 @@ mod tests {
             reconcile(&path, &mut disabled).unwrap();
             assert!(!first.exists());
             assert!(second.is_file());
+        });
+    }
+
+    #[test]
+    fn revocation_preserves_other_device_snapshot_when_owner_is_missing() {
+        for legacy_marker in [false, true] {
+            cache::tests::with_tmp_home(|| {
+                let tmp = tempfile::tempdir().unwrap();
+                let path = tmp.path().join("config.toml");
+                let text = |device: &str, cache: bool| {
+                    format!(
+                        "[[provider]]\nid='work'\nkind='bitwarden-pm'\noffline_cache={cache}\n[provider.options]\nemail='me'\ndevice_id='{device}'\n"
+                    )
+                };
+                let b = config_at(&path, &text("b", true));
+                let saved_b = dummy_snapshot(&open(&path, &b.provider[0]));
+                let mut a = config_at(&path, &text("a", true));
+                reconcile(&path, &mut a).unwrap();
+                let owner = open(&path, &a.provider[0]);
+                let snapshot_a = dummy_snapshot(&owner);
+                let mut a = config_at(&path, &text("a", false));
+                record_cache_revocations(&path, &a).unwrap();
+                reconcile(&path, &mut a).unwrap();
+                open(&path, &a.provider[0]);
+                assert!(saved_b.is_file());
+                fs::rename(
+                    owner.directory.join("work.owner"),
+                    owner.directory.join("work.saved"),
+                )
+                .unwrap();
+                if legacy_marker {
+                    fs::write(&snapshot_a, b"pending legacy cleanup").unwrap();
+                    write_record(&owner.directory.join("work.revoke"), &()).unwrap();
+                }
+                let mut b = config_at(&path, &text("b", true));
+                record_cache_revocations(&path, &b).unwrap();
+                // A live receipt keeps legacy cleanup pending until the successor attaches.
+                assert_eq!(reconcile(&path, &mut b).is_err(), legacy_marker);
+                open(&path, &b.provider[0]);
+                reconcile(&path, &mut b).unwrap();
+                assert!(saved_b.is_file());
+                assert!(!snapshot_a.exists());
+            });
+        }
+    }
+
+    #[test]
+    fn disabled_policy_retries_until_snapshot_is_removed() {
+        cache::tests::with_tmp_home(|| {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("config.toml");
+            let text = "[[provider]]\nid='work'\nkind='protonpass'\n";
+            let active = config_at(&path, text);
+            let owner = open(&path, &active.provider[0]);
+            let snapshot = dummy_snapshot(&owner);
+            let mut disabled = config_at(
+                &path,
+                &format!("{text}enabled=false\noffline_cache=false\n"),
+            );
+            record_cache_revocations(&path, &disabled).unwrap();
+            fs::remove_file(&snapshot).unwrap();
+            fs::create_dir(&snapshot).unwrap();
+            assert!(reconcile(&path, &mut disabled).is_err());
+            assert!(!Revocations::load(&owner.directory).unwrap().0.is_empty());
+            fs::remove_dir(&snapshot).unwrap();
+            fs::write(&snapshot, b"old snapshot").unwrap();
+            reconcile(&path, &mut disabled).unwrap();
+            assert!(!snapshot.exists());
+            assert!(Revocations::load(&owner.directory).unwrap().0.is_empty());
+        });
+    }
+
+    #[test]
+    fn unused_provider_skips_empty_snapshot_store() {
+        cache::tests::with_tmp_home(|| {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("config.toml");
+            let config = config_at(
+                &path,
+                "[[provider]]\nid='unused'\nkind='bitwarden-pm'\nenabled=false\noffline_cache=false\n",
+            );
+            let data = cache::data_directory().unwrap();
+            let store = data.join("scoped/cache");
+            fs::create_dir_all(&store).unwrap();
+            fs::write(data.join("device_id"), [255]).unwrap();
+            record_cache_revocations(&path, &config).unwrap();
+            fs::write(store.join("unrelated.login-slots"), b"slot").unwrap();
+            record_cache_revocations(&path, &config).unwrap();
+            assert!(!data.join("enrollments").exists());
+            fs::write(store.join(format!("{}.bin", "a".repeat(64))), b"snapshot").unwrap();
+            assert!(record_cache_revocations(&path, &config).is_err());
         });
     }
 }
