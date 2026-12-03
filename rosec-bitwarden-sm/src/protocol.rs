@@ -19,6 +19,9 @@ use serde::{Deserialize, Serialize};
 pub struct InitRequest {
     pub provider_id: String,
     pub provider_name: String,
+    /// Older hosts omit this field. User-controlled options cannot enable it.
+    #[serde(default)]
+    pub scoped_sm_cache: bool,
     pub options: HashMap<String, serde_json::Value>,
 }
 
@@ -42,37 +45,28 @@ pub struct StatusResponse {
 // ── Unlock / Lock ────────────────────────────────────────────────
 
 /// Sent to `unlock`.
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 pub struct UnlockRequest {
-    /// The user's unlock password (used by the host for credential persistence).
-    pub password: String,
-    /// Additional registration fields (for first-time setup).
-    /// For SM: `registration_fields["access_token"]` contains the raw access token.
-    #[serde(default)]
-    pub registration_fields: Option<HashMap<String, String>>,
-    /// Additional auth fields for the current unlock attempt (e.g. a 2FA
-    /// token).  Ephemeral per-unlock — not persisted across sessions.
-    #[serde(default)]
-    pub auth_fields: Option<HashMap<String, String>>,
+    pub registration_fields: Option<RegistrationFields>,
 }
 
-impl std::fmt::Debug for UnlockRequest {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("UnlockRequest")
-            .field("password", &"[redacted]")
-            .field(
-                "registration_fields",
-                &self.registration_fields.as_ref().map(|m| m.len()),
-            )
-            .field(
-                "auth_fields",
-                &self
-                    .auth_fields
-                    .as_ref()
-                    .map(|m| m.keys().collect::<Vec<_>>()),
-            )
-            .finish()
-    }
+#[derive(Deserialize)]
+pub struct RegistrationFields {
+    pub access_token: Option<zeroize::Zeroizing<String>>,
+}
+
+/// An opaque snapshot that the host encrypts before writing to disk.
+#[derive(Serialize)]
+pub struct ExportCacheResponse {
+    pub ok: bool,
+    pub error: Option<String>,
+    pub error_kind: Option<ErrorKind>,
+    pub blob_b64: Option<zeroize::Zeroizing<String>>,
+}
+
+#[derive(Deserialize)]
+pub struct RestoreCacheRequest {
+    pub blob_b64: zeroize::Zeroizing<String>,
 }
 
 /// Returned by `unlock`, `lock`, `sync`.

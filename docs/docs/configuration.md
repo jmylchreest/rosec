@@ -254,7 +254,7 @@ be listed; items are deduplicated across them (see [Deduplication](#deduplicatio
 | `match_attr` | array of strings | no | Glob patterns controlling which attributes participate in `SearchItems` filtering. Reserved for future use. |
 | `tls_mode` | string | no | TLS certificate verification for plugin HTTP requests. `"bundled"` (default): Mozilla root certs only. `"system"`: use the OS trust store (for self-signed / private CA certs). |
 | `tls_mode_probe` | string | no | TLS certificate verification for readiness probes. Inherits from `tls_mode` if not set. `"disabled"`: skip TLS verification. `"system"`: OS trust store. `"bundled"`: Mozilla root certs. |
-| `offline_cache` | bool | no | Enable encrypted offline cache export/restore for providers that declare the `OfflineCache` capability. Default: `true`. |
+| `offline_cache` | bool | no | Enable encrypted offline cache export/restore for providers that declare the `OfflineCache` capability. Default: `true`, except for `bitwarden-sm` where it is `false`. |
 | `wasm_memory_limit_mib` | integer | no | WASM linear-memory budget for this provider instance in whole MiB. Overrides the packaged policy. The fallback is 256 MiB. Set this under `[[provider]]`. |
 | `unlock_timeout_secs` | integer | no | Maximum seconds to wait for this provider's unlock (readiness probes + authentication) during the parallel multi-provider unlock flow. If exceeded, the attempt is cancelled without blocking other providers. Default: `30`. |
 

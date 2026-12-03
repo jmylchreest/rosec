@@ -1479,7 +1479,8 @@ fn provider_fingerprint(entry: &rosec_core::config::ProviderEntry) -> String {
         }
     }
 
-    serde_json::to_value(entry)
+    entry
+        .effective_settings()
         .map(|v| sort_json(&v).to_string())
         .unwrap_or_else(|_| format!("{entry:?}"))
 }
@@ -1634,7 +1635,7 @@ async fn config_watcher(
         if new_config.provider.iter().any(|entry| {
             entry.kind != "local"
                 && !loader.registry.contains_kind(&entry.kind)
-                && (!entry.offline_cache
+                && (!entry.offline_cache_enabled()
                     || !known
                         .iter()
                         .any(|(id, fp)| id == &entry.id && fp == &provider_fingerprint(entry)))
@@ -2007,7 +2008,7 @@ async fn build_single_provider(
                 allowed_paths: resolved.allowed_paths,
                 allowed_files: resolved.allowed_files,
                 options: guest_options,
-                offline_cache: entry.offline_cache,
+                offline_cache: entry.offline_cache_enabled(),
                 cache: entry.cache,
                 tls_mode: entry.tls_mode.clone(),
                 tls_mode_probe: entry

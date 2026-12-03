@@ -355,17 +355,7 @@ pub fn remove_matching_provider(
         "config too large"
     );
     let before = detach::fingerprint(&source, raw.as_bytes())?;
-    let root: crate::config::Config = toml::from_str(&raw)
-        .map_err(|_| anyhow::anyhow!("invalid root config (values omitted)"))?;
-    let current = root
-        .provider
-        .iter()
-        .find(|entry| entry.id == expected.id)
-        .context("provider disappeared from root config during detach")?;
-    anyhow::ensure!(
-        serde_json::to_value(current)? == serde_json::to_value(expected)?,
-        "provider changed during detach; retry"
-    );
+    ensure_matching_provider(&raw, expected)?;
     let updated = without_provider(config_path, &raw, &expected.id)?.to_string();
     let (path, tmp) = prepare_doc(config_path, &updated, Some(source))?;
     anyhow::ensure!(
@@ -380,8 +370,29 @@ pub fn remove_matching_provider(
     Ok(())
 }
 
-pub fn check_provider_removable(config_path: &Path, id: &str) -> Result<()> {
-    without_provider(config_path, &read_or_empty(config_path)?, id).with_context(|| format!("provider '{id}' must be removable from the root config; edit the defining include for an inherited provider"))?;
+fn ensure_matching_provider(raw: &str, expected: &crate::config::ProviderEntry) -> Result<()> {
+    let root: crate::config::Config =
+        toml::from_str(raw).map_err(|_| anyhow::anyhow!("invalid root config (values omitted)"))?;
+    let current = root
+        .provider
+        .iter()
+        .find(|entry| entry.id == expected.id)
+        .context("provider disappeared from root config during detach")?;
+    anyhow::ensure!(
+        current.effective_settings()? == expected.effective_settings()?,
+        "provider changed during detach; retry"
+    );
+    Ok(())
+}
+
+pub fn check_provider_removable(
+    config_path: &Path,
+    expected: &crate::config::ProviderEntry,
+) -> Result<()> {
+    let raw = read_or_empty(config_path)?;
+    let id = &expected.id;
+    without_provider(config_path, &raw, id).with_context(|| format!("provider '{id}' must be removable from the root config; edit the defining include for an inherited provider"))?;
+    ensure_matching_provider(&raw, expected)?;
     std::fs::OpenOptions::new().write(true).open(config_path)?;
     Ok(())
 }
@@ -641,6 +652,27 @@ mod tests {
         )
         .unwrap();
         assert_eq!(&actual[..len], acl.as_slice());
+    }
+
+    #[test]
+    fn detach_uses_the_same_sm_cache_default_as_the_loader() {
+        let dir = tmp();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "[[provider]]\nid='work'\nkind='bitwarden-sm'\n").unwrap();
+        let entry = crate::config_load::load(&path)
+            .unwrap()
+            .config
+            .provider
+            .remove(0);
+        assert!(!entry.offline_cache_enabled());
+        remove_matching_provider(&path, &entry).unwrap();
+        assert!(
+            crate::config_load::load(&path)
+                .unwrap()
+                .config
+                .provider
+                .is_empty()
+        );
     }
 
     #[test]

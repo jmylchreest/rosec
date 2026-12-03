@@ -129,7 +129,11 @@ impl Revocations {
     ) -> Result<bool> {
         let mut changed = false;
         let mut snapshots_present = None;
-        for entry in config.provider.iter().filter(|entry| !entry.offline_cache) {
+        for entry in config
+            .provider
+            .iter()
+            .filter(|entry| !entry.offline_cache_enabled())
+        {
             if crate::login_slot_policy::configured_binding(entry).is_none() {
                 continue;
             }
@@ -289,7 +293,8 @@ pub fn record_cache_revocations_with_policies<'a>(
     policy_for: &impl Fn(&str) -> Option<&'a PluginPolicy>,
 ) -> Result<()> {
     if !config.provider.iter().any(|entry| {
-        !entry.offline_cache && crate::login_slot_policy::configured_binding(entry).is_some()
+        !entry.offline_cache_enabled()
+            && crate::login_slot_policy::configured_binding(entry).is_some()
     }) {
         return Ok(());
     }
@@ -352,6 +357,30 @@ mod tests {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, b"fixture").unwrap();
         path
+    }
+
+    #[test]
+    fn removing_sm_cache_opt_in_revokes_the_snapshot_before_reenable() {
+        cache::tests::with_tmp_home(|| {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("config.toml");
+            let entry =
+                "[[provider]]\nid='sm'\nkind='bitwarden-sm'\noptions.organization_id='org'\n";
+            let opted_in = format!("{entry}offline_cache=true\n");
+            let enabled = config_at(&path, &opted_in);
+            let owner = open(&path, &enabled.provider[0]);
+            let snapshot = dummy_snapshot(&owner);
+
+            let default_policy = config_at(&path, entry);
+            record_cache_revocations(&path, &default_policy).unwrap();
+            assert!(owner.current_guard().is_err());
+            let mut reenabled = config_at(&path, &opted_in);
+            reconcile(&path, &mut reenabled).unwrap();
+            assert!(!snapshot.exists());
+            open(&path, &reenabled.provider[0])
+                .require_cache_enabled()
+                .unwrap();
+        });
     }
 
     #[test]

@@ -107,9 +107,8 @@ pub enum Capability {
     PasswordChange,
     /// Provider supports offline cache export/restore (`export_cache`, `restore_cache`).
     ///
-    /// This is the guest-side feature toggle.  Actual caching also requires
-    /// the host's per-provider `offline_cache` config to be `true` (default).
-    /// See [`ProviderEntry::offline_cache`](crate::config::ProviderEntry::offline_cache).
+    /// The host also checks the provider's [offline cache policy](crate::config::ProviderEntry::offline_cache_enabled).
+    /// Bitwarden Secrets Manager requires explicit opt-in.
     OfflineCache,
     /// The host can enroll a Linux login password for this provider's offline cache.
     LoginPassword,
@@ -405,7 +404,7 @@ pub struct ProviderStatus {
     ///
     /// True only when both conditions are met: the provider declares
     /// `Capability::OfflineCache` (guest feature toggle) *and* the host's
-    /// per-provider `offline_cache` config is `true` (default).
+    /// per-provider offline cache policy is enabled.
     pub offline_cache: bool,
     /// When the cache file was last written to disk.
     pub last_cache_write: Option<SystemTime>,

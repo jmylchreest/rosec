@@ -190,7 +190,7 @@ pub fn readiness_probes(_input: ()) -> FnResult<Json<ReadinessProbesResponse>> {
         probes: vec![ReadinessProbe::Http {
             url,
             method: "HEAD".to_string(),
-            expected_status: 200,
+            expected_status: Some(200),
             timeout_secs: 5,
         }],
     }))
@@ -205,7 +205,7 @@ pub enum ReadinessProbe {
     Http {
         url: String,
         method: String,          // default: "HEAD"
-        expected_status: u16,    // default: 200
+        expected_status: Option<u16>, // omitted: 200, JSON null: any HTTP response
         timeout_secs: u32,       // default: 5
     },
     Tcp {

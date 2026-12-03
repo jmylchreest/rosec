@@ -42,7 +42,8 @@ You will be prompted for:
 1. **Key encryption password** — used to encrypt the access token at rest; stored locally, never sent to Bitwarden
 2. **Access token** — a Bitwarden SM machine account access token (format: `<id>.<secret>`)
 
-The access token is encrypted with the key encryption password and stored at `~/.local/share/rosec/providers/<id>.smcred`. It is decrypted only when the provider unlocks.
+Rosec encrypts the access token locally using the key encryption password.
+After the first successful online unlock, existing encrypted registrations can migrate to the provider’s configuration-scoped storage.
 
 ## Config
 
@@ -52,26 +53,59 @@ id   = "my-sm-project"
 kind = "bitwarden-sm"
 
 [provider.options]
-# base_url = "https://vault.bitwarden.eu"   # omit for bitwarden.com US
+organization_id = "your-organization-id"
+# region = "eu"   # defaults to "us"
 ```
 
 ## Authenticating
 
 ```bash
 # Unlock (prompts for key encryption password)
-rosec provider auth my-sm-project
+rosec provider my-sm-project unlock
 
 # Re-register with a new access token (e.g. after rotation)
-rosec provider auth my-sm-project --force
+rosec provider my-sm-project unlock --force
 ```
 
-When `--force` is used, you are prompted for both the key encryption password and a new access token. Leaving the token field blank re-uses the stored token (useful for changing only the key encryption password).
+With `--force`, enter the key encryption password and the complete machine account token. A successful replacement retires the previous login-password enrollment. If you enter the saved token with its current key encryption password and Bitwarden rejects it, Rosec revokes that enrollment. A rejected replacement token leaves the existing enrollment available.
 
 ## Unlock flow
 
-SM providers always require an interactive passphrase — there is no auto-unlock path without PAM. The passphrase is used to derive the decryption key for the stored access token; it is never stored.
+Online unlock uses the key encryption password to open the stored machine account token.
+Rosec uses that token to fetch the secrets this machine account can read.
 
-SM providers participate in the opportunistic unlock sweep: if you unlock one SM provider, rosec tries the same passphrase against other locked SM providers.
+### Enable offline unlock
+
+Add `offline_cache = true` to the provider entry, above `[provider.options]`.
+Then authenticate online to create the first encrypted, read-only snapshot.
+If you tested the preliminary JSON snapshot build of PR #188, authenticate
+online again to replace that snapshot before your next offline unlock.
+
+To enroll your Linux login password for the snapshot, run:
+
+```bash
+rosec provider my-sm-project password add --login-password --label pam
+```
+
+Rosec binds the snapshot to this provider, server, organization, and machine account
+token registration. The snapshot holds secret data. It excludes the machine account
+token and the Bitwarden session token. The `[provider.cache].max_age_days` setting
+controls how long offline unlock can use the last confirmed sync. When half of a
+finite cache lifetime has elapsed, the next scheduled check requests a full sync
+even if the secrets are unchanged. A temporary identity or API outage allows an
+ordinary password unlock to use a fresh snapshot. Authenticate online with your
+key encryption password to resume sync after an offline unlock.
+
+With offline caching enabled, Rosec sends a credential-free `GET` to the API
+server’s `/alive` route before online unlock and sync. Any HTTP response,
+including a proxy’s `404`, lets the real request proceed. If the server cannot
+be reached, an ordinary password unlock can use a fresh encrypted snapshot.
+With caching disabled, Rosec contacts the identity and secrets APIs directly.
+
+Setting `offline_cache = false` revokes the Linux login-password enrollment and
+removes the snapshot. Re-enabling it requires a fresh online enrollment. A
+confirmed rejection of the registered machine account token revokes the PAM
+enrollment when Rosec next checks the token online.
 
 ## Accessing secrets
 
@@ -96,7 +130,7 @@ Secret values are never exposed in D-Bus `Attributes` — only via `GetSecret`.
 ## Rotating the access token
 
 ```bash
-rosec provider auth <id> --force
+rosec provider <id> unlock --force
 ```
 
 Enter the key encryption password, then paste the new access token. The stored credentials are re-encrypted with the same password.
@@ -104,10 +138,10 @@ Enter the key encryption password, then paste the new access token. The stored c
 ## Rotating the key encryption password
 
 ```bash
-rosec provider change-password <id>
+rosec provider <id> unlock --force
 ```
 
-Enter the current key encryption password, then the new one. The stored access token is re-encrypted without ever being decrypted to disk.
+Enter the new key encryption password and supply the machine account token again. After online authentication succeeds, enroll the Linux login password again if you use PAM unlock.
 
 ## Multiple SM projects
 

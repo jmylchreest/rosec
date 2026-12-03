@@ -67,6 +67,10 @@ jobs:
         if: matrix.provider == 'rosec-bitwarden-pm'
         working-directory: .
         run: cargo test -p rosec-wasm --locked bitwarden_sync -- --ignored
+      - name: Verify Secrets Manager offline restore and revocation
+        if: matrix.provider == 'rosec-bitwarden-sm'
+        working-directory: .
+        run: cargo test -p rosec-wasm --locked bitwarden_sm_offline -- --ignored
       - name: Verify mixed-provider enrollment recovery
         if: matrix.provider == 'rosec-bitwarden-pm'
         working-directory: .

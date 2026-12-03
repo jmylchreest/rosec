@@ -21,14 +21,15 @@ mod crypto;
 mod error;
 mod protocol;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, MutexGuard};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use extism_pdk::*;
+use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use crate::api::{AccessToken, DecryptedSecret, SmUrls, fetch_secrets, login};
+use crate::api::{AccessToken, DecryptedSecret, SmUrls, fetch_secrets};
 use crate::error::SmError;
 use crate::protocol::*;
 
@@ -70,27 +71,96 @@ struct GuestConfig {
     provider_id: String,
     org_id: String,
     urls: SmUrls,
+    scoped_sm_cache: bool,
 }
 
-/// Authenticated state — populated by `unlock`, cleared by `lock`.
+/// Secret data from a live session or the host's encrypted offline cache.
 struct AuthState {
-    /// Raw access token (kept for re-sync).
-    access_token: Zeroizing<String>,
-    /// Decrypted secrets.
     secrets: Vec<DecryptedSecret>,
-    /// Short-lived Bearer JWT cached for delta-sync checks.
-    bearer: Zeroizing<String>,
-    /// Unix epoch seconds when `bearer` expires (per identity-server `expires_in`).
-    bearer_expires_at_epoch: u64,
-    /// Unix epoch seconds of the last successful sync.
     last_sync_epoch_secs: u64,
-    /// ISO-8601 UTC timestamp of the last successful sync (for delta-sync).
-    last_synced_iso8601: String,
+    session: Option<OnlineSession>,
 }
 
-/// Refresh the bearer ahead of its expiry by this margin so a delta-sync probe
-/// in flight when the token is about to expire still completes against a fresh
-/// JWT instead of returning 401.
+struct OnlineSession {
+    access_token: Zeroizing<String>,
+    bearer: Zeroizing<String>,
+    bearer_expires_at_epoch: u64,
+}
+
+const CACHE_VERSION: u32 = 2;
+const MAX_SNAPSHOT_BYTES: usize = 24 * 1024 * 1024;
+const MAX_ENCODED_SNAPSHOT_BYTES: usize = MAX_SNAPSHOT_BYTES.div_ceil(3) * 4;
+const MAX_SNAPSHOT_SECRETS: usize = 100_000;
+
+#[derive(Deserialize)]
+struct OfflineSnapshot {
+    version: u32,
+    organization_id: String,
+    last_sync_epoch_secs: u64,
+    #[serde(deserialize_with = "read_snapshot_secrets")]
+    secrets: Vec<DecryptedSecret>,
+}
+
+fn read_snapshot_secrets<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<DecryptedSecret>, D::Error> {
+    struct Secrets;
+    impl<'de> serde::de::Visitor<'de> for Secrets {
+        type Value = Vec<DecryptedSecret>;
+
+        fn expecting(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            fmt.write_str("a bounded array of secrets")
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            // MessagePack declares the count up front. Grow only for records
+            // actually present so a truncated array cannot reserve its declared size.
+            if seq
+                .size_hint()
+                .is_none_or(|count| count > MAX_SNAPSHOT_SECRETS)
+            {
+                return Err(serde::de::Error::custom("Invalid snapshot item count"));
+            }
+            let mut secrets = Vec::new();
+            while let Some(secret) = seq.next_element()? {
+                secrets.push(secret);
+            }
+            Ok(secrets)
+        }
+    }
+    deserializer.deserialize_seq(Secrets)
+}
+
+impl OfflineSnapshot {
+    fn decode(blob: &str, organization_id: &str) -> Option<Self> {
+        if blob.len() > MAX_ENCODED_SNAPSHOT_BYTES {
+            return None;
+        }
+        let mut bytes = Zeroizing::new(vec![0; base64::decoded_len_estimate(blob.len())]);
+        let length = B64.decode_slice(blob, bytes.as_mut_slice()).ok()?;
+        if length > MAX_SNAPSHOT_BYTES {
+            return None;
+        }
+        // The slice reader borrows string bytes, including quotes and newlines.
+        let snapshot: Self = rmp_serde::from_slice(&bytes[..length]).ok()?;
+        let mut ids = HashSet::new();
+        if snapshot.version != CACHE_VERSION
+            || snapshot.organization_id != organization_id
+            || !snapshot
+                .secrets
+                .iter()
+                .all(|secret| !secret.id.is_empty() && ids.insert(secret.id.as_str()))
+        {
+            return None;
+        }
+        Some(snapshot)
+    }
+}
+
+/// Allow time for an in-flight delta request to finish before the bearer expires.
 const BEARER_REFRESH_MARGIN_SECS: u64 = 300;
 
 // ═══════════════════════════════════════════════════════════════════
@@ -148,37 +218,6 @@ fn now_epoch_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// Format epoch seconds as an ISO-8601 UTC timestamp for delta-sync.
-///
-/// Simple formatter — no chrono dependency.  Outputs `"YYYY-MM-DDTHH:MM:SS.000Z"`.
-fn epoch_to_iso8601(secs: u64) -> String {
-    let s = secs;
-    let second = s % 60;
-    let m = s / 60;
-    let minute = m % 60;
-    let h = m / 60;
-    let hour = h % 24;
-    let days = h / 24;
-
-    // Compute year/month/day from days since epoch (2000-03-01 epoch trick).
-    let z = days + 719468;
-    let era = z / 146097;
-    let doe = z - era * 146097;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if month <= 2 { y + 1 } else { y };
-
-    format!(
-        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.000Z",
-        year, month, day, hour, minute, second
-    )
-}
-
-/// Build an error `SimpleResponse` from a `SmError`.
 fn simple_err(e: &SmError) -> SimpleResponse {
     SimpleResponse {
         ok: false,
@@ -273,6 +312,7 @@ pub fn init(Json(req): Json<InitRequest>) -> FnResult<Json<InitResponse>> {
         provider_id: req.provider_id.clone(),
         org_id,
         urls,
+        scoped_sm_cache: req.scoped_sm_cache,
     };
 
     extism_pdk::info!(
@@ -320,7 +360,6 @@ pub fn status(_input: ()) -> FnResult<Json<StatusResponse>> {
 ///
 /// If `registration_fields` is absent or empty, return `RegistrationRequired`
 /// so the host prompts the user to enter their access token.
-#[cfg_attr(target_family = "wasm", plugin_fn)]
 pub fn unlock(Json(req): Json<UnlockRequest>) -> FnResult<Json<SimpleResponse>> {
     let mut guard = STATE.lock();
 
@@ -328,7 +367,7 @@ pub fn unlock(Json(req): Json<UnlockRequest>) -> FnResult<Json<SimpleResponse>> 
         return Ok(Json(SimpleResponse {
             ok: false,
             error: Some("plugin not initialised".to_string()),
-            error_kind: Some(ErrorKind::Unavailable),
+            error_kind: Some(ErrorKind::Other),
             two_factor_methods: None,
         }));
     };
@@ -337,8 +376,8 @@ pub fn unlock(Json(req): Json<UnlockRequest>) -> FnResult<Json<SimpleResponse>> 
     let raw_token = req
         .registration_fields
         .as_ref()
-        .and_then(|rf| rf.get("access_token"))
-        .map(String::as_str)
+        .and_then(|fields| fields.access_token.as_ref())
+        .map(|token| token.as_str())
         .unwrap_or("");
 
     if raw_token.is_empty() {
@@ -369,12 +408,13 @@ pub fn unlock(Json(req): Json<UnlockRequest>) -> FnResult<Json<SimpleResponse>> 
             let count = secrets.len();
             let now = now_epoch_secs();
             state.auth = Some(AuthState {
-                access_token: Zeroizing::new(raw_token.to_string()),
                 secrets,
-                bearer,
-                bearer_expires_at_epoch: now.saturating_add(expires_in),
                 last_sync_epoch_secs: now,
-                last_synced_iso8601: epoch_to_iso8601(now),
+                session: Some(OnlineSession {
+                    access_token: Zeroizing::new(raw_token.to_string()),
+                    bearer,
+                    bearer_expires_at_epoch: now.saturating_add(expires_in),
+                }),
             });
             extism_pdk::info!(
                 "SM provider unlocked: provider_id={} secrets={count}",
@@ -425,8 +465,15 @@ pub fn sync(_input: ()) -> FnResult<Json<SimpleResponse>> {
         }));
     };
 
-    // Re-parse the cached access token and fetch fresh secrets.
-    let token = match AccessToken::parse(&auth.access_token) {
+    let Some(session) = auth.session.as_mut() else {
+        return Ok(Json(SimpleResponse {
+            ok: false,
+            error: Some("Unlock again online to refresh the cached secrets".into()),
+            error_kind: Some(ErrorKind::Unavailable),
+            two_factor_methods: None,
+        }));
+    };
+    let token = match AccessToken::parse(&session.access_token) {
         Ok(t) => t,
         Err(e) => {
             extism_pdk::warn!("SM sync: access token parse failed: {e}");
@@ -444,10 +491,9 @@ pub fn sync(_input: ()) -> FnResult<Json<SimpleResponse>> {
             let count = secrets.len();
             let now = now_epoch_secs();
             auth.secrets = secrets;
-            auth.bearer = bearer;
-            auth.bearer_expires_at_epoch = now.saturating_add(expires_in);
+            session.bearer = bearer;
+            session.bearer_expires_at_epoch = now.saturating_add(expires_in);
             auth.last_sync_epoch_secs = now;
-            auth.last_synced_iso8601 = epoch_to_iso8601(now);
             extism_pdk::info!("SM secrets synced: secrets={count}");
             Ok(Json(simple_ok()))
         }
@@ -645,15 +691,213 @@ pub fn get_secret_attr(Json(req): Json<SecretAttrRequest>) -> FnResult<Json<Secr
     }
 }
 
-/// Return the capabilities this plugin supports.
-///
-/// SM supports `Sync` only.  `PasswordChange` is handled host-side by
-/// `WasmProvider` (re-encrypts stored credentials).
+/// Advertise snapshots only when the host has enabled scoped storage.
 #[cfg_attr(target_family = "wasm", plugin_fn)]
 pub fn capabilities(_input: ()) -> FnResult<Json<CapabilitiesResponse>> {
-    Ok(Json(CapabilitiesResponse {
-        capabilities: vec!["sync".to_string()],
+    let mut capabilities = vec!["sync".to_string()];
+    if STATE
+        .lock()
+        .as_ref()
+        .is_some_and(|state| state.config.scoped_sm_cache)
+    {
+        capabilities.push("offline_cache".to_string());
+    }
+    Ok(Json(CapabilitiesResponse { capabilities }))
+}
+
+/// Export only secret data from a successful online unlock or sync.
+pub fn export_cache(_: ()) -> FnResult<Json<ExportCacheResponse>> {
+    #[derive(Serialize)]
+    struct Snapshot<'a> {
+        version: u32,
+        organization_id: &'a str,
+        last_sync_epoch_secs: u64,
+        secrets: &'a [DecryptedSecret],
+    }
+
+    let guard = STATE.lock();
+    if !guard
+        .as_ref()
+        .is_some_and(|state| state.config.scoped_sm_cache)
+    {
+        return Ok(Json(ExportCacheResponse {
+            ok: false,
+            error: Some("Scoped offline cache is disabled".into()),
+            error_kind: Some(ErrorKind::NotSupported),
+            blob_b64: None,
+        }));
+    }
+    let Some((state, auth)) = guard.as_ref().and_then(|state| {
+        let auth = state.auth.as_ref()?;
+        auth.session.as_ref()?;
+        Some((state, auth))
+    }) else {
+        return Ok(Json(ExportCacheResponse {
+            ok: false,
+            error: Some("Online snapshot required".into()),
+            error_kind: Some(ErrorKind::Locked),
+            blob_b64: None,
+        }));
+    };
+    let snapshot = Snapshot {
+        version: CACHE_VERSION,
+        organization_id: &state.config.org_id,
+        last_sync_epoch_secs: auth.last_sync_epoch_secs,
+        secrets: &auth.secrets,
+    };
+    let bytes = if auth.secrets.len() <= MAX_SNAPSHOT_SECRETS {
+        serialize_sensitive(MAX_SNAPSHOT_BYTES, |writer| {
+            rmp_serde::encode::write(writer, &snapshot)
+        })?
+    } else {
+        None
+    };
+    let Some(bytes) = bytes else {
+        return Ok(Json(ExportCacheResponse {
+            ok: false,
+            error: Some("Offline snapshot exceeds the size limit".into()),
+            error_kind: Some(ErrorKind::InvalidInput),
+            blob_b64: None,
+        }));
+    };
+    Ok(Json(ExportCacheResponse {
+        ok: true,
+        error: None,
+        error_kind: None,
+        blob_b64: Some(Zeroizing::new(B64.encode(bytes.as_slice()))),
     }))
+}
+
+// Size the output before writing any plaintext. Growing a Vec while serializing
+// can release partially filled allocations before Zeroizing gets to wipe them.
+fn serialize_sensitive<E>(
+    limit: usize,
+    write: impl Fn(&mut dyn std::io::Write) -> Result<(), E>,
+) -> Result<Option<Zeroizing<Vec<u8>>>, E> {
+    struct ByteCount(usize);
+    impl std::io::Write for ByteCount {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 = self.0.saturating_add(bytes.len());
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = ByteCount(0);
+    write(&mut count)?;
+    if count.0 > limit {
+        return Ok(None);
+    }
+    let mut bytes = Zeroizing::new(vec![0; count.0]);
+    write(&mut bytes.as_mut_slice())?;
+    Ok(Some(bytes))
+}
+
+pub fn restore_cache(Json(req): Json<RestoreCacheRequest>) -> FnResult<Json<SimpleResponse>> {
+    let mut guard = STATE.lock();
+    let Some(state) = guard.as_mut() else {
+        return Ok(Json(simple_err(&SmError::Http(
+            "plugin not initialised".into(),
+        ))));
+    };
+    if !state.config.scoped_sm_cache {
+        return Ok(Json(SimpleResponse {
+            ok: false,
+            error: Some("Scoped offline cache is disabled".into()),
+            error_kind: Some(ErrorKind::NotSupported),
+            two_factor_methods: None,
+        }));
+    }
+    state.auth = None;
+    let Some(snapshot) = OfflineSnapshot::decode(&req.blob_b64, &state.config.org_id) else {
+        return Ok(Json(SimpleResponse {
+            ok: false,
+            error: Some("Invalid offline snapshot".into()),
+            error_kind: Some(ErrorKind::InvalidInput),
+            two_factor_methods: None,
+        }));
+    };
+    state.auth = Some(AuthState {
+        secrets: snapshot.secrets,
+        last_sync_epoch_secs: snapshot.last_sync_epoch_secs,
+        session: None,
+    });
+    Ok(Json(simple_ok()))
+}
+
+// The PDK's typed input and JSON output adapters use ordinary Vecs. These
+// entry points own both serialized buffers so they can wipe them after use.
+#[cfg(target_family = "wasm")]
+mod sensitive_exports {
+    use super::*;
+
+    #[plugin_fn]
+    pub fn unlock() -> FnResult<Json<SimpleResponse>> {
+        super::unlock(Json(read_sensitive_input()?))
+    }
+
+    #[plugin_fn]
+    pub fn restore_cache() -> FnResult<Json<SimpleResponse>> {
+        super::restore_cache(Json(read_sensitive_input()?))
+    }
+
+    #[plugin_fn]
+    pub fn export_cache() -> FnResult<Memory> {
+        let Json(response) = super::export_cache(())?;
+        let bytes = serialize_sensitive(MAX_ENCODED_SNAPSHOT_BYTES + 1024, |writer| {
+            serde_json::to_writer(writer, &response)
+        })?
+        .ok_or_else(|| Error::msg("Offline snapshot response exceeds the size limit"))?;
+        Ok(Memory::from_bytes(bytes.as_slice())?)
+    }
+
+    fn read_sensitive_input<T: serde::de::DeserializeOwned>() -> FnResult<T> {
+        let bytes = Zeroizing::new(extism_pdk::input_bytes());
+        wipe_input();
+        serde_json::from_slice(&bytes)
+            .map_err(|_| Error::msg("Invalid Secrets Manager request").into())
+    }
+
+    fn wipe_input() {
+        #[link(wasm_import_module = "extism:host/env")]
+        unsafe extern "C" {
+            fn input_offset() -> u64;
+        }
+        let offset = unsafe { input_offset() };
+        let length = unsafe { extism_pdk::extism::input_length() };
+        let zeros = [0u8; 4096];
+        for start in (0..length).step_by(zeros.len()) {
+            let len = (length - start).min(zeros.len() as u64);
+            extism_pdk::memory::internal::store(
+                MemoryHandle {
+                    offset: offset + start,
+                    length: len,
+                },
+                &zeros[..len as usize],
+            );
+        }
+    }
+}
+
+#[cfg_attr(target_family = "wasm", plugin_fn)]
+pub fn readiness_probes(_: ()) -> FnResult<Json<serde_json::Value>> {
+    let guard = STATE.lock();
+    let probes: Vec<_> = guard
+        .iter()
+        .filter(|state| state.config.scoped_sm_cache)
+        .map(|state| {
+            serde_json::json!({
+                "kind": "http",
+                "url": format!("{}/alive", state.config.urls.api_url),
+                "method": "GET",
+                "expected_status": null,
+                "timeout_secs": 5,
+            })
+        })
+        .collect();
+    Ok(Json(serde_json::json!({ "probes": probes })))
 }
 
 /// Return attribute descriptors for SM secrets.
@@ -751,68 +995,26 @@ pub fn auth_fields(_input: ()) -> FnResult<Json<AuthFieldsResponse>> {
 pub fn check_remote_changed(
     Json(req): Json<CheckRemoteChangedRequest>,
 ) -> FnResult<Json<CheckRemoteChangedResponse>> {
-    let mut guard = STATE.lock();
-
-    let Some(state) = guard.as_mut() else {
-        // Not initialised — assume changed.
-        return Ok(Json(CheckRemoteChangedResponse {
-            ok: true,
-            error: None,
-            error_kind: None,
-            has_changes: true,
-        }));
-    };
-
-    let Some(auth) = state.auth.as_mut() else {
-        // Locked — assume changed.
-        return Ok(Json(CheckRemoteChangedResponse {
-            ok: true,
-            error: None,
-            error_kind: None,
-            has_changes: true,
-        }));
-    };
-
-    // Refresh the bearer proactively if it's near expiry. The bearer is a
-    // ~1h JWT; without this the delta probe would certainly return 401 once
-    // expired and force a full secrets re-fetch via the `assume changed`
-    // fallback below.
+    let guard = STATE.lock();
     let now = now_epoch_secs();
-    if now.saturating_add(BEARER_REFRESH_MARGIN_SECS) >= auth.bearer_expires_at_epoch {
-        match AccessToken::parse(&auth.access_token) {
-            Ok(token) => match login(&state.config.urls, &token) {
-                Ok(resp) => {
-                    auth.bearer = Zeroizing::new(resp.access_token);
-                    auth.bearer_expires_at_epoch = now.saturating_add(resp.expires_in);
-                    extism_pdk::debug!("SM bearer refreshed for delta-sync probe");
-                }
-                Err(e) => {
-                    extism_pdk::warn!("SM bearer refresh failed, assuming changed: {e}");
-                    return Ok(Json(CheckRemoteChangedResponse {
-                        ok: true,
-                        error: None,
-                        error_kind: None,
-                        has_changes: true,
-                    }));
-                }
-            },
-            Err(e) => {
-                extism_pdk::warn!(
-                    "SM bearer refresh: access token parse failed, assuming changed: {e}"
-                );
-                return Ok(Json(CheckRemoteChangedResponse {
-                    ok: true,
-                    error: None,
-                    error_kind: None,
-                    has_changes: true,
-                }));
-            }
-        }
-    }
+    // Only the full sync fences the current registration before sending the
+    // machine token and revokes local access if the identity server rejects it.
+    let Some((state, session)) = guard.as_ref().and_then(|state| {
+        let session = state.auth.as_ref()?.session.as_ref()?;
+        (now.saturating_add(BEARER_REFRESH_MARGIN_SECS) < session.bearer_expires_at_epoch)
+            .then_some((state, session))
+    }) else {
+        return Ok(Json(CheckRemoteChangedResponse {
+            ok: true,
+            error: None,
+            error_kind: None,
+            has_changes: true,
+        }));
+    };
 
     match crate::api::check_secrets_changed(
         &state.config.urls,
-        &auth.bearer,
+        &session.bearer,
         &state.config.org_id,
         &req.last_synced_iso8601,
     ) {
@@ -835,5 +1037,77 @@ pub fn check_remote_changed(
                 has_changes: true,
             }))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_round_trips_multiline_strings_in_a_bounded_buffer() {
+        let secret = (
+            "s",
+            "test",
+            "quoted\"\nvalue",
+            "line one\nλ",
+            None::<&str>,
+            None::<&str>,
+        );
+        let snapshot = (CACHE_VERSION, "fixture", 1_u64, [secret]);
+        let write = |writer: &mut dyn std::io::Write| rmp_serde::encode::write(writer, &snapshot);
+        let bytes = serialize_sensitive(MAX_SNAPSHOT_BYTES, write)
+            .unwrap()
+            .unwrap();
+        assert_eq!(bytes.as_slice(), rmp_serde::to_vec(&snapshot).unwrap());
+        assert!(
+            serialize_sensitive(bytes.len() - 1, write)
+                .unwrap()
+                .is_none()
+        );
+        let mut encoded = B64.encode(bytes.as_slice());
+        let restored = OfflineSnapshot::decode(&encoded, "fixture").unwrap();
+        assert_eq!(restored.secrets[0].value.as_str(), "quoted\"\nvalue");
+        assert_eq!(restored.secrets[0].note.as_str(), "line one\nλ");
+        encoded.push('!');
+        assert!(OfflineSnapshot::decode(&encoded, "fixture").is_none());
+    }
+
+    #[test]
+    fn offline_snapshot_validates_version_org_and_secret_ids() {
+        let mut snapshot = serde_json::json!({
+            "version": CACHE_VERSION,
+            "organization_id": "expected-org",
+            "last_sync_epoch_secs": 42,
+            "secrets": [{"id": "item", "key": "example", "value": "test", "note": ""}],
+        });
+        let encode = |value: &serde_json::Value| B64.encode(rmp_serde::to_vec(value).unwrap());
+        assert!(
+            OfflineSnapshot::decode(
+                &B64.encode(serde_json::to_vec(&snapshot).unwrap()),
+                "expected-org"
+            )
+            .is_none()
+        );
+        assert!(OfflineSnapshot::decode(&encode(&snapshot), "expected-org").is_some());
+        assert!(OfflineSnapshot::decode(&encode(&snapshot), "different-org").is_none());
+        snapshot["version"] = serde_json::json!(CACHE_VERSION + 1);
+        assert!(OfflineSnapshot::decode(&encode(&snapshot), "expected-org").is_none());
+        snapshot["version"] = serde_json::json!(CACHE_VERSION);
+        let duplicate = snapshot["secrets"][0].clone();
+        snapshot["secrets"].as_array_mut().unwrap().push(duplicate);
+        assert!(OfflineSnapshot::decode(&encode(&snapshot), "expected-org").is_none());
+    }
+
+    #[test]
+    fn snapshot_rejects_an_excessive_item_count() {
+        let mut bytes = rmp_serde::to_vec(&(CACHE_VERSION, "fixture", 1_u64, [(); 0])).unwrap();
+        assert_eq!(bytes.pop(), Some(0x90)); // Empty fixarray.
+        bytes.push(0xdd); // array32.
+        bytes.extend_from_slice(&(MAX_SNAPSHOT_SECRETS as u32 + 1).to_be_bytes());
+        let error = rmp_serde::from_slice::<OfflineSnapshot>(&bytes)
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("Invalid snapshot item count"));
     }
 }

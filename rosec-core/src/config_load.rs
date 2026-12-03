@@ -167,6 +167,29 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
+    fn secrets_manager_offline_cache_requires_opt_in() {
+        for (kind, setting, expected) in [
+            ("bitwarden-pm", "", true),
+            ("protonpass", "", true),
+            ("bitwarden-sm", "", false),
+            ("bitwarden-sm", "offline_cache = true", true),
+            ("bitwarden-sm", "offline_cache = false", false),
+        ] {
+            let dir = tempdir().unwrap();
+            let config = dir.path().join("config.toml");
+            fs::write(
+                &config,
+                format!("[[provider]]\nid = 'fixture'\nkind = '{kind}'\n{setting}"),
+            )
+            .unwrap();
+            assert_eq!(
+                load(&config).unwrap().config.provider[0].offline_cache_enabled(),
+                expected
+            );
+        }
+    }
+
+    #[test]
     fn includes_merge_keys_and_main_overrides_settings() {
         let dir = tempdir().unwrap();
         fs::write(

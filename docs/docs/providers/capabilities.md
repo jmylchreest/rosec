@@ -22,14 +22,14 @@ Each provider declares a set of capabilities — the optional pieces of function
 
 |                | `local` | `bitwarden` | `bitwarden-sm` | `gnome-keyring` | `keepassxc-file` *(experimental)* | `protonpass` *(experimental)* |
 |----------------|:-------:|:-----------:|:--------------:|:---------------:|:---------------------------------:|:------------:|
-| **CAPS code**  | `WsKPF` | `SsCNF`     | `S`            | *(empty)*       | `SsF`                             | `SsCF` |
+| **CAPS code**  | `WsKPF` | `SsCNF`     | `S` or `SC`    | *(empty)*       | `SsF`                             | `SsCF` |
 | Sync           | --      | yes         | yes            | --              | yes                               | yes |
 | Write          | yes     | --          | --             | --              | --                                | -- |
 | Ssh            | yes     | yes         | --             | --              | yes                               | yes |
 | Fido2          | yes     | yes         | --             | --              | yes                               | yes |
 | KeyWrapping    | yes     | --          | --             | --              | --                                | -- |
 | PasswordChange | yes     | --          | --             | --              | --                                | -- |
-| OfflineCache   | --      | yes         | --             | --              | --                                | yes |
+| OfflineCache   | --      | yes         | opt-in         | --              | --                                | yes |
 | Notifications  | --      | yes         | --             | --              | --                                | -- |
 | Totp           | yes     | yes         | --             | --              | yes                               | yes |
 
@@ -39,7 +39,7 @@ Each provider declares a set of capabilities — the optional pieces of function
 
 **[Bitwarden Password Manager](./bitwarden) (`bitwarden`)** — Read-only access to a Bitwarden / Vaultwarden account. Syncs from the API on a configurable interval and supports push notifications for immediate updates. SSH keys, TOTP seeds, passkeys, and offline cache all surface through the standard rosec interfaces.
 
-**[Bitwarden Secrets Manager](./bitwarden-sm) (`bitwarden-sm`)** — Machine-to-machine provider for CI/CD and server use cases. Syncs secrets from a Bitwarden SM project using an access token. Password change for the key encryption password is handled host-side by the WASM runtime, not as a provider capability.
+**[Bitwarden Secrets Manager](./bitwarden-sm) (`bitwarden-sm`)** syncs secrets using a machine account access token. Set `offline_cache = true` to enable encrypted snapshots and Linux login-password enrollment. The plugin advertises `C` only when the daemon supports configuration-scoped SM snapshots and caching is enabled.
 
 **GNOME Keyring (`gnome-keyring`)** — Read-only access to existing `~/.local/share/keyrings/*.keyring` files. No optional capabilities — items are loaded once at unlock time. Intended as a migration bridge: access old GNOME Keyring items while running rosec as the Secret Service daemon.
 
