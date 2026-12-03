@@ -448,13 +448,18 @@ fn apply_cache_policy(path: &Path, owner: &mut Owner, enabled: bool) -> Result<(
             .context("enrollment revision exhausted")?;
         write_record(path, owner)?;
     }
-    batch.acknowledge(dir, owner)?;
     if owner.offline_cache_disabled {
         let slot = login_slot::delete(&owner.storage_id());
         let snapshot = cache::delete_cache_file(&format!("scoped:{}", hex(&owner.binding)));
         if let Err(error) = slot.and(snapshot) {
             tracing::warn!(%error, "offline cache revoked; file cleanup deferred");
-        } else if enabled {
+            return Ok(());
+        }
+        if let Err(error) = batch.acknowledge(dir, owner) {
+            tracing::warn!(%error, "offline cache revoked; journal cleanup deferred");
+            return Ok(());
+        }
+        if enabled {
             if let Err(error) = unlink(&marker) {
                 tracing::warn!(%error, "offline cache revoked; marker cleanup deferred");
                 return Ok(());
@@ -1055,17 +1060,21 @@ fn reconcile_record(root: &Path, dir: &Path, path: &Path, config: &mut Config) -
     {
         let configured = entry_for_record(config, record)
             .and_then(|entry| Some((entry, crate::login_slot_policy::configured_binding(entry)?)));
-        match configured {
-            Some((entry, binding)) if owner.configured == binding => {
-                if !entry.offline_cache || entry.enabled {
-                    apply_cache_policy(path, &mut owner, entry.offline_cache)?;
-                    ensure!(
-                        !entry.offline_cache || !owner.offline_cache_disabled,
-                        "offline cache cleanup is pending"
-                    );
-                }
-            }
-            _ => forget(dir, record)?,
+        let Some((entry, binding)) = configured else {
+            return forget(dir, record);
+        };
+        if owner.configured != binding
+            || (!entry.offline_cache
+                && owner.binding != cache_policy::scoped_snapshot_binding(root, entry, binding)?)
+        {
+            return forget(dir, record);
+        }
+        if !entry.offline_cache || entry.enabled {
+            apply_cache_policy(path, &mut owner, entry.offline_cache)?;
+            ensure!(
+                !entry.offline_cache || !owner.offline_cache_disabled,
+                "offline cache cleanup is pending"
+            );
         }
     }
     Ok(())
@@ -1090,7 +1099,9 @@ mod tests {
 
     fn attach(path: &Path) -> Enrollment {
         let config = rosec_core::config_load::load(path).unwrap().config;
-        Enrollment::attach(path, "work", [1; 32], &config.provider[0]).unwrap()
+        let entry = &config.provider[0];
+        let binding = crate::login_slot_policy::configured_binding(entry).unwrap();
+        Enrollment::attach(path, "work", binding, entry).unwrap()
     }
     fn reconcile_disk(path: &Path) {
         let mut config = rosec_core::config_load::load(path).unwrap().config;
@@ -1548,7 +1559,12 @@ mod tests {
             let tmp = tempfile::tempdir().unwrap();
             let config = tmp.path().join("config.toml");
             fs::write(&config, ENTRY).unwrap();
-            let scope = Enrollment::scope(&config, [1; 32]).unwrap();
+            let entry = &rosec_core::config_load::load(&config)
+                .unwrap()
+                .config
+                .provider[0];
+            let binding = crate::login_slot_policy::configured_binding(entry).unwrap();
+            let scope = Enrollment::scope(&config, binding).unwrap();
             assert!(LogoutReceipt::for_degraded(&config, "work", scope).is_err());
             let first = attach(&config);
             detach(&config, "work").unwrap();

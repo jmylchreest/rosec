@@ -39,7 +39,7 @@ impl Revocations {
         !self.0.is_empty() && self.0.contains_key(&hex(&owner.binding))
     }
 
-    /// The owner has durably taken responsibility for its own cleanup.
+    /// Both the login slot and the scoped vault snapshot have been cleaned up.
     pub(super) fn acknowledge(&mut self, dir: &Path, owner: &Owner) -> Result<()> {
         if !self.0.is_empty() && self.0.remove(&hex(&owner.binding)).is_some() {
             self.save(dir)?;
@@ -55,26 +55,29 @@ impl Revocations {
             };
             let record = record_name(&entry.id);
             let path = dir.join(format!("{record}.owner"));
-            let binding = match read_record::<Owner>(&path)? {
-                Some(owner) if owner.configured == configured => {
-                    if owner.offline_cache_disabled {
-                        continue;
-                    }
-                    hex(&owner.binding)
+            let owner = read_record::<Owner>(&path)?;
+            if owner.is_none()
+                && !cache::scoped_store_directory(cache::StoreKind::Vault)?.try_exists()?
+                && !LogoutReceipt::path(dir, &record)?.try_exists()?
+            {
+                continue;
+            }
+
+            let binding = scoped_snapshot_binding(root, entry, configured)?;
+            let current = owner.filter(|owner| owner.binding == binding);
+            let binding = hex(&binding);
+            if current
+                .as_ref()
+                .is_none_or(|owner| owner.offline_cache_disabled)
+            {
+                let snapshot =
+                    cache::store_file_path(&format!("scoped:{binding}"), cache::StoreKind::Vault)?;
+                if !snapshot.try_exists()?
+                    && (current.is_some() || !has_live_receipt(dir, &record, &binding)?)
+                {
+                    continue;
                 }
-                _ => {
-                    let binding = crate::login_slot_policy::snapshot_binding(entry, configured)?;
-                    let binding = hex(&Enrollment::scope(root, binding)?);
-                    let snapshot = cache::store_file_path(
-                        &format!("scoped:{binding}"),
-                        cache::StoreKind::Vault,
-                    )?;
-                    if !snapshot.try_exists()? && !has_live_receipt(dir, &record, &binding)? {
-                        continue;
-                    }
-                    binding
-                }
-            };
+            }
             if let std::collections::btree_map::Entry::Vacant(slot) = self.0.entry(binding) {
                 slot.insert(entry.id.clone());
                 changed = true;
@@ -103,6 +106,17 @@ impl Revocations {
         }
         failure.map_or(Ok(()), Err)
     }
+}
+
+pub(super) fn scoped_snapshot_binding(
+    root: &Path,
+    entry: &ProviderEntry,
+    configured: [u8; 32],
+) -> Result<[u8; 32]> {
+    Enrollment::scope(
+        root,
+        crate::login_slot_policy::snapshot_binding(entry, configured)?,
+    )
 }
 
 fn clean_retired_snapshot(dir: &Path, binding: &str, id: &str) -> Result<bool> {
@@ -326,6 +340,105 @@ mod tests {
             fs::set_permissions(&root, perms).unwrap();
             result.unwrap();
             assert!(!root.join("enrollments").exists());
+        });
+    }
+
+    #[test]
+    fn replacement_owner_waits_for_deferred_snapshot_cleanup() {
+        cache::tests::with_tmp_home(|| {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("config.toml");
+            let entry = "[[provider]]\nid='work'\nkind='bitwarden-pm'\n[provider.options]\nemail='me'\ndevice_id='device'\n";
+            let enabled = config_at(&path, entry);
+            let owner = open(&path, &enabled.provider[0]);
+            let snapshot = dummy_snapshot(&owner);
+            fs::remove_file(&snapshot).unwrap();
+            fs::create_dir(&snapshot).unwrap();
+            let mut disabled = config_at(
+                &path,
+                &entry.replace(
+                    "[provider.options]",
+                    "enabled=false\noffline_cache=false\n[provider.options]",
+                ),
+            );
+            record_cache_revocations(&path, &disabled).unwrap();
+            reconcile(&path, &mut disabled).unwrap();
+            assert!(owner.require_cache_enabled().is_err());
+            fs::rename(
+                owner.directory.join("work.owner"),
+                owner.directory.join("work.saved"),
+            )
+            .unwrap();
+            let enabled = config_at(&path, entry);
+            record_cache_revocations(&path, &enabled).unwrap();
+            let reopened = open(&path, &enabled.provider[0]);
+            assert_eq!(owner.cache_id, reopened.cache_id);
+            assert!(snapshot.is_dir());
+            assert!(reopened.require_cache_enabled().is_err());
+            fs::remove_dir(&snapshot).unwrap();
+            fs::write(&snapshot, b"old snapshot").unwrap();
+            let ready = open(&path, &enabled.provider[0]);
+            ready.require_cache_enabled().unwrap();
+            assert!(!snapshot.exists());
+        });
+    }
+
+    #[test]
+    fn unused_bitwarden_skips_unrelated_device_file() {
+        cache::tests::with_tmp_home(|| {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("config.toml");
+            let data = cache::data_directory().unwrap();
+            fs::create_dir_all(&data).unwrap();
+            fs::write(data.join("device_id"), [255]).unwrap();
+            let disabled = config_at(
+                &path,
+                "[[provider]]\nid='unused'\nkind='bitwarden-pm'\nenabled=false\noffline_cache=false\n",
+            );
+            assert!(!data.join("enrollments").exists());
+            assert!(!data.join("scoped").exists());
+            assert!(!data.join("logout").exists());
+            record_cache_revocations(&path, &disabled).unwrap();
+            assert!(!data.join("enrollments").exists());
+        });
+    }
+
+    #[test]
+    fn cache_policy_uses_current_device_when_toml_is_unchanged() {
+        cache::tests::with_tmp_home(|| {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("config.toml");
+            let entry =
+                "[[provider]]\nid='work'\nkind='bitwarden-pm'\n[provider.options]\nemail='me'\n";
+            let enabled = config_at(&path, entry);
+            let data = cache::data_directory().unwrap();
+            fs::create_dir_all(&data).unwrap();
+            let attach_device = |id: &str| {
+                fs::write(data.join("device_id"), id).unwrap();
+                let e = &enabled.provider[0];
+                let configured = crate::login_slot_policy::configured_binding(e).unwrap();
+                let binding = crate::login_slot_policy::snapshot_binding(e, configured).unwrap();
+                Enrollment::attach(&path, &e.id, binding, e).unwrap()
+            };
+            let first = dummy_snapshot(&attach_device("device-a"));
+            let second = dummy_snapshot(&attach_device("device-b"));
+            assert!(first.is_file());
+            let mut disabled = config_at(
+                &path,
+                &entry.replace(
+                    "[provider.options]",
+                    "enabled=false\noffline_cache=false\n[provider.options]",
+                ),
+            );
+            fs::write(data.join("device_id"), [255]).unwrap();
+            assert!(record_cache_revocations(&path, &disabled).is_err());
+            assert!(first.is_file() && second.is_file());
+
+            fs::write(data.join("device_id"), "device-a").unwrap();
+            record_cache_revocations(&path, &disabled).unwrap();
+            reconcile(&path, &mut disabled).unwrap();
+            assert!(!first.exists());
+            assert!(second.is_file());
         });
     }
 }

@@ -422,6 +422,10 @@ fn cache_file_path(provider_id: &str) -> Result<PathBuf, ProviderError> {
     store_file_path(provider_id, StoreKind::Vault)
 }
 
+pub(crate) fn scoped_store_directory(kind: StoreKind) -> Result<PathBuf, ProviderError> {
+    Ok(data_directory()?.join("scoped").join(kind.directory()))
+}
+
 pub(crate) fn store_file_path(
     provider_id: &str,
     kind: StoreKind,
@@ -432,12 +436,12 @@ pub(crate) fn store_file_path(
                 "Invalid scoped cache ID".into(),
             ));
         }
-        (data_directory()?.join("scoped"), key)
+        (scoped_store_directory(kind)?, key)
     } else {
         validate_provider_id(provider_id)?;
-        (data_directory()?, provider_id)
+        (data_directory()?.join(kind.directory()), provider_id)
     };
-    Ok(root.join(kind.directory()).join(format!("{name}.bin")))
+    Ok(root.join(format!("{name}.bin")))
 }
 
 pub(crate) fn validate_provider_id(provider_id: &str) -> Result<(), ProviderError> {
