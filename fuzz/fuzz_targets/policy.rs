@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 
 use libfuzzer_sys::fuzz_target;
-use rosec_wasm::policy::{PluginPolicy, effective_allowed_hosts};
+use rosec_wasm::policy::{PluginPolicy, URL_HOST_OPTIONS, effective_allowed_hosts};
 
 /// Policy files are small; a larger input only slows the fuzzer without adding
 /// parser states.
@@ -30,8 +30,7 @@ fuzz_target!(|input: &[u8]| {
     let empty = HashMap::new();
     let _ = policy.resolve(&empty);
 
-    // Omit optional values first so defaults can supply paths and URL hosts.
-    // Supplying them on the second pass exercises explicit overrides.
+    // The first pass leaves optional values unset. The second supplies overrides.
     let additional = ["fuzz.invalid".to_string()];
     for optional_keys in [&[][..], policy.options.optional.as_slice()] {
         let mut options: HashMap<_, _> = policy
@@ -39,14 +38,16 @@ fuzz_target!(|input: &[u8]| {
             .required
             .iter()
             .chain(optional_keys)
-            .map(|key| (key.clone(), serde_json::Value::String("/fuzz".to_string())))
+            .map(|key| {
+                let value = if URL_HOST_OPTIONS.contains(&key.as_str()) {
+                    "https://configured.invalid"
+                } else {
+                    "/fuzz"
+                };
+                (key.clone(), serde_json::Value::from(value))
+            })
             .collect();
-        if policy.apply_defaults(&mut options).is_err() {
-            continue;
-        }
-        if let Ok(resolved) = policy.resolve(&options) {
-            std::hint::black_box(&resolved);
-        }
+        // Only explicitly configured URLs contribute hosts to the daemon’s allow-list.
         std::hint::black_box(effective_allowed_hosts(
             &policy,
             None,
@@ -59,5 +60,11 @@ fuzz_target!(|input: &[u8]| {
             &[],
             &options,
         ));
+
+        if policy.apply_defaults(&mut options).is_ok()
+            && let Ok(resolved) = policy.resolve(&options)
+        {
+            std::hint::black_box(&resolved);
+        }
     }
 });
