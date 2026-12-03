@@ -442,7 +442,10 @@ fn apply_cache_policy(path: &Path, owner: &mut Owner, enabled: bool) -> Result<(
         if let Err(error) = slot.and(snapshot) {
             tracing::warn!(%error, "offline cache revoked; file cleanup deferred");
         } else if enabled {
-            unlink(&marker)?;
+            if let Err(error) = unlink(&marker) {
+                tracing::warn!(%error, "offline cache revoked; marker cleanup deferred");
+                return Ok(());
+            }
             owner.offline_cache_disabled = false;
             owner.revision = owner
                 .revision

@@ -1496,6 +1496,28 @@ mod tests {
                     .unwrap();
                 assert!(snapshot.is_dir());
                 fs::remove_dir(&snapshot).unwrap();
+                // Keep the marker in place after snapshot cleanup succeeds.
+                let enrollments = crate::cache::data_directory().unwrap().join("enrollments");
+                let scope = fs::read_dir(enrollments)
+                    .unwrap()
+                    .next()
+                    .unwrap()
+                    .unwrap()
+                    .path();
+                let marker = scope.join(format!("{}.revoke", cfg.id));
+                fs::remove_file(&marker).unwrap();
+                fs::create_dir(&marker).unwrap();
+                let still_pending = open(true);
+                still_pending
+                    .unlock(UnlockInput::Password("primary".to_owned().into()))
+                    .await
+                    .unwrap();
+                assert!(
+                    !still_pending
+                        .capabilities()
+                        .contains(&Capability::LoginPassword)
+                );
+                fs::remove_dir(marker).unwrap();
                 let mut loaded = rosec_core::config_load::load(&path).unwrap().config;
                 crate::enrollment::reconcile(&path, &mut loaded).unwrap();
                 assert!(pending.capabilities().contains(&Capability::LoginPassword));
