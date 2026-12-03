@@ -68,6 +68,7 @@ async fn run() -> Result<()> {
 
     let mut config = load_config(&config_path)?;
     rosec_core::config::check_local_vault_path_conflicts(&config).map_err(anyhow::Error::msg)?;
+    rosec_wasm::enrollment::record_cache_revocations(&config_path, &config)?;
     if let Err(error) = rosec_wasm::enrollment::reconcile(&config_path, &mut config) {
         tracing::warn!(%error, "will retry provider enrollment cleanup");
     }
@@ -1622,6 +1623,13 @@ async fn config_watcher(
             continue;
         }
 
+        if let Err(error) =
+            rosec_wasm::enrollment::record_cache_revocations(&config_path, &new_config)
+        {
+            tracing::warn!(%error, "cannot record offline cache revocation; keeping current configuration");
+            retry_cleanup = true;
+            continue;
+        }
         if let Err(error) = rosec_wasm::enrollment::reconcile(&config_path, &mut new_config) {
             tracing::warn!(%error, "will retry provider enrollment cleanup");
             retry_cleanup = true;

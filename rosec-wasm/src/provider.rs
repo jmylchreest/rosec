@@ -20,6 +20,7 @@ use rosec_core::{
     SshPrivateKeyMaterial, UnlockInput,
 };
 
+use crate::enrollment::SnapshotRevision;
 use crate::protocol::{
     AuthFieldsResponse, CapabilitiesResponse, ErrorKind, Fido2CredentialListResponse,
     Fido2KeyRequest, Fido2KeyResponse, InitRequest, InitResponse, ItemAttributesResponse,
@@ -519,7 +520,7 @@ impl WasmProvider {
         &self,
         generation: u64,
         confirmed_at: SystemTime,
-        authenticated_revision: Option<&mut u64>,
+        revision: Option<SnapshotRevision<'_>>,
     ) -> Option<()> {
         use crate::protocol::ExportCacheResponse;
 
@@ -592,7 +593,7 @@ impl WasmProvider {
         let result = match &self.enrollment {
             Some(owner) => owner.publish_snapshot(
                 crate::cache::login_slot::key_id(cache_key),
-                authenticated_revision,
+                revision?,
                 publish,
             ),
             None => publish(),
@@ -627,7 +628,14 @@ impl WasmProvider {
     fn offline_cache_enabled(&self) -> bool {
         self.degraded_enrollment.is_none()
             && self.config.offline_cache
-            && self.capabilities().contains(&Capability::OfflineCache)
+            && self.capabilities.contains(&Capability::OfflineCache)
+            && !self.cache_cleanup_pending()
+    }
+
+    fn cache_cleanup_pending(&self) -> bool {
+        self.enrollment.as_ref().is_some_and(|owner| {
+            owner.cache_cleanup_pending && owner.require_cache_enabled().is_err()
+        })
     }
 
     async fn begin_cache_operation(&self) -> Option<tokio::sync::MutexGuard<'_, ()>> {
@@ -1095,7 +1103,9 @@ impl WasmProvider {
                 self.try_export_cache(
                     generation,
                     confirmed_at,
-                    authenticated_revision.as_deref_mut(),
+                    authenticated_revision
+                        .as_deref_mut()
+                        .map(SnapshotRevision::Authenticated),
                 )
                 .await
             };
@@ -1397,6 +1407,13 @@ impl Provider for WasmProvider {
     }
 
     fn capabilities(&self) -> &'static [Capability] {
+        if self.cache_cleanup_pending() {
+            // The host appends LoginPassword after the guest capabilities.
+            return self
+                .capabilities
+                .strip_suffix(&[Capability::LoginPassword])
+                .unwrap_or(self.capabilities);
+        }
         self.capabilities
     }
 
@@ -1721,6 +1738,11 @@ impl Provider for WasmProvider {
                 ));
             }
         }
+        let mut revision = self
+            .enrollment
+            .as_ref()
+            .map(|owner| owner.revision())
+            .transpose()?;
         let dispatch = self.worker.dispatch_for_generation(generation, |plugin| {
             if !plugin.function_exists("sync") {
                 return (Err(ProviderError::NotSupported), CallOutcome::Clean);
@@ -1728,7 +1750,7 @@ impl Provider for WasmProvider {
             call_guest_json_no_input::<SimpleResponse>(plugin, "sync")
         });
         let resp = self
-            .check_remote_session(None, dispatch)
+            .check_remote_session(revision.as_mut(), dispatch)
             .await
             .inspect_err(|error| {
                 if !matches!(error, ProviderError::Locked | ProviderError::NotSupported) {
@@ -1746,7 +1768,12 @@ impl Provider for WasmProvider {
             }
 
             if cache_operation.is_some() {
-                self.try_export_cache(generation, confirmed_at, None).await;
+                self.try_export_cache(
+                    generation,
+                    confirmed_at,
+                    revision.map(SnapshotRevision::Sync),
+                )
+                .await;
             }
 
             // (Re)start notifications if we just recovered from cached mode

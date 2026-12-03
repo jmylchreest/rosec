@@ -276,7 +276,10 @@ max_age_days = 3
 ```
 
 `offline_cache = false` on the provider disables vault cache export and restore
-for every age setting. Refresh tokens and remembered two-factor authentication
+for every age setting. For a managed Bitwarden Password Manager or Proton Pass
+snapshot, it also deletes the snapshot and revokes the enrolled Linux login
+password. After re-enabling caching, authenticate online to create a fresh
+snapshot and enroll the Linux password again. Refresh tokens and remembered two-factor authentication
 have independent expiration policies.
 
 ### `[provider.autolock]` — Per-provider autolock overrides
