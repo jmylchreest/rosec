@@ -47,6 +47,30 @@ pub(crate) fn configured_binding(entry: &ProviderEntry) -> Option<[u8; 32]> {
     )
 }
 
+/// Resolve the cache identity of a retired account without creating a device ID.
+pub(crate) fn snapshot_binding(
+    entry: &ProviderEntry,
+    configured: [u8; 32],
+) -> anyhow::Result<[u8; 32]> {
+    if entry.kind != "bitwarden-pm" {
+        return Ok(configured);
+    }
+    let mut options = crate::policy::guest_options_for_entry(entry);
+    if let std::collections::hash_map::Entry::Vacant(device) = options.entry("device_id".into()) {
+        match crate::bounded_file::read(&crate::cache::data_directory()?.join("device_id"), 8192) {
+            Ok(bytes) => {
+                let id = std::str::from_utf8(&bytes)?.trim();
+                if !id.is_empty() {
+                    device.insert(Value::String(id.into()));
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(identity(&entry.id, &entry.kind, &options).unwrap_or(configured))
+}
+
 pub(crate) fn binding(config: &WasmProviderConfig) -> Option<[u8; 32]> {
     if config.kind == "bitwarden-pm"
         && ["email", "device_id"].iter().any(|key| {

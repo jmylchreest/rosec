@@ -12,6 +12,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::cache::{self, login_slot};
+mod cache_policy;
+use cache_policy::Revocations;
+pub use cache_policy::record_cache_revocations;
 
 #[derive(Debug, thiserror::Error)]
 #[error("cannot identify the provider enrollment: {cause}")]
@@ -345,14 +348,18 @@ fn read_lock(dir: &Path) -> Result<File, ProviderError> {
     Ok(lock)
 }
 
-fn write_record(path: &Path, value: &impl Serialize) -> Result<()> {
+fn stage_record(path: &Path, value: &impl Serialize) -> Result<tempfile::NamedTempFile> {
     let parent = path.parent().context("missing enrollment directory")?;
     let mut temp = tempfile::NamedTempFile::new_in(parent)?;
     serde_json::to_writer(&mut temp, value)?;
     temp.flush()?;
     temp.as_file().sync_all()?;
-    temp.persist(path)?;
-    sync_record_directory(parent)
+    Ok(temp)
+}
+
+fn write_record(path: &Path, value: &impl Serialize) -> Result<()> {
+    stage_record(path, value)?.persist(path)?;
+    sync_record_directory(path.parent().context("missing enrollment directory")?)
 }
 
 fn sync_record_directory(parent: &Path) -> Result<()> {
@@ -390,7 +397,10 @@ fn cleanup_owner(dir: &Path, record: &str, eligible: bool) -> Result<()> {
     let path = dir.join(format!("{record}.owner"));
     if let Some(owner) = read_record::<Owner>(&path)? {
         let store = owner.storage_id();
-        if owner.offline_cache_disabled || path.with_extension("revoke").try_exists()? {
+        if owner.offline_cache_disabled
+            || path.with_extension("revoke").try_exists()?
+            || Revocations::load(dir)?.contains(&owner)
+        {
             cache::delete_cache_file(&format!("scoped:{}", hex(&owner.binding)))?;
         }
         login_slot::delete(&store)?;
@@ -422,10 +432,12 @@ fn record_revocation(path: &Path) -> Result<()> {
 /// revocation, online authentication can continue while unlink is retried.
 fn apply_cache_policy(path: &Path, owner: &mut Owner, enabled: bool) -> Result<()> {
     let marker = path.with_extension("revoke");
-    if !enabled {
+    let dir = path.parent().context("missing enrollment directory")?;
+    let mut batch = Revocations::load(dir)?;
+    if !enabled && !batch.contains(owner) {
         record_revocation(path)?;
     }
-    if !owner.offline_cache_disabled && marker.try_exists()? {
+    if !owner.offline_cache_disabled && (batch.contains(owner) || marker.try_exists()?) {
         owner.offline_cache_disabled = true;
         owner.active_epoch = None;
         owner.active_tag = None;
@@ -436,6 +448,7 @@ fn apply_cache_policy(path: &Path, owner: &mut Owner, enabled: bool) -> Result<(
             .context("enrollment revision exhausted")?;
         write_record(path, owner)?;
     }
+    batch.acknowledge(dir, owner)?;
     if owner.offline_cache_disabled {
         let slot = login_slot::delete(&owner.storage_id());
         let snapshot = cache::delete_cache_file(&format!("scoped:{}", hex(&owner.binding)));
@@ -812,17 +825,17 @@ impl Enrollment {
     }
 
     fn current_owner(&self) -> Result<Owner, ProviderError> {
-        let owner =
-            read_record::<Owner>(&self.directory.join(format!("{}.owner", self.record_name)))?
-                .filter(|owner| owner.storage_id() == self.storage_id)
-                .ok_or(ProviderError::Locked)?;
+        let path = self.directory.join(format!("{}.owner", self.record_name));
+        let owner = read_record::<Owner>(&path)?
+            .filter(|owner| owner.storage_id() == self.storage_id)
+            .ok_or(ProviderError::Locked)?;
         if self.detach_pending()?
             || (!owner.offline_cache_disabled
-                && self
-                    .directory
-                    .join(format!("{}.revoke", self.record_name))
-                    .try_exists()
-                    .map_err(anyhow::Error::from)?)
+                && (Revocations::load(&self.directory)?.contains(&owner)
+                    || path
+                        .with_extension("revoke")
+                        .try_exists()
+                        .map_err(anyhow::Error::from)?))
         {
             return Err(ProviderError::Locked);
         }
@@ -985,33 +998,6 @@ pub fn detach(config_path: &Path, id: &str) -> Result<Option<ProviderEntry>> {
     finish_detach(config_path, &dir, &record, expected)
 }
 
-/// A daemon may accept a disabled cache policy once every affected enrollment
-/// has a durable revocation marker. File cleanup can then proceed independently.
-pub fn record_cache_revocations(config_path: &Path, config: &Config) -> Result<()> {
-    let mut disabled = config
-        .provider
-        .iter()
-        .filter(|entry| {
-            !entry.offline_cache && crate::login_slot_policy::configured_binding(entry).is_some()
-        })
-        .peekable();
-    if disabled.peek().is_none() {
-        return Ok(());
-    }
-    let dir = directory(config_path)?;
-    let _lock = lock(&dir)?;
-    let current = rosec_core::config_load::load(config_path)?.config;
-    ensure!(
-        serde_json::to_value(&current)? == serde_json::to_value(config)?,
-        "configuration changed during revocation"
-    );
-    for entry in disabled {
-        let record = record_name(&entry.id);
-        record_revocation(&dir.join(format!("{record}.owner")))?;
-    }
-    Ok(())
-}
-
 /// Reconcile only an accepted config. Reflect completed config edits in the caller's copy.
 pub fn reconcile(config_path: &Path, config: &mut Config) -> Result<()> {
     let dir = directory(config_path)?;
@@ -1026,7 +1012,7 @@ pub fn reconcile(config_path: &Path, config: &mut Config) -> Result<()> {
         "configuration changed during reload"
     );
 
-    let mut failure = None;
+    let mut failure = Revocations::clean_retired(&dir).err();
     for entry in fs::read_dir(&dir)? {
         let path = entry?.path();
         if let Err(error) = reconcile_record(config_path, &dir, &path, config) {

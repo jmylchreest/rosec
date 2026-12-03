@@ -1626,7 +1626,7 @@ async fn config_watcher(
         if let Err(error) =
             rosec_wasm::enrollment::record_cache_revocations(&config_path, &new_config)
         {
-            tracing::warn!(%error, "cannot record offline cache revocation; keeping current configuration");
+            tracing::warn!(%error, "will retry offline cache policy before reloading configuration");
             retry_cleanup = true;
             continue;
         }
