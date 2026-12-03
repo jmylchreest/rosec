@@ -16,6 +16,7 @@ members = [
     "rosec-uhid",
 ]
 exclude = [
+    "fuzz",
     "rosec-bitwarden-pm",
     "rosec-bitwarden-sm",
     "rosec-gnome-keyring",
