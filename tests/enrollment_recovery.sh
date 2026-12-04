@@ -49,6 +49,14 @@ kind = "bitwarden-pm"
 [provider.options]
 email = "work@example.invalid"
 
+# Its cache defaults to disabled even when the optional plugin is absent.
+[[provider]]
+id = "team"
+kind = "bitwarden-sm"
+enabled = false
+[provider.options]
+organization_id = "fixture-team"
+
 [[provider]]
 id = "replace"
 kind = "bitwarden-pm"

@@ -276,11 +276,26 @@ max_age_days = 3
 ```
 
 `offline_cache = false` on the provider disables vault cache export and restore
-for every age setting. For a managed Bitwarden Password Manager or Proton Pass
+for every age setting. For a managed Bitwarden Password Manager, Secrets Manager, or Proton Pass
 snapshot, it also deletes the snapshot and revokes the enrolled Linux login
 password. After re-enabling caching, authenticate online to create a fresh
 snapshot and enroll the Linux password again. Refresh tokens and remembered two-factor authentication
 have independent expiration policies.
+
+If a cache revocation encounters an enrollment storage outage during startup,
+rosecd keeps the affected provider unavailable and serves the other vaults.
+It retries cleanup after storage recovers, including after a daemon restart.
+If the plugin policy or managed device identity was also unavailable, restore
+it and keep the original account configured with `offline_cache = false` until
+the pending revocation clears for that account. You can then re-enable caching.
+If you later return to a different managed device under that declaration,
+apply the same disable once for that device. If neither the regular enrollment
+store nor its independent recovery journal under the rosec data directory can
+record a pending disable, rosecd reports a startup error. Restore access to
+the data directory before starting with that configuration. When the current
+disable is already durable but its earlier recovery record cannot be read,
+rosecd keeps the managed providers unavailable and continues serving local
+vaults.
 
 ### `[provider.autolock]` — Per-provider autolock overrides
 

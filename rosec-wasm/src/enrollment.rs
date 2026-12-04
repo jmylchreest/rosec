@@ -13,9 +13,11 @@ use sha2::{Digest, Sha256};
 
 use crate::cache::{self, login_slot};
 mod cache_policy;
+mod startup_policy;
 use crate::policy::PluginPolicy;
 use cache_policy::{Revocations, preserve_orphan_revocation};
 pub use cache_policy::{record_cache_revocations, record_cache_revocations_with_policies};
+pub use startup_policy::prepare_daemon_cache_policy;
 
 #[derive(Debug, thiserror::Error)]
 #[error("cannot identify the provider enrollment: {cause}")]
@@ -811,6 +813,10 @@ impl Enrollment {
         let binding = Self::scope(config_path, binding)?;
         let configured = crate::login_slot_policy::configured_binding(expected)
             .context("unsupported enrollment provider")?;
+        ensure!(
+            !startup_policy::blocks(&directory, &record, &binding)?,
+            "cache policy recovery is pending"
+        );
         let mut owner = match read_record::<Owner>(&path)? {
             Some(owner) if owner.binding == binding && owner.configured == configured => owner,
             previous => {
@@ -879,7 +885,8 @@ impl Enrollment {
         let owner = read_record::<Owner>(&path)?
             .filter(|owner| owner.storage_id() == self.storage_id)
             .ok_or(ProviderError::Locked)?;
-        if self.detach_pending()?
+        if startup_policy::blocks(&self.directory, &self.record_name, &owner.binding)?
+            || self.detach_pending()?
             || (!owner.offline_cache_disabled
                 && (Revocations::load(&self.directory)?.contains(&owner.binding)
                     || path
