@@ -46,6 +46,8 @@ pub struct WrappingEntry {
     /// Optional human-readable label (e.g. "master password", "login password").
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hardware: Option<rosec_core::HardwareCredential>,
     /// KDF parameters (salt + iterations) for this entry's password derivation.
     pub kdf: KdfParams,
     /// The vault key encrypted (wrapped) with the password-derived key.

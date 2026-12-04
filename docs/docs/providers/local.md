@@ -198,3 +198,50 @@ rosec provider remove local
 # Remove from config but keep the file on disk
 rosec provider detach local
 ```
+
+## Unlock with a USB security key
+
+Install the libfido2 command-line tools and use a physical USB authenticator
+that supports CTAP2 `hmac-secret` and has a PIN. Rosec discovers attached keys.
+If you have several, choose the device when prompted. For identical models,
+you can connect one at a time during enrollment.
+
+With your local vault unlocked, run:
+
+```sh
+rosec provider local password add --fido2 --label daily
+```
+
+Enter your current vault password. The key prompts for PIN and touch twice:
+once to create the credential and once to derive its wrapping secret. The
+label defaults to the USB product name. Enroll each spare key separately.
+
+For a provider with an eligible offline cache, substitute its provider ID
+for `local`. Enrollment requires online provider authentication. The key
+can then unlock a fresh snapshot on this installation. Cache expiry and
+revocation still apply. You can keep both a security key and a Linux login
+password enrolled. PAM uses the login password.
+
+When an enrolled provider is locked and a key is connected, `rosec unlock`
+offers **Password** first. Press Enter for password, or choose a security key
+by label. The same choices are available with `rosec unlock --gui`, followed
+by a masked PIN prompt and a cancellable touch dialog for a key.
+
+| Command | What it does |
+| --- | --- |
+| `rosec unlock --password-only` | Skips USB discovery and uses the ordinary password flow. |
+| `rosec unlock --fido2` | Tries enrolled keys first, then runs the password flow for providers still locked. |
+| `rosec unlock --fido2 local` | Unlocks only the named provider with a security key. |
+| `rosec provider local password list` | Shows entry IDs, types and labels. |
+| `rosec provider local password remove ENTRY_ID` | Removes the specified enrollment. |
+
+Use `--entry ENTRY_ID` with a named provider to select its wrapping entry.
+The optional `--device` selects a physical device for the current invocation.
+`--local-only` limits the unlock sweep to local keys and fresh snapshots.
+
+**Version compatibility.** A local vault with a security key uses format v5.
+Keep a recovery password. Removing the last key restores the format required
+by the remaining contents. The new daemon can read hardware vaults created by
+the earlier v4 test build. Before downgrading to a release without security-key
+support, remove security-key enrollments from local vaults and provider caches
+using the newer daemon.

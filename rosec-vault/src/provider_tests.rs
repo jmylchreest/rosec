@@ -649,6 +649,146 @@ async fn add_password_enables_second_unlock() {
 }
 
 #[tokio::test]
+async fn hardware_entry_survives_lock_and_preserves_password_recovery() {
+    let (provider, _temp) = create_test_provider();
+    let master = || UnlockInput::Password(Zeroizing::new("master".into()));
+    let credential = rosec_core::HardwareCredential {
+        credential_id: vec![3; 64],
+        salt: [4; 32],
+    };
+    // Include newline, NUL and non-UTF8 data in the wrapping input.
+    let mut secret = [0xff; 32];
+    secret[30..].copy_from_slice(b"\n\0");
+    assert!(
+        provider
+            .unlock_hardware_entry("missing", &secret)
+            .await
+            .is_err()
+    );
+    assert!(!provider.path.exists());
+    provider.unlock(master()).await.unwrap();
+    let master_id = provider.list_passwords().await.unwrap()[0].0.clone();
+    let add = |current| {
+        provider.add_hardware_entry(current, &secret, "USB key".into(), credential.clone())
+    };
+    assert!(matches!(
+        add(b"incorrect").await,
+        Err(ProviderError::AuthFailed)
+    ));
+    let entry = add(b"master").await.unwrap();
+    let version = || {
+        serde_json::from_slice::<VaultFile>(&std::fs::read(&provider.path).unwrap())
+            .unwrap()
+            .version
+    };
+    assert_eq!(version(), 5);
+    assert!(
+        provider
+            .remove_password(b"master", &master_id)
+            .await
+            .is_err()
+    );
+    provider.lock().await.unwrap();
+    assert_eq!(
+        provider.hardware_entries().await.unwrap(),
+        vec![(entry.clone(), "USB key".into(), credential)]
+    );
+    assert!(
+        provider
+            .unlock_hardware_entry("wrong entry", &secret)
+            .await
+            .is_err()
+    );
+    assert!(
+        provider
+            .unlock_hardware_entry(&entry, &[0; 32])
+            .await
+            .is_err()
+    );
+    provider
+        .unlock_hardware_entry(&entry, &secret)
+        .await
+        .unwrap();
+    provider.lock().await.unwrap();
+    provider.unlock(master()).await.unwrap();
+    provider.remove_password(b"master", &entry).await.unwrap();
+    assert_eq!(version(), 2);
+    provider.lock().await.unwrap();
+    assert!(provider.hardware_entries().await.unwrap().is_empty());
+    assert!(
+        provider
+            .unlock_hardware_entry(&entry, &secret)
+            .await
+            .is_err()
+    );
+    provider.unlock(master()).await.unwrap();
+}
+
+#[tokio::test]
+async fn provisional_hardware_vault_migrates_on_write_and_authenticates_wrapping_metadata() {
+    let (provider, _temp) = create_test_provider();
+    let master = || UnlockInput::Password("master".to_string().into());
+    provider.unlock(master()).await.unwrap();
+    let key = [5; 32];
+    let entry = provider
+        .add_hardware_entry(
+            b"master",
+            &key,
+            "daily".into(),
+            rosec_core::HardwareCredential {
+                credential_id: vec![3; 64],
+                salt: [4; 32],
+            },
+        )
+        .await
+        .unwrap();
+    provider.lock().await.unwrap();
+    let read =
+        || serde_json::from_slice::<VaultFile>(&std::fs::read(&provider.path).unwrap()).unwrap();
+    let write = |file: &VaultFile| {
+        std::fs::write(&provider.path, serde_json::to_vec(file).unwrap()).unwrap()
+    };
+
+    // Reproduce the exact test build's CBC + version-prefixed ciphertext HMAC.
+    let mut file = read();
+    let vault_key = crypto::unwrap_vault_key(&file.wrapping_entries[0], b"master")
+        .unwrap()
+        .unwrap();
+    let mac_key = crypto::derive_mac_key(&*vault_key).unwrap();
+    let mut input = b"rosec-vault-v4\0".to_vec();
+    input.extend(file.encrypted_data_bytes());
+    file.hmac = BASE64_STANDARD.encode(crypto::compute_hmac(&*mac_key, &input).unwrap());
+    file.version = 4;
+    write(&file);
+    provider.unlock_hardware_entry(&entry, &key).await.unwrap();
+    let second = provider
+        .add_password(b"master", b"second", "other".into())
+        .await
+        .unwrap();
+    provider.lock().await.unwrap();
+    assert_eq!(read().version, 5);
+    provider.unlock(master()).await.unwrap();
+    provider.remove_password(b"master", &second).await.unwrap();
+    provider.lock().await.unwrap();
+
+    let mut file = read();
+    file.wrapping_entries.last_mut().unwrap().label = Some("modified".into());
+    write(&file);
+    assert!(matches!(
+        provider.unlock(master()).await,
+        Err(ProviderError::AuthFailed)
+    ));
+    file.version = 2;
+    write(&file);
+    assert!(provider.hardware_entries().await.is_err());
+    file.version = 4;
+    file.wrapping_entries
+        .retain(|entry| entry.hardware.is_none());
+    write(&file);
+    assert!(provider.hardware_entries().await.is_err());
+}
+
+#[tokio::test]
 async fn remove_password_prevents_unlock() {
     let (provider, _temp) = create_test_provider();
 

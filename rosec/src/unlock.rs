@@ -5,7 +5,13 @@ use anyhow::Result;
 
 use crate::{conn, open_tty_owned_fd, provider_status_entries};
 
-pub async fn run(gui: bool, local_only: bool) -> Result<()> {
+pub async fn run(
+    gui: bool,
+    local_only: bool,
+    password_only: bool,
+    prefer_fido: bool,
+    device: Option<&std::path::Path>,
+) -> Result<()> {
     let conn = conn().await?;
 
     let proxy = zbus::Proxy::new(
@@ -31,6 +37,18 @@ pub async fn run(gui: bool, local_only: bool) -> Result<()> {
             println!("  {id}: already unlocked");
         }
         return Ok(());
+    }
+
+    let mut hardware_success = false;
+    if !password_only {
+        let candidates = providers
+            .iter()
+            .filter(|((_, _, kind, locked, _, _, _, _, caps), _, _)| {
+                *locked && (kind == "local" || caps.iter().any(|c| c == "LoginPassword"))
+            })
+            .map(|((id, ..), _, _)| id.as_str());
+        hardware_success =
+            crate::hardware::unlock_available(candidates, gui, prefer_fido, device).await?;
     }
 
     type ResultEntry = (String, bool, String); // (provider_id, success, message)
@@ -79,7 +97,7 @@ pub async fn run(gui: bool, local_only: bool) -> Result<()> {
             println!("  {id}: {message}");
         }
     }
-    if !results.is_empty() && results.iter().all(|(_, success, _)| !success) {
+    if !hardware_success && !results.is_empty() && results.iter().all(|(_, success, _)| !success) {
         anyhow::bail!("No providers were unlocked");
     }
     Ok(())

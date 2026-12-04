@@ -1,5 +1,5 @@
 //! Versioned payload codecs. The in-memory model does not define the disk format.
-use crate::types::{VaultData, VaultItemData};
+use crate::types::{VaultData, VaultItemData, WrappingEntry};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use zeroize::Zeroizing;
@@ -8,6 +8,9 @@ use zeroize::Zeroizing;
 pub enum VaultVersion {
     V2,
     V3,
+    // Read compatibility for vaults written by the hardware-unlock test build.
+    ProvisionalHardwareV4,
+    V5,
 }
 impl TryFrom<u32> for VaultVersion {
     type Error = anyhow::Error;
@@ -15,6 +18,8 @@ impl TryFrom<u32> for VaultVersion {
         match value {
             2 => Ok(Self::V2),
             3 => Ok(Self::V3),
+            4 => Ok(Self::ProvisionalHardwareV4),
+            5 => Ok(Self::V5),
             _ => anyhow::bail!("unsupported vault version: {value}"),
         }
     }
@@ -24,6 +29,8 @@ impl VaultVersion {
         match self {
             Self::V2 => 2,
             Self::V3 => 3,
+            Self::ProvisionalHardwareV4 => 4,
+            Self::V5 => 5,
         }
     }
 }
@@ -123,16 +130,18 @@ pub fn encode(data: &VaultData, version: VaultVersion) -> anyhow::Result<Zeroizi
         VaultVersion::V2 => serde_json::to_vec(&V2Ref {
             items: data.items.iter().map(v2_ref).collect(),
         })?,
-        VaultVersion::V3 => serde_json::to_vec(&V3Ref {
-            items: data
-                .items
-                .iter()
-                .map(|i| V3ItemRef {
-                    item: v2_ref(i),
-                    content_types: &i.content_types,
-                })
-                .collect(),
-        })?,
+        VaultVersion::V3 | VaultVersion::ProvisionalHardwareV4 | VaultVersion::V5 => {
+            serde_json::to_vec(&V3Ref {
+                items: data
+                    .items
+                    .iter()
+                    .map(|i| V3ItemRef {
+                        item: v2_ref(i),
+                        content_types: &i.content_types,
+                    })
+                    .collect(),
+            })?
+        }
     };
     Ok(Zeroizing::new(bytes))
 }
@@ -156,7 +165,7 @@ pub fn decode(bytes: &[u8], version: VaultVersion) -> anyhow::Result<VaultData> 
                     .collect(),
             }
         }
-        VaultVersion::V3 => {
+        VaultVersion::V3 | VaultVersion::ProvisionalHardwareV4 | VaultVersion::V5 => {
             let wire: V3 = serde_json::from_slice(bytes)?;
             VaultData {
                 items: wire
@@ -178,22 +187,42 @@ pub fn decode(bytes: &[u8], version: VaultVersion) -> anyhow::Result<VaultData> 
     validate(&data)?;
     Ok(data)
 }
-/// Bind v3 integrity to its format so changing the header to v2 cannot trick an
+/// Bind newer formats to their version so changing the header cannot trick an
 /// older reader into dropping metadata. V2 MAC bytes remain exactly compatible.
-pub(crate) fn mac_input(version: VaultVersion, ciphertext: &[u8]) -> std::borrow::Cow<'_, [u8]> {
-    match version {
-        VaultVersion::V2 => std::borrow::Cow::Borrowed(ciphertext),
-        VaultVersion::V3 => {
-            let mut input = b"rosec-vault-v3\0".to_vec();
-            input.extend_from_slice(ciphertext);
-            std::borrow::Cow::Owned(input)
-        }
+pub(crate) fn mac_input<'a>(
+    version: VaultVersion,
+    entries: &[WrappingEntry],
+    ciphertext: &'a [u8],
+) -> anyhow::Result<std::borrow::Cow<'a, [u8]>> {
+    if version == VaultVersion::V2 {
+        return Ok(std::borrow::Cow::Borrowed(ciphertext));
     }
+    let mut input = format!("rosec-vault-v{}\0", version.number()).into_bytes();
+    if version == VaultVersion::V5 {
+        // V5 authenticates the ordered wrapper list (including FIDO2 handles,
+        // salts and labels) alongside the payload. Its compact JSON encoding
+        // and field order are part of this format's wire contract.
+        serde_json::to_writer(&mut input, entries)?;
+        input.push(0); // raw NUL cannot occur in JSON
+    }
+    input.extend_from_slice(ciphertext);
+    Ok(std::borrow::Cow::Owned(input))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn v5_mac_encoding_is_stable() {
+        let wrappers = br#"[{"id":"i","label":"key","hardware":{"credential_id":[42],"salt":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]},"kdf":{"salt":"s","iterations":1},"wrapped_vault_key":"w","wrapped_key_hmac":"h"}]"#;
+        let entries: Vec<WrappingEntry> = serde_json::from_slice(wrappers).unwrap();
+        let expected = [b"rosec-vault-v5\0".as_slice(), wrappers, b"\0payload"].concat();
+        assert_eq!(
+            mac_input(VaultVersion::V5, &entries, b"payload").unwrap(),
+            expected
+        );
+    }
+
     #[test]
     fn v2_codec_is_explicit_and_refuses_lossy_writes() {
         let old = br#"{"items":[{"id":"i","label":"l","attributes":{},"secrets":{"secret":"AA=="},"created":1,"modified":2}]}"#;
@@ -213,6 +242,6 @@ mod tests {
             decode(&v3, VaultVersion::V3).unwrap().items[0].content_types["secret"],
             "application/octet-stream"
         );
-        assert!(VaultVersion::try_from(4).is_err());
+        assert!(VaultVersion::try_from(6).is_err());
     }
 }

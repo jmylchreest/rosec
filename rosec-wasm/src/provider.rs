@@ -1743,6 +1743,94 @@ impl Provider for WasmProvider {
         })
     }
 
+    async fn hardware_entries(
+        &self,
+    ) -> Result<Vec<(String, String, rosec_core::HardwareCredential)>, ProviderError> {
+        self.active_login_binding()?;
+        Ok(self
+            .slot_owner()?
+            .hardware_slots()?
+            .into_iter()
+            .map(|slot| (slot.wrapper.id, slot.wrapper.label, slot.credential))
+            .collect())
+    }
+
+    async fn enroll_cache_hardware(
+        &self,
+        authorization: u128,
+        secret: Zeroizing<[u8; 32]>,
+        label: String,
+        credential: rosec_core::HardwareCredential,
+    ) -> Result<String, ProviderError> {
+        use crate::{cache::login_slot, enrollment::HardwareSlot};
+        credential.validate()?;
+        let binding = HardwareSlot::binding(&self.active_login_binding()?, &credential);
+        let _operation = self.cache_operation.lock().await;
+        let (generation, revision, epoch) =
+            self.consume_login_authorization(authorization, LoginPasswordSlotAction::Enroll)?;
+        let key = {
+            let guard = self.cache_key.lock().unwrap_or_else(|e| e.into_inner());
+            login_slot::copy_key(guard.as_ref().ok_or(ProviderError::Locked)?)
+        };
+        let slot = tokio::task::spawn_blocking(move || {
+            let id = format!("{:032x}", rand::random::<u128>());
+            login_slot::LoginSlot::wrap(
+                &binding,
+                &login_machine_key()?,
+                &secret[..],
+                key,
+                id,
+                label,
+            )
+        })
+        .await
+        .map_err(login_task_error)??;
+        let id = slot.id.clone();
+        self.worker.commit_for_generation(generation, || {
+            let owner = self.slot_owner()?;
+            let _sync = owner.sync_guard()?;
+            owner.save_hardware(
+                revision,
+                epoch,
+                HardwareSlot {
+                    credential,
+                    wrapper: slot,
+                },
+            )?;
+            Ok(id)
+        })
+    }
+
+    async fn unlock_hardware_entry(
+        &self,
+        id: &str,
+        secret: &[u8; 32],
+    ) -> Result<(), ProviderError> {
+        let binding = self.active_login_binding()?;
+        let generation = self.worker.generation();
+        let _operation = self.cache_operation.lock().await;
+        let owner = self.slot_owner()?;
+        owner.require_snapshot_access()?;
+        let revision = owner.revision()?;
+        let slot = owner
+            .hardware_slots()?
+            .into_iter()
+            .find(|slot| slot.wrapper.id == id)
+            .ok_or(ProviderError::NotFound)?;
+        let tag = slot.wrapper.tag;
+        self.require_active_login_slot(tag)?;
+        let binding = crate::enrollment::HardwareSlot::binding(&binding, &slot.credential);
+        let secret = Zeroizing::new(*secret);
+        let key = tokio::task::spawn_blocking(move || {
+            slot.wrapper
+                .unwrap(&binding, &login_machine_key()?, &secret[..])
+        })
+        .await
+        .map_err(login_task_error)??;
+        self.unlock_from_cache(generation, Some((key, SlotVersion { revision, tag })))
+            .await
+    }
+
     async fn remove_login_password(
         &self,
         authorization: u128,
@@ -1752,7 +1840,9 @@ impl Provider for WasmProvider {
         let (generation, revision, epoch) =
             self.consume_login_authorization(authorization, LoginPasswordSlotAction::Remove)?;
         if !self.read_login_slot()?.is_some_and(|slot| slot.id == id) {
-            return Err(ProviderError::NotFound);
+            return self.worker.commit_for_generation(generation, || {
+                self.slot_owner()?.remove_hardware(revision, epoch, id)
+            });
         }
         self.worker.commit_for_generation(generation, || {
             let owner = self.slot_owner()?;

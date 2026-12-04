@@ -12,9 +12,11 @@ use super::{PasswordManagement, default_password_label, password_management};
 pub async fn run(args: ProviderAddPasswordArgs) -> Result<()> {
     let vault_id = args.id.as_str();
 
-    // Default label: user@hostname
-    let label = args.label.unwrap_or_else(default_password_label);
+    if let Some(device) = args.fido2 {
+        return crate::hardware::enroll(vault_id, device.as_deref(), args.label).await;
+    }
 
+    let label = args.label.unwrap_or_else(default_password_label);
     let (proxy, management) = password_management(vault_id).await?;
 
     if let PasswordManagement::LoginPassword { .. } = management {

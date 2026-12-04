@@ -410,3 +410,21 @@ pub(super) async fn password_management(
     };
     Ok((proxy, management))
 }
+
+/// Additional interactive credentials are enumerated separately from PAM login slots.
+async fn cache_hardware_labels(proxy: &zbus::Proxy<'_>, id: &str) -> Result<Vec<(String, String)>> {
+    match proxy
+        .call::<_, _, Vec<(String, String, Vec<u8>, Vec<u8>)>>("HardwareEntriesWithLabels", &(id,))
+        .await
+        .map_err(zbus::fdo::Error::from)
+    {
+        Ok(rows) => Ok(rows
+            .into_iter()
+            .map(|(id, label, _, _)| (id, label))
+            .collect()),
+        Err(zbus::fdo::Error::UnknownMethod(_) | zbus::fdo::Error::NotSupported(_)) => {
+            Ok(Vec::new())
+        }
+        Err(error) => Err(error.into()),
+    }
+}

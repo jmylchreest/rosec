@@ -4,28 +4,31 @@
 //! unlocked. Shows the entry ID and label for each password.
 
 use anyhow::Result;
+use std::collections::HashSet;
 
 use super::{PasswordManagement, password_management};
 
 pub async fn run(vault_id: &str) -> Result<()> {
     let (proxy, management) = password_management(vault_id).await?;
 
+    let native = matches!(management, PasswordManagement::Native);
+    let mut cache_keys = HashSet::new();
     let (entries, scope) = match management {
         PasswordManagement::Native => (
             proxy.call("ListPasswords", &(vault_id,)).await?,
             format!("vault '{vault_id}'"),
         ),
         PasswordManagement::LoginPassword {
-            entries,
+            mut entries,
             snapshot_present,
         } => {
             if !snapshot_present {
                 println!("No offline snapshot is present.");
             }
-            (
-                entries,
-                format!("'{vault_id}' on this installation (Linux login password)"),
-            )
+            let keys = super::cache_hardware_labels(&proxy, vault_id).await?;
+            cache_keys.extend(keys.iter().map(|(id, _)| id.clone()));
+            entries.extend(keys);
+            (entries, format!("'{vault_id}' on this installation"))
         }
     };
 
@@ -34,13 +37,44 @@ pub async fn run(vault_id: &str) -> Result<()> {
         return Ok(());
     }
 
+    let hardware = if native {
+        match proxy
+            .call::<_, _, Vec<(String, Vec<u8>, Vec<u8>)>>("HardwareEntries", &(vault_id,))
+            .await
+            .map_err(zbus::fdo::Error::from)
+        {
+            Ok(entries) => Some(entries.into_iter().map(|(id, _, _)| id).collect()),
+            Err(zbus::fdo::Error::UnknownMethod(_) | zbus::fdo::Error::NotSupported(_)) => {
+                Some(HashSet::new())
+            }
+            Err(_) => None,
+        }
+    } else {
+        Some(cache_keys)
+    };
+    print_entries(&scope, &entries, hardware.as_ref(), native);
+    Ok(())
+}
+
+fn print_entries(
+    scope: &str,
+    entries: &[(String, String)],
+    hardware: Option<&HashSet<String>>,
+    native: bool,
+) {
     println!("Password entries for {scope}:");
     crate::table::print(
         "  ",
-        &["ENTRY ID", "LABEL"],
-        entries
-            .iter()
-            .map(|(id, label)| [id.as_str(), if label.is_empty() { "(none)" } else { label }]),
+        &["ENTRY ID", "TYPE", "LABEL"],
+        entries.iter().map(|(id, label)| {
+            let kind = match hardware {
+                Some(keys) if keys.contains(id) => "Security key",
+                Some(_) if !native => "Linux login",
+                Some(_) => "Password",
+                None => "Wrapping entry",
+            };
+            let label = if label.is_empty() { "(none)" } else { label };
+            [id.as_str(), kind, label]
+        }),
     );
-    Ok(())
 }

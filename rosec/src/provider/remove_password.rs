@@ -18,7 +18,10 @@ pub async fn run(args: &ProviderRemovePasswordArgs) -> Result<()> {
 
     let (entries, local) = match management {
         PasswordManagement::Native => (proxy.call("ListPasswords", &(vault_id,)).await?, false),
-        PasswordManagement::LoginPassword { entries, .. } => (entries, true),
+        PasswordManagement::LoginPassword { mut entries, .. } => {
+            entries.extend(super::cache_hardware_labels(&proxy, vault_id).await?);
+            (entries, true)
+        }
     };
 
     let target = entries
@@ -38,9 +41,7 @@ pub async fn run(args: &ProviderRemovePasswordArgs) -> Result<()> {
 
     if local {
         super::configure_login_password(proxy.connection(), vault_id, "", entry_id).await?;
-        println!(
-            "Removed Linux login password entry '{entry_id}' for '{vault_id}' on this installation."
-        );
+        println!("Removed local unlock entry '{entry_id}' for '{vault_id}' on this installation.");
         return Ok(());
     }
 

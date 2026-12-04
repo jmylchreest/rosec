@@ -27,6 +27,25 @@ pub mod totp;
 #[cfg(test)]
 pub(crate) static TEST_ENV_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// Public parameters for a provider security-key enrollment. The protocol fixes
+/// the RP ID and requires both user presence and user verification.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HardwareCredential {
+    pub credential_id: Vec<u8>,
+    pub salt: [u8; 32],
+}
+
+impl HardwareCredential {
+    pub fn validate(&self) -> Result<(), ProviderError> {
+        if !(1..=1024).contains(&self.credential_id.len()) {
+            return Err(ProviderError::InvalidInput(
+                "invalid FIDO2 credential ID length".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 pub type Attributes = HashMap<String, String>;
 
 /// Subset-match a query against an item's attributes.
@@ -1487,7 +1506,41 @@ pub trait Provider: Send + Sync {
         Err(ProviderError::NotSupported)
     }
 
-    // Key-wrapping / password management (gated behind Capability::KeyWrapping)
+    /// Enumerate public hardware credentials for a native vault or host-managed cache.
+    async fn hardware_entries(
+        &self,
+    ) -> Result<Vec<(String, String, HardwareCredential)>, ProviderError> {
+        Err(ProviderError::NotSupported)
+    }
+
+    async fn add_hardware_entry(
+        &self,
+        _current: &[u8],
+        _secret: &[u8; 32],
+        _label: String,
+        _credential: HardwareCredential,
+    ) -> Result<String, ProviderError> {
+        Err(ProviderError::NotSupported)
+    }
+
+    /// Enroll a local cache wrapper after fresh online provider authentication.
+    async fn enroll_cache_hardware(
+        &self,
+        _authorization: u128,
+        _secret: Zeroizing<[u8; 32]>,
+        _label: String,
+        _credential: HardwareCredential,
+    ) -> Result<String, ProviderError> {
+        Err(ProviderError::NotSupported)
+    }
+
+    async fn unlock_hardware_entry(
+        &self,
+        _entry: &str,
+        _secret: &[u8; 32],
+    ) -> Result<(), ProviderError> {
+        Err(ProviderError::NotSupported)
+    }
 
     /// Add a password (wrapping entry) to this vault.
     ///

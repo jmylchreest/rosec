@@ -19,8 +19,8 @@ use cache_policy::{Revocations, preserve_orphan_revocation};
 pub use cache_policy::{record_cache_revocations, record_cache_revocations_with_policies};
 pub use startup_policy::prepare_daemon_cache_policy;
 
-const LOCAL_UNLOCK_SUSPENDED: &str =
-    "Local unlock is suspended. Authenticate online and enroll the login password again.";
+pub(crate) const LOCAL_UNLOCK_SUSPENDED: &str =
+    "Local unlock is suspended. Authenticate online and enroll a local unlock method again.";
 
 #[derive(Debug, thiserror::Error)]
 #[error("cannot identify the provider enrollment: {cause}")]
@@ -253,6 +253,26 @@ impl rosec_core::LogoutEnrollment for LogoutReceipt {
 }
 
 #[derive(Serialize, Deserialize)]
+pub(crate) struct HardwareSlot {
+    pub(crate) credential: rosec_core::HardwareCredential,
+    pub(crate) wrapper: login_slot::LoginSlot,
+}
+
+impl HardwareSlot {
+    pub(crate) fn binding(
+        provider: &[u8; 32],
+        credential: &rosec_core::HardwareCredential,
+    ) -> [u8; 32] {
+        let mut hash = Sha256::new();
+        hash.update(b"rosec-cache-hardware-slot-v1");
+        hash.update(provider);
+        hash.update(credential.salt);
+        hash.update(&credential.credential_id);
+        hash.finalize().into()
+    }
+}
+
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Owner {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -271,6 +291,8 @@ struct Owner {
     active_epoch: Option<u128>,
     #[serde(default)]
     active_tag: Option<[u8; 32]>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    hardware: Vec<HardwareSlot>,
     #[serde(default)]
     snapshot_key: Option<[u8; 32]>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -293,6 +315,7 @@ pub(crate) struct SessionCheck {
     previous_snapshot_suspended: bool,
     previous_epoch: Option<u128>,
     previous_tag: Option<[u8; 32]>,
+    hardware: Vec<HardwareSlot>,
 }
 
 impl Owner {
@@ -387,10 +410,23 @@ fn read_lock(dir: &Path) -> Result<File, ProviderError> {
     Ok(lock)
 }
 
+fn record_size_limit(path: &Path) -> u64 {
+    // An owner can hold several wrapped keys, each with a public CTAP credential ID.
+    if path.extension().is_some_and(|ext| ext == "owner") {
+        256 * 1024
+    } else {
+        8192
+    }
+}
+
 fn stage_record(path: &Path, value: &impl Serialize) -> Result<tempfile::NamedTempFile> {
     let parent = path.parent().context("missing enrollment directory")?;
     let mut temp = tempfile::NamedTempFile::new_in(parent)?;
     serde_json::to_writer(&mut temp, value)?;
+    ensure!(
+        temp.as_file().metadata()?.len() <= record_size_limit(path),
+        "Enrollment record exceeds its size limit"
+    );
     temp.flush()?;
     temp.as_file().sync_all()?;
     Ok(temp)
@@ -409,7 +445,7 @@ fn sync_record_directory(parent: &Path) -> Result<()> {
 }
 
 fn read_record<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>> {
-    match crate::bounded_file::read(path, 8192) {
+    match crate::bounded_file::read(path, record_size_limit(path)) {
         Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.into()),
@@ -481,6 +517,7 @@ fn apply_cache_policy(
         owner.offline_cache_disabled = true;
         owner.active_epoch = None;
         owner.active_tag = None;
+        owner.hardware.clear();
         owner.snapshot_key = None;
         owner.advance_revision()?;
         write_record(path, owner)?;
@@ -562,7 +599,8 @@ impl Enrollment {
         let _guard = self.current_guard()?;
         let owner = self.current_owner()?;
         if owner.offline_cache_disabled
-            || (owner.snapshot_key.is_none() && owner.active_tag.is_none())
+            || (owner.active_tag.is_none()
+                && (owner.active_epoch.is_some() || owner.snapshot_key.is_none()))
         {
             return Ok(None);
         }
@@ -570,6 +608,82 @@ impl Enrollment {
             owner.snapshot_key.is_none_or(|key| key == slot.key_id)
                 && owner.active_tag.is_none_or(|tag| tag == slot.tag)
         }))
+    }
+
+    pub(crate) fn hardware_slots(&self) -> Result<Vec<HardwareSlot>, ProviderError> {
+        let _guard = self.current_guard()?;
+        let owner = self.current_owner()?;
+        if owner.offline_cache_disabled
+            || owner.active_epoch.is_none()
+            || owner.active_epoch != self.epoch(&owner)?
+        {
+            return Ok(Vec::new());
+        }
+        Ok(owner.hardware)
+    }
+
+    pub(crate) fn save_hardware(
+        &self,
+        revision: u64,
+        epoch: u128,
+        slot: HardwareSlot,
+    ) -> Result<(), ProviderError> {
+        let _guard = lock(&self.directory)?;
+        let mut owner = self.current_owner()?;
+        if owner.offline_cache_disabled
+            || owner.snapshot_suspended
+            || self.epoch(&owner)? != Some(epoch)
+            || !owner.accepts_grant(revision)
+            || owner.snapshot_key != Some(slot.wrapper.key_id)
+        {
+            return Err(ProviderError::Locked);
+        }
+        if login_slot::has_suspension_marker(&self.storage_id)? {
+            // A legacy marker covers every local unlock method. Fence the old
+            // grants on disk before deleting their password wrapper and markers.
+            self.suspend_owner(&mut owner)?;
+            login_slot::delete(&self.storage_id)?;
+        }
+        if owner.active_epoch != Some(epoch) {
+            owner.active_tag = None;
+            owner.hardware.clear();
+        }
+        if owner.hardware.iter().any(|s| {
+            s.wrapper.label == slot.wrapper.label
+                || s.credential.credential_id == slot.credential.credential_id
+        }) {
+            return Err(ProviderError::InvalidInput(
+                "A security key with that label or credential is already enrolled".into(),
+            ));
+        }
+        owner.hardware.push(slot);
+        owner.active_epoch = Some(epoch);
+        owner.advance_revision()?;
+        self.write_owner(&owner)
+    }
+
+    pub(crate) fn remove_hardware(
+        &self,
+        revision: u64,
+        epoch: u128,
+        id: &str,
+    ) -> Result<(), ProviderError> {
+        let _guard = lock(&self.directory)?;
+        let mut owner = self.current_owner()?;
+        if !owner.accepts_grant(revision) || self.epoch(&owner)? != Some(epoch) {
+            return Err(ProviderError::Locked);
+        }
+        let index = owner
+            .hardware
+            .iter()
+            .position(|slot| slot.wrapper.id == id)
+            .ok_or(ProviderError::NotFound)?;
+        owner.hardware.remove(index);
+        if owner.hardware.is_empty() && owner.active_tag.is_none() {
+            owner.active_epoch = None;
+        }
+        owner.advance_revision()?;
+        self.write_owner(&owner)
     }
 
     pub(crate) fn replace_registration(
@@ -603,7 +717,8 @@ impl Enrollment {
     pub(crate) fn require_active(&self, tag: [u8; 32]) -> Result<u128, ProviderError> {
         let owner = self.current_owner()?;
         if let Some(epoch) = owner.active_epoch
-            && owner.active_tag == Some(tag)
+            && (owner.active_tag == Some(tag)
+                || owner.hardware.iter().any(|slot| slot.wrapper.tag == tag))
             && self.epoch(&owner)? == Some(epoch)
         {
             return Ok(epoch);
@@ -683,8 +798,16 @@ impl Enrollment {
         {
             return Err(ProviderError::Locked);
         }
-        // A crash before publication leaves both the old and staged wrappers unusable.
-        self.suspend_owner(&mut owner)?;
+        // Fence the old and staged login wrapper before writing it. Other
+        // credentials bound to this epoch remain usable even if the write fails.
+        if owner.active_epoch != Some(epoch) || login_slot::has_suspension_marker(&self.storage_id)?
+        {
+            owner.hardware.clear();
+        }
+        owner.active_tag = None;
+        owner.active_epoch = (!owner.hardware.is_empty()).then_some(epoch);
+        owner.advance_revision()?;
+        self.write_owner(&owner)?;
         save()?;
         owner.active_epoch = Some(epoch);
         owner.active_tag = Some(tag);
@@ -712,6 +835,7 @@ impl Enrollment {
         }
         let previous_epoch = owner.active_epoch;
         let previous_tag = owner.active_tag;
+        let hardware = std::mem::take(&mut owner.hardware);
         // A durably disabled owner with no active slot already fences offline unlock.
         if !owner.offline_cache_disabled || previous_epoch.is_some() || previous_tag.is_some() {
             self.suspend_owner(&mut owner)?;
@@ -725,6 +849,7 @@ impl Enrollment {
             previous_snapshot_suspended,
             previous_epoch,
             previous_tag,
+            hardware,
         })
     }
 
@@ -738,6 +863,7 @@ impl Enrollment {
         if owner.revision == check.revision
             && (check.previous_snapshot_suspended != owner.snapshot_suspended
                 || check.previous_tag.is_some()
+                || !check.hardware.is_empty()
                 || (confirmed && check.previous_grant_floor < owner.revision))
         {
             if confirmed {
@@ -746,6 +872,7 @@ impl Enrollment {
             owner.snapshot_suspended = check.previous_snapshot_suspended;
             owner.active_epoch = check.previous_epoch;
             owner.active_tag = check.previous_tag;
+            owner.hardware = check.hardware;
             self.write_owner(&owner)?;
         }
         Ok(())
@@ -796,6 +923,7 @@ impl Enrollment {
     fn suspend_owner(&self, owner: &mut Owner) -> Result<(), ProviderError> {
         owner.active_epoch = None;
         owner.active_tag = None;
+        owner.hardware.clear();
         owner.advance_revision()?;
         self.write_owner(owner)
     }
@@ -859,6 +987,7 @@ impl Enrollment {
                     confirmed_since: None,
                     active_epoch: None,
                     active_tag: None,
+                    hardware: Vec::new(),
                     snapshot_key: None,
                     offline_cache_disabled: false,
                     snapshot_suspended: false,
@@ -1002,7 +1131,15 @@ impl Enrollment {
         {
             return Err(ProviderError::Locked);
         }
-        self.suspend_owner(&mut owner)?;
+        if login_slot::has_suspension_marker(&self.storage_id)? {
+            owner.hardware.clear();
+        }
+        owner.active_tag = None;
+        if owner.hardware.is_empty() {
+            owner.active_epoch = None;
+        }
+        owner.advance_revision()?;
+        self.write_owner(&owner)?;
         login_slot::delete(&self.storage_id)
     }
 }
@@ -1626,6 +1763,96 @@ pub(crate) mod tests {
             let replacement = attach(&config);
             assert_ne!(owner.storage_id, replacement.storage_id);
             assert_eq!(owner.cache_id, replacement.cache_id);
+        });
+    }
+
+    #[test]
+    fn fresh_cache_enrollment_retires_every_credential_covered_by_a_legacy_marker() {
+        cache::tests::with_tmp_home(|| {
+            let tmp = tempfile::tempdir().unwrap();
+            let config = tmp.path().join("config.toml");
+            fs::write(&config, ENTRY).unwrap();
+            let owner = attach(&config);
+            let data_key = cache::derive_cache_key(&[1; 32], "primary", &owner.cache_id).unwrap();
+            let (mut revision, _) = owner.authorization().unwrap();
+            owner
+                .publish_snapshot(
+                    login_slot::key_id(&data_key),
+                    SnapshotRevision::Authenticated(&mut revision),
+                    || Ok(()),
+                )
+                .unwrap();
+            let make_slot = |binding: &[u8; 32], label: &str| {
+                login_slot::LoginSlot::wrap(
+                    binding,
+                    &[1; 32],
+                    b"fixture credential",
+                    login_slot::copy_key(&data_key),
+                    label.into(),
+                    label.into(),
+                )
+                .unwrap()
+            };
+            let add_login = || {
+                let slot = make_slot(&owner.binding, "login");
+                let tag = slot.tag;
+                let (revision, epoch) = owner.authorization().unwrap();
+                owner.save_slot(revision, epoch, slot).unwrap();
+                tag
+            };
+            let add_hardware = || {
+                let credential = rosec_core::HardwareCredential {
+                    credential_id: vec![7],
+                    salt: [3; 32],
+                };
+                let wrapper = make_slot(
+                    &HardwareSlot::binding(&owner.binding, &credential),
+                    "security key",
+                );
+                let tag = wrapper.tag;
+                let (revision, epoch) = owner.authorization().unwrap();
+                owner
+                    .save_hardware(
+                        revision,
+                        epoch,
+                        HardwareSlot {
+                            credential,
+                            wrapper,
+                        },
+                    )
+                    .map(|()| tag)
+            };
+
+            let login = add_login();
+            let key = add_hardware().unwrap();
+            let marker = cache::store_file_path(&owner.storage_id, cache::StoreKind::Vault)
+                .unwrap()
+                .with_extension("login-slots.pending");
+            fs::create_dir(&marker).unwrap();
+            assert!(add_hardware().is_err());
+            assert!(attach(&config).require_active(key).is_err());
+            assert!(owner.require_active(login).is_err());
+            fs::remove_dir(&marker).unwrap();
+            fs::write(&marker, b"").unwrap();
+            let replacement = add_hardware().unwrap();
+            assert!(!marker.exists());
+            assert!(owner.login_slot(&owner.binding).unwrap().is_none());
+            owner.require_active(replacement).unwrap();
+            assert!(owner.require_active(key).is_err());
+
+            fs::write(&marker, b"").unwrap();
+            let login = add_login();
+            assert!(!marker.exists());
+            assert!(owner.require_active(replacement).is_err());
+            owner.require_active(login).unwrap();
+
+            let key = add_hardware().unwrap();
+            fs::write(&marker, b"").unwrap();
+            let (revision, epoch) = owner.authorization().unwrap();
+            owner.remove_slot(revision, Some(epoch)).unwrap();
+            assert!(!marker.exists());
+            assert!(owner.require_active(key).is_err());
+            assert!(owner.require_active(login).is_err());
         });
     }
 

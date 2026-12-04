@@ -1472,6 +1472,156 @@ mod tests {
     }
 
     #[test]
+    fn security_keys_and_login_password_share_cache_policy() {
+        use rosec_core::{HardwareCredential, LoginPasswordSlotAction, Provider, UnlockInput};
+
+        crate::cache::tests::with_tmp_home(|| {
+            tokio::runtime::Runtime::new().unwrap().block_on(async {
+                for kind in ["bitwarden-pm", "protonpass"] {
+                    let temp = tempfile::tempdir().unwrap();
+                    let path = temp.path().join("config.toml");
+                    let mut cfg = cache_fixture_config(false);
+                    cfg.kind = kind.into();
+                    cfg.id = format!("test-{kind}");
+                    if kind == "bitwarden-pm" {
+                        cfg.options
+                            .insert("email".into(), "user@example.test".into());
+                        cfg.options.insert("device_id".into(), "test-device".into());
+                    }
+                    let text = format!(
+                        "[[provider]]\nid='{}'\nkind='{kind}'\noffline_cache=true\n",
+                        cfg.id
+                    );
+                    std::fs::write(&path, &text).unwrap();
+                    let config: rosec_core::config::Config = toml::from_str(&text).unwrap();
+                    let open = || {
+                        crate::WasmProvider::new_for_config(cfg.clone(), &path, &config.provider[0])
+                            .unwrap()
+                    };
+                    let provider = open();
+                    let primary = || UnlockInput::Password("primary".to_owned().into());
+                    if kind == "protonpass" {
+                        provider
+                            .unlock(UnlockInput::WithRegistration {
+                                password: "primary".to_owned().into(),
+                                registration_fields: std::collections::HashMap::from([(
+                                    "personal_access_token".into(),
+                                    "fixture-token".to_owned().into(),
+                                )]),
+                            })
+                            .await
+                            .unwrap();
+                    }
+                    let mut ids = Vec::new();
+                    for idx in [1u8, 2] {
+                        let grant = provider
+                            .authenticate_login_password_slot(
+                                primary(),
+                                LoginPasswordSlotAction::Enroll,
+                            )
+                            .await
+                            .unwrap();
+                        ids.push(
+                            provider
+                                .enroll_cache_hardware(
+                                    grant,
+                                    [idx; 32].into(),
+                                    format!("key {idx}"),
+                                    HardwareCredential {
+                                        credential_id: vec![idx],
+                                        salt: [idx; 32],
+                                    },
+                                )
+                                .await
+                                .unwrap(),
+                        );
+                    }
+                    assert!(provider.login_password_slot().unwrap().is_none());
+                    let grant = provider
+                        .authenticate_login_password_slot(
+                            primary(),
+                            LoginPasswordSlotAction::Enroll,
+                        )
+                        .await
+                        .unwrap();
+                    let login = provider
+                        .enroll_login_password(grant, "login".to_owned().into(), "PAM".into())
+                        .await
+                        .unwrap();
+                    drop(provider);
+                    let provider = open();
+                    assert_eq!(provider.hardware_entries().await.unwrap().len(), 2);
+                    assert!(matches!(
+                        provider.unlock_hardware_entry(&ids[0], &[2; 32]).await,
+                        Err(ProviderError::AuthFailed)
+                    ));
+                    provider
+                        .unlock_hardware_entry(&ids[0], &[1; 32])
+                        .await
+                        .unwrap();
+                    provider
+                        .unlock_with_login_password("login".to_owned().into())
+                        .await
+                        .unwrap();
+                    for id in [&login, &ids[0]] {
+                        let grant = provider
+                            .authenticate_login_password_slot(
+                                primary(),
+                                LoginPasswordSlotAction::Remove,
+                            )
+                            .await
+                            .unwrap();
+                        provider.remove_login_password(grant, id).await.unwrap();
+                    }
+                    assert!(provider.login_password_slot().unwrap().is_none());
+                    assert!(
+                        provider
+                            .unlock_hardware_entry(&ids[0], &[1; 32])
+                            .await
+                            .is_err()
+                    );
+                    provider
+                        .unlock_hardware_entry(&ids[1], &[2; 32])
+                        .await
+                        .unwrap();
+                    if kind == "bitwarden-pm" {
+                        use crate::cache::{StoreKind, derive_cache_key, write_store_file_at};
+                        let machine = rosec_core::machine_key::load_or_create().unwrap();
+                        let key =
+                            derive_cache_key(&machine, "primary", provider.cache_id()).unwrap();
+                        let old = std::time::SystemTime::now() - Duration::from_secs(20 * 86_400);
+                        write_store_file_at(
+                            provider.cache_id(),
+                            &key,
+                            b"dmF1bHQ=",
+                            StoreKind::Vault,
+                            old,
+                        )
+                        .unwrap();
+                        let error = provider
+                            .unlock_hardware_entry(&ids[1], &[2; 32])
+                            .await
+                            .unwrap_err();
+                        assert!(
+                            error.to_string().contains("offline cache expired"),
+                            "{error}"
+                        );
+                    }
+                    provider.lock_after_remote_logout().await.unwrap();
+                    let reopened = open();
+                    assert!(reopened.hardware_entries().await.unwrap().is_empty());
+                    assert!(
+                        reopened
+                            .unlock_hardware_entry(&ids[1], &[2; 32])
+                            .await
+                            .is_err()
+                    );
+                }
+            });
+        });
+    }
+
+    #[test]
     fn proton_online_unlock_uses_saved_registration_during_cache_cleanup() {
         use rosec_core::{Capability, Provider, UnlockInput};
         use std::fs;

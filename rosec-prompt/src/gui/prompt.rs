@@ -44,6 +44,7 @@ pub(super) struct GuiApp {
     message: String,
     hint: String,
     info: String,
+    wait_for_touch: bool,
     confirm_label: String,
     cancel_label: String,
     fields: Vec<FieldState>,
@@ -213,6 +214,7 @@ impl GuiApp {
             message: req.message,
             hint,
             info: req.info,
+            wait_for_touch: req.wait_for_touch,
             confirm_label: if req.confirm_label.is_empty() {
                 "OK".to_string()
             } else {
@@ -269,10 +271,11 @@ fn focus_digit(field: usize, digit: usize) -> iced::Task<Message> {
 }
 
 fn can_confirm(state: &GuiApp) -> bool {
-    state
-        .fields
-        .iter()
-        .all(|field| field.otp.as_ref().is_none_or(CodeEntry::complete))
+    !state.wait_for_touch
+        && state
+            .fields
+            .iter()
+            .all(|field| field.otp.as_ref().is_none_or(CodeEntry::complete))
 }
 
 fn update(state: &mut GuiApp, message: Message) -> iced::Task<Message> {
@@ -564,10 +567,12 @@ fn view(state: &GuiApp) -> iced::Element<'_, Message> {
     })
     .on_press(Message::Cancel);
 
-    let actions: Element<'_, Message> = row![confirm, cancel]
-        .spacing(10)
-        .align_y(Alignment::Center)
-        .into();
+    let buttons = if state.wait_for_touch {
+        row![cancel]
+    } else {
+        row![confirm, cancel]
+    };
+    let actions: Element<'_, Message> = buttons.spacing(10).align_y(Alignment::Center).into();
 
     let mut items: Vec<Element<'_, Message>> = vec![title_widget];
 
@@ -630,6 +635,13 @@ mod tests {
         let request: PromptRequest = serde_json::from_str(json).unwrap();
         let fields = request.effective_fields();
         GuiApp::from_request(request, fields)
+    }
+
+    #[test]
+    fn touch_window_has_no_fields_or_confirmation_action() {
+        let state = app(r#"{"wait_for_touch":true}"#);
+        assert!(state.fields.is_empty());
+        assert!(!can_confirm(&state));
     }
 
     #[test]

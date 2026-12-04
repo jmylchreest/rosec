@@ -12,7 +12,7 @@ use zbus::message::Header;
 use super::log_dbus_caller;
 use crate::state::{ServiceState, require_capability};
 use crate::unlock::{
-    CredentialSink, auth_provider_with_tty, configure_login_password_with_tty, unlock_interactive,
+    CredentialSink, auth_provider_with_tty, configure_cache_slot_with_tty, unlock_interactive,
 };
 
 pub struct RosecManagement {
@@ -185,6 +185,17 @@ impl RosecManagement {
             ));
         }
         Ok(entries)
+    }
+
+    fn hardware_provider(&self, id: &str) -> Result<Arc<dyn Provider>, FdoError> {
+        let provider = self
+            .state
+            .provider_by_id(id)
+            .ok_or_else(|| FdoError::Failed(format!("provider '{id}' not found")))?;
+        if !provider.capabilities().contains(&Capability::LoginPassword) {
+            require_capability(provider.as_ref(), Capability::KeyWrapping)?;
+        }
+        Ok(provider)
     }
 
     fn provider_with_capability(
@@ -593,14 +604,18 @@ impl RosecManagement {
         let cancel_r = unsafe { std::os::fd::OwnedFd::from_raw_fd(cancel_r) };
         let state = Arc::clone(&self.state);
         let handle = self.state.spawn_on_tokio(async move {
-            let remove = (!remove_id.is_empty()).then_some(remove_id);
-            configure_login_password_with_tty(
+            let change = if remove_id.is_empty() {
+                crate::unlock::CacheSlotChange::LoginPassword
+            } else {
+                crate::unlock::CacheSlotChange::Remove(remove_id)
+            };
+            configure_cache_slot_with_tty(
                 state,
                 tty_fd.as_raw_fd(),
                 cancel_r.as_raw_fd(),
                 &provider_id,
                 label,
-                remove,
+                change,
             )
             .await
         });
@@ -610,6 +625,58 @@ impl RosecManagement {
             cancel_w,
             header.sender().map(|s| s.as_str().to_string()),
             &conn,
+        )
+        .await?
+        .map_err(|error| FdoError::Failed(error.to_string()))
+    }
+
+    async fn enroll_cache_hardware(
+        &self,
+        provider_id: String,
+        tty_fd: OwnedFd,
+        secret_fd: OwnedFd,
+        params: (String, Vec<u8>, Vec<u8>),
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<String, FdoError> {
+        let (label, credential_id, salt) = params;
+        let credential = rosec_core::HardwareCredential {
+            credential_id,
+            salt: salt
+                .try_into()
+                .map_err(|_| FdoError::InvalidArgs("expected 32-byte salt".into()))?,
+        };
+        credential.validate().map_err(local_password_error)?;
+        if label.is_empty() || label.len() > 256 {
+            return Err(FdoError::InvalidArgs("Invalid security key label".into()));
+        }
+        self.provider_with_capability(&provider_id, Capability::LoginPassword)?;
+        let permit = credential_pipe_permit()?;
+        let (cancel_r, cancel_w) = make_cancel_pipe()?;
+        // SAFETY: make_cancel_pipe transfers ownership of the descriptor.
+        let cancel_r = unsafe { std::os::fd::OwnedFd::from_raw_fd(cancel_r) };
+        let state = Arc::clone(&self.state);
+        let handle = self.state.spawn_on_tokio(async move {
+            let secret = {
+                let _permit = permit;
+                let bytes =
+                    read_pipe_bytes(secret_fd, "hardware secret", PIPE_READ_TIMEOUT).await?;
+                zeroize::Zeroizing::new(*hardware_secret(&bytes)?)
+            };
+            configure_cache_slot_with_tty(
+                state,
+                tty_fd.as_raw_fd(),
+                cancel_r.as_raw_fd(),
+                &provider_id,
+                label,
+                crate::unlock::CacheSlotChange::Hardware(secret, credential),
+            )
+            .await
+        });
+        wait_for_task_or_peer_exit(
+            handle,
+            cancel_w,
+            header.sender().map(|s| s.as_str().to_string()),
+            &self.state.conn(),
         )
         .await?
         .map_err(|error| FdoError::Failed(error.to_string()))
@@ -768,6 +835,98 @@ impl RosecManagement {
                     .map_err(|e| {
                         password_operation_error(&provider_id, "add an unlock password", e)
                     })
+            })
+            .await?
+    }
+
+    /// Public credential handles and salts are needed before the vault is unlocked.
+    async fn hardware_entries(
+        &self,
+        provider_id: String,
+    ) -> Result<Vec<(String, Vec<u8>, Vec<u8>)>, FdoError> {
+        Ok(self
+            .hardware_entries_with_labels(provider_id)
+            .await?
+            .into_iter()
+            .map(|(id, _, credential, salt)| (id, credential, salt))
+            .collect())
+    }
+
+    async fn hardware_entries_with_labels(
+        &self,
+        provider_id: String,
+    ) -> Result<Vec<(String, String, Vec<u8>, Vec<u8>)>, FdoError> {
+        let provider = self.hardware_provider(&provider_id)?;
+        self.state
+            .run_on_tokio(async move {
+                Ok(provider
+                    .hardware_entries()
+                    .await
+                    .map_err(local_password_error)?
+                    .into_iter()
+                    .map(|(id, label, c)| (id, label, c.credential_id, c.salt.to_vec()))
+                    .collect())
+            })
+            .await?
+    }
+
+    async fn add_hardware_entry(
+        &self,
+        provider_id: String,
+        current_fd: OwnedFd,
+        secret_fd: OwnedFd,
+        label: String,
+        credential_id: Vec<u8>,
+        salt: Vec<u8>,
+    ) -> Result<String, FdoError> {
+        let provider = self.provider_with_capability(&provider_id, Capability::KeyWrapping)?;
+        let credential = rosec_core::HardwareCredential {
+            credential_id,
+            salt: salt
+                .try_into()
+                .map_err(|_| FdoError::InvalidArgs("expected 32-byte salt".into()))?,
+        };
+        credential.validate().map_err(local_password_error)?;
+        if label.len() > 256 {
+            return Err(FdoError::InvalidArgs("label too long".into()));
+        }
+        let permit = credential_pipe_permit()?;
+        self.state
+            .run_on_tokio(async move {
+                let _permit = permit;
+                let (current, secret) = tokio::try_join!(
+                    read_pipe_bytes(current_fd, "current password", PIPE_READ_TIMEOUT),
+                    read_pipe_bytes(secret_fd, "hardware secret", PIPE_READ_TIMEOUT)
+                )?;
+                provider
+                    .add_hardware_entry(&current, hardware_secret(&secret)?, label, credential)
+                    .await
+                    .map_err(local_password_error)
+            })
+            .await?
+    }
+
+    async fn unlock_hardware_entry(
+        &self,
+        provider_id: String,
+        entry: String,
+        secret_fd: OwnedFd,
+    ) -> Result<(), FdoError> {
+        let provider = self.hardware_provider(&provider_id)?;
+        let state = Arc::clone(&self.state);
+        let permit = credential_pipe_permit()?;
+        self.state
+            .run_on_tokio(async move {
+                let _permit = permit;
+                let secret =
+                    read_pipe_bytes(secret_fd, "hardware secret", PIPE_READ_TIMEOUT).await?;
+                provider
+                    .unlock_hardware_entry(&entry, hardware_secret(&secret)?)
+                    .await
+                    .map_err(local_password_error)?;
+                state
+                    .finish_local_unlock(&provider_id, &provider, false)
+                    .await
             })
             .await?
     }
@@ -947,6 +1106,29 @@ async fn read_pipe_password(
     name: &str,
     timeout: std::time::Duration,
 ) -> Result<zeroize::Zeroizing<String>, FdoError> {
+    let bytes = read_pipe_bytes(fd, name, timeout).await?;
+    let bytes = bytes.as_slice();
+    let bytes = bytes.strip_suffix(&[0]).unwrap_or(bytes);
+    let bytes = bytes.strip_suffix(b"\n").unwrap_or(bytes);
+    if bytes.is_empty() {
+        return Err(FdoError::Failed(format!("{name} password is empty")));
+    }
+    let password = std::str::from_utf8(bytes)
+        .map_err(|_| FdoError::Failed(format!("{name} password is not valid UTF-8")))?;
+    Ok(zeroize::Zeroizing::new(password.to_owned()))
+}
+
+fn hardware_secret(bytes: &[u8]) -> Result<&[u8; 32], FdoError> {
+    bytes
+        .try_into()
+        .map_err(|_| FdoError::InvalidArgs("expected 32-byte hardware secret".into()))
+}
+
+async fn read_pipe_bytes(
+    fd: OwnedFd,
+    name: &str,
+    timeout: std::time::Duration,
+) -> Result<zeroize::Zeroizing<Vec<u8>>, FdoError> {
     use std::io::Read as _;
 
     let read_error = |e| FdoError::Failed(format!("read from {name} pipe failed: {e}"));
@@ -954,7 +1136,7 @@ async fn read_pipe_password(
     // SAFETY: AsyncFd owns the file and its descriptor is stable until drop.
     let pipe = unsafe { tokio::io::unix::AsyncFd::register(file) }
         .map_err(|e| FdoError::Failed(format!("register {name} password pipe: {e}")))?;
-    let mut buf = zeroize::Zeroizing::new([0u8; MAX_PASSWORD_BYTES + 1]);
+    let mut buf = zeroize::Zeroizing::new(vec![0u8; MAX_PASSWORD_BYTES + 1]);
     let count = tokio::time::timeout(timeout, async {
         let mut used = 0;
         loop {
@@ -978,15 +1160,8 @@ async fn read_pipe_password(
     .await
     .map_err(|_| FdoError::Failed(format!("{name} password pipe read timed out")))??;
 
-    let bytes = &buf[..count];
-    let bytes = bytes.strip_suffix(&[0]).unwrap_or(bytes);
-    let bytes = bytes.strip_suffix(b"\n").unwrap_or(bytes);
-    if bytes.is_empty() {
-        return Err(FdoError::Failed(format!("{name} password is empty")));
-    }
-    let password = std::str::from_utf8(bytes)
-        .map_err(|_| FdoError::Failed(format!("{name} password is not valid UTF-8")))?;
-    Ok(zeroize::Zeroizing::new(password.to_owned()))
+    buf.truncate(count);
+    Ok(buf)
 }
 
 /// Create a `(read_fd, write_fd)` pipe used to signal cancellation.

@@ -201,6 +201,18 @@ EXAMPLES:
         /// Use local keys and fresh enrolled snapshots only. Skip online authentication.
         #[arg(long)]
         local_only: bool,
+        /// Prefer enrolled security keys, or unlock only the named provider.
+        #[arg(long, num_args = 0..=1, conflicts_with = "password_only", value_name = "PROVIDER")]
+        fido2: Option<Option<String>>,
+        /// Skip security-key discovery and use the ordinary password flow.
+        #[arg(long)]
+        password_only: bool,
+        /// Physical FIDO authenticator, e.g. /dev/hidraw3.
+        #[arg(long, requires = "fido2")]
+        device: Option<std::path::PathBuf>,
+        /// Select a wrapping entry when several security keys are enrolled.
+        #[arg(long, requires = "fido2")]
+        entry: Option<String>,
     },
 
     /// Activate rosec as the Secret Service provider
@@ -579,6 +591,9 @@ pub struct ProviderAddPasswordArgs {
     /// Enroll your Linux login password to unlock this provider’s offline cache
     #[arg(long)]
     pub login_password: bool,
+    /// Enroll a PIN-protected security key for this provider.
+    #[arg(long, conflicts_with = "login_password", num_args = 0..=1, value_name = "DEVICE")]
+    pub fido2: Option<Option<std::path::PathBuf>>,
 
     /// Human-readable label for the password entry
     #[arg(long)]
@@ -836,6 +851,9 @@ pub enum PasswordOperation {
         /// Enroll your Linux login password to unlock this provider’s offline cache
         #[arg(long)]
         login_password: bool,
+        /// Enroll a PIN-protected security key for this provider.
+        #[arg(long, conflicts_with = "login_password", num_args = 0..=1, value_name = "DEVICE")]
+        fido2: Option<Option<std::path::PathBuf>>,
         /// Human-readable label for the password entry
         #[arg(long)]
         label: Option<String>,

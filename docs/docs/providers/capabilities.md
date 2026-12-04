@@ -18,6 +18,8 @@ Each provider declares a set of capabilities — the optional pieces of function
 
 > **Note:** `Totp` is not currently assigned a single-letter display code and does not appear in the **CAPS** column of `rosec provider list`.
 
+For provider unlock with a physical USB security key, see [Unlock with a USB security key](./local#unlock-with-a-usb-security-key). The host supports enrollment for native vaults and eligible offline caches.
+
 ## Matrix
 
 |                | `local` | `bitwarden` | `bitwarden-sm` | `gnome-keyring` | `keepassxc-file` *(experimental)* | `protonpass` *(experimental)* |

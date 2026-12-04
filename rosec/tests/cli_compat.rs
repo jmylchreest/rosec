@@ -95,3 +95,41 @@ fn recovery_requires_explicit_acknowledgement() {
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&out.stderr).contains("--yes"));
 }
+
+#[test]
+fn hardware_device_override_requires_hardware_mode() {
+    for args in [
+        vec!["unlock", "--device", "/dev/hidraw3"],
+        vec!["unlock", "--entry", "id"],
+        vec!["unlock", "--fido2", "local", "--password-only"],
+        vec![
+            "provider",
+            "local",
+            "password",
+            "add",
+            "--fido2",
+            "/dev/hidraw3",
+            "--login-password",
+        ],
+    ] {
+        let out = cli(&args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+    }
+}
+
+#[test]
+fn hardware_commands_accept_automatic_device_selection() {
+    for args in [
+        vec!["unlock", "--fido2", "local"],
+        vec!["unlock", "--gui", "--fido2", "local"],
+        vec!["unlock", "--fido2"],
+        vec!["unlock", "--local-only", "--password-only"],
+        vec!["unlock", "--gui", "--password-only"],
+        vec![
+            "provider", "local", "password", "add", "--fido2", "--label", "backup",
+        ],
+    ] {
+        // The fixture has no bus or terminal, but argument parsing succeeds.
+        assert_eq!(cli(&args).status.code(), Some(1), "{args:?}");
+    }
+}

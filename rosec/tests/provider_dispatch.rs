@@ -42,6 +42,10 @@ impl Fixture {
         };
         (route.into(), vec![("entry".into(), "laptop".into())], false)
     }
+    fn hardware_entries_with_labels(&self, id: &str) -> Vec<(String, String, Vec<u8>, Vec<u8>)> {
+        assert_eq!(id, "work");
+        vec![("key-entry".into(), "Daily key".into(), vec![1], vec![0; 32])]
+    }
     fn list_passwords(&self, id: &str) -> Vec<(String, String)> {
         self.calls.lock().unwrap().push(format!("passwords:{id}"));
         vec![("entry".into(), "laptop".into())]
@@ -158,10 +162,24 @@ async fn both_spellings_dispatch_identically_and_scope_instance_operations() {
     assert_eq!(lines.len(), 3, "{listing}");
     assert_eq!(
         lines[1].split_whitespace().collect::<Vec<_>>(),
-        ["ENTRY", "ID", "LABEL"]
+        ["ENTRY", "ID", "TYPE", "LABEL"]
     );
     assert!(!listing.contains('\x1b'));
     assert_eq!(old.stderr, new.stderr);
+    let cache = run(&bus, &["provider", "work", "password", "list"]).await;
+    assert!(cache.status.success());
+    let listing = std::str::from_utf8(&cache.stdout).unwrap();
+    assert!(
+        listing
+            .lines()
+            .any(|line| line.contains("Linux login") && line.contains("laptop"))
+    );
+    assert!(
+        listing
+            .lines()
+            .any(|line| line.contains("Security key") && line.contains("Daily key"))
+    );
+
     for args in [
         &["provider", "work", "password", "add"][..],
         &["provider", "add-password", "work"][..],
