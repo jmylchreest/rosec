@@ -1864,16 +1864,33 @@ impl ServiceState {
             .is_some_and(|current| Arc::ptr_eq(&current, provider))
     }
 
+    pub(crate) async fn current_unlock_status(
+        &self,
+        provider: &Arc<dyn Provider>,
+    ) -> Result<rosec_core::ProviderStatus, FdoError> {
+        let status = provider.status().await;
+        if !self.provider_is_current(provider.id(), provider) {
+            return Err(FdoError::Failed(
+                "Provider was replaced during unlock".into(),
+            ));
+        }
+        status.map_err(|error| {
+            FdoError::Failed(format!(
+                "Could not verify unlock for '{}': {}",
+                provider.id(),
+                error.status_reason()
+            ))
+        })
+    }
+
     pub(crate) async fn finish_local_unlock(
         self: &Arc<Self>,
         id: &str,
         provider: &Arc<dyn Provider>,
         sync_after_restore: bool,
     ) -> Result<(), FdoError> {
-        if !self.provider_is_current(id, provider) {
-            return Err(FdoError::Failed(
-                "Provider was replaced during unlock".into(),
-            ));
+        if self.current_unlock_status(provider).await?.locked {
+            return Err(map_provider_error(ProviderError::Locked));
         }
         let cached_provider = provider.capabilities().contains(&Capability::LoginPassword);
         if cached_provider {
@@ -1887,25 +1904,18 @@ impl ServiceState {
         if let Err(error) = self.refresh_provider_inventory(provider).await {
             warn!(provider = id, %error, "post-unlock cache rebuild failed");
         }
-        if cached_provider {
-            if !self.provider_is_current(id, provider) {
-                return Err(FdoError::Failed(
-                    "Provider was replaced during unlock".into(),
-                ));
-            }
-            if provider.status().await.map_err(map_provider_error)?.locked {
-                self.clear_provider_unlocked(id);
-                return Err(map_provider_error(ProviderError::Locked));
-            }
-            if !sync_after_restore {
-                return Ok(());
-            }
+        if self.current_unlock_status(provider).await?.locked {
+            self.clear_provider_unlocked(id);
+            self.mark_provider_locked_in_cache(id);
+            return Err(map_provider_error(ProviderError::Locked));
+        }
+        if cached_provider && sync_after_restore {
             let state = Arc::clone(self);
             let id = id.to_owned();
             let provider = Arc::clone(provider);
             tokio::spawn(async move {
                 if state.provider_is_current(&id, &provider)
-                    && let Err(error) = state.try_sync_provider(&id).await
+                    && let Err(error) = state.try_sync_provider_instance(provider, false).await
                 {
                     debug!(provider = id, %error, "post-unlock sync unavailable");
                 }
@@ -2405,6 +2415,16 @@ impl ServiceState {
             .provider_by_id(provider_id)
             .ok_or_else(|| FdoError::Failed(format!("provider '{provider_id}' not found")))?;
 
+        self.try_sync_provider_instance(provider, check_remote)
+            .await
+    }
+
+    pub(crate) async fn try_sync_provider_instance(
+        self: &Arc<Self>,
+        provider: Arc<dyn Provider>,
+        check_remote: bool,
+    ) -> Result<bool, FdoError> {
+        let provider_id = provider.id();
         let sync_mtx = self.sync_mutex_for(provider_id);
 
         // Non-blocking: attempt to acquire the guard here, then move it into
@@ -3236,6 +3256,7 @@ mod tests {
 
     #[derive(Debug, Default)]
     struct MockSync {
+        status_fails: bool,
         file_local: bool,
         native: bool,
         auth_calls: AtomicUsize,
@@ -3336,6 +3357,17 @@ mod tests {
             self.lock().await
         }
 
+        // A visible fixture field lets tests drive the real targeted prompt over a socket pair.
+        fn password_field(&self) -> rosec_core::AuthField {
+            rosec_core::AuthField {
+                id: "password",
+                label: "Fixture input",
+                placeholder: "",
+                required: true,
+                kind: rosec_core::AuthFieldKind::Text,
+            }
+        }
+
         fn capabilities(&self) -> &'static [Capability] {
             self.caps
         }
@@ -3357,6 +3389,9 @@ mod tests {
         }
 
         async fn status(&self) -> Result<ProviderStatus, ProviderError> {
+            if self.sync.as_ref().is_some_and(|s| s.status_fails) {
+                return Err(ProviderError::Unavailable("private status payload".into()));
+            }
             Ok(ProviderStatus {
                 locked: self
                     .sync
@@ -3844,6 +3879,137 @@ mod tests {
         let (unlocked, locked) = state.search_items_partition(&HashMap::new()).unwrap();
         assert_eq!(unlocked, vec![state.item_path(provider.id(), "pam-item")]);
         assert!(locked.is_empty());
+    }
+
+    #[tokio::test]
+    async fn failed_status_does_not_block_unlocking_a_healthy_local_vault() {
+        use std::io::Write;
+        use std::os::fd::{AsRawFd, FromRawFd};
+
+        let broken = Arc::new(MockProvider {
+            sync: Some(Arc::new(MockSync {
+                status_fails: true,
+                ..Default::default()
+            })),
+            ..MockProvider::configured("broken", &[])
+        });
+        let control = Arc::new(MockSync {
+            native: true,
+            ..Default::default()
+        });
+        control.locked.store(true, Ordering::SeqCst);
+        *control.interactive_local_result.lock().unwrap() = Some(Ok(()));
+        let vault = Arc::new(MockProvider {
+            sync: Some(Arc::clone(&control)),
+            ..MockProvider::configured("vault", &[Capability::KeyWrapping])
+        });
+        let state = state_with(vec![broken, vault]).await;
+        let (master, slave) = crate::tty::tests::openpty_pair();
+        // SAFETY: openpty returns two new descriptors owned by this test.
+        let (mut master, slave) = unsafe {
+            (
+                std::fs::File::from_raw_fd(master),
+                std::fs::File::from_raw_fd(slave),
+            )
+        };
+        let sink = crate::unlock::CredentialSink::tty(slave.as_raw_fd(), None);
+        let results = tokio::select! {
+            result = crate::unlock::unlock_interactive(state, &sink, true) => result.unwrap(),
+            () = async {
+                for _ in 0..100 {
+                    writeln!(master, "entered").unwrap();
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            } => panic!("unlock did not finish")
+        };
+        assert_eq!(results.len(), 2);
+        let skipped = results.iter().find(|r| r.provider_id == "broken").unwrap();
+        assert!(!skipped.success);
+        assert_eq!(skipped.message, "Status unavailable: provider unavailable");
+        let healthy = results.iter().find(|r| r.provider_id == "vault").unwrap();
+        assert!(healthy.success);
+        assert_eq!(control.local_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(control.auth_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn local_unlock_cannot_publish_a_subsequently_locked_vault() {
+        let (provider, control) = MockProvider::syncable("vault");
+        let provider: Arc<dyn Provider> = provider;
+        let state = state_with(vec![Arc::clone(&provider)]).await;
+        control.locked.store(true, Ordering::SeqCst);
+        assert!(
+            state
+                .finish_local_unlock("vault", &provider, false)
+                .await
+                .is_err()
+        );
+        assert!(state.locks.provider_unlocked_at("vault").is_none());
+    }
+
+    #[tokio::test]
+    async fn interactive_and_targeted_unlock_report_post_auth_sync_outcome() {
+        use crate::unlock::{CredentialSink, auth_provider_via, unlock_entered_password};
+        use std::io::{Read, Write};
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::UnixStream;
+
+        for targeted in [false, true] {
+            for relocks in [false, true] {
+                let (provider, control) = MockProvider::syncable("work");
+                let provider: Arc<dyn Provider> = provider;
+                let state = state_with(vec![Arc::clone(&provider)]).await;
+                let (error, reason) = if relocks {
+                    (
+                        ProviderError::AuthFailed,
+                        "Replace the saved personal access token",
+                    )
+                } else {
+                    (
+                        ProviderError::Unavailable("private response".into()),
+                        "Sync quota exceeded",
+                    )
+                };
+                control
+                    .sync_results
+                    .lock()
+                    .unwrap()
+                    .push_back(Err(error.with_detail(reason)));
+                let (fd, mut terminal) = UnixStream::pair().unwrap();
+                let sink = CredentialSink::tty(fd.as_raw_fd(), None);
+                let message = if targeted {
+                    terminal.write_all(b"entered\n").unwrap();
+                    let result = auth_provider_via(state, &sink, "work", false).await;
+                    assert_eq!(result.is_err(), relocks);
+                    match result {
+                        Err(error) => error.to_string(),
+                        Ok(()) => {
+                            drop(fd);
+                            let mut output = String::new();
+                            terminal.read_to_string(&mut output).unwrap();
+                            output
+                        }
+                    }
+                } else {
+                    let results = unlock_entered_password(
+                        &state,
+                        &sink,
+                        vec![provider],
+                        "entered".to_string().into(),
+                        false,
+                    )
+                    .await
+                    .unwrap();
+                    assert_eq!(results[0].success, !relocks);
+                    results[0].message.clone()
+                };
+                assert!(message.contains(reason), "{message}");
+                if relocks {
+                    assert!(!message.contains("use the Fixture input"));
+                }
+                assert_eq!(control.locked.load(Ordering::SeqCst), relocks);
+            }
+        }
     }
 
     #[tokio::test]

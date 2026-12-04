@@ -177,24 +177,39 @@ fn field_to_json(f: &TtyField) -> serde_json::Value {
     })
 }
 
-/// Build the success message for a provider unlock, reflecting whether the
-/// provider is serving from its offline cache or connected online.
-async fn unlock_success_message(state: &ServiceState, provider_id: &str, suffix: &str) -> String {
-    let cached = if let Some(p) = state.provider_by_id(provider_id) {
-        p.status().await.map(|s| s.cached).unwrap_or(false)
-    } else {
-        false
-    };
-    match (cached, suffix.is_empty()) {
-        (true, true) => {
-            "unlocked (cached — server unreachable, check connectivity or tls_mode)".to_string()
-        }
-        (true, false) => format!(
-            "unlocked (cached, {suffix} — server unreachable, check connectivity or tls_mode)"
-        ),
-        (false, true) => "unlocked".to_string(),
-        (false, false) => format!("unlocked ({suffix})"),
+/// Sync the authenticated instance and check that it is still accessible before
+/// announcing success. Only the provider-scoped public diagnostic is printable.
+async fn finish_primary_unlock(
+    state: &Arc<ServiceState>,
+    provider: &Arc<dyn Provider>,
+) -> Result<Option<String>> {
+    let id = provider.id();
+    anyhow::ensure!(
+        state.provider_is_current(id, provider),
+        "Provider was replaced during unlock"
+    );
+    let sync_failed = provider.capabilities().contains(&Capability::Sync)
+        && state
+            .try_sync_provider_instance(Arc::clone(provider), false)
+            .await
+            .is_err();
+    let status = state.current_unlock_status(provider).await?;
+    let warning = state
+        .registry
+        .sync_diagnostic(provider)
+        .or_else(|| sync_failed.then(|| "sync failed".to_owned()));
+    if status.locked {
+        return Err(match warning {
+            Some(reason) => anyhow!("Provider '{id}' is locked after sync: {reason}"),
+            None => anyhow!("Provider '{id}' is locked after authentication"),
+        });
     }
+    Ok(match (status.cached, warning) {
+        (true, Some(reason)) => Some(format!("using cached data; sync warning: {reason}")),
+        (false, Some(reason)) => Some(format!("sync warning: {reason}")),
+        (true, None) => Some("using cached data".into()),
+        (false, None) => None,
+    })
 }
 
 /// Unlock all locked providers, prompting on `tty_fd`.
@@ -236,15 +251,27 @@ pub(crate) async fn unlock_interactive(
     // Distinct providers can answer independently. Retain configured order
     // for prompts and finish all probes even if one reports an error.
     let statuses = join_all(providers.iter().map(|provider| provider.status())).await;
+    let mut results = Vec::new();
     for (provider, status) in providers.into_iter().zip(statuses) {
-        let status = status.map_err(|e| anyhow!("status error for {}: {e}", provider.id()))?;
-        if status.locked {
-            locked.push(provider);
+        match status {
+            Ok(status) if status.locked => locked.push(provider),
+            Ok(_) => {}
+            Err(error) => {
+                let id = provider.id();
+                let message = format!("Status unavailable: {}", error.status_reason());
+                if matches!(sink, CredentialSink::Tty { .. }) {
+                    sink.notice(&format!("  {id}: {message}\n"));
+                }
+                results.push(UnlockResult {
+                    provider_id: id.to_owned(),
+                    success: false,
+                    message,
+                });
+            }
         }
     }
-
     if locked.is_empty() {
-        return Ok(Vec::new());
+        return Ok(results);
     }
 
     let title = format!(
@@ -265,7 +292,8 @@ pub(crate) async fn unlock_interactive(
         .prompt_field(&state, "Unlock password", "", "password")
         .await?;
     anyhow::ensure!(!password.is_empty(), "Unlock password must not be empty");
-    unlock_entered_password(&state, sink, locked, password, local_only).await
+    results.extend(unlock_entered_password(&state, sink, locked, password, local_only).await?);
+    Ok(results)
 }
 
 enum Attempt {
@@ -279,6 +307,19 @@ fn unlock_error(error: ProviderError) -> String {
     match error {
         ProviderError::Other(error) => crate::state::user_facing_hint(&error),
         error => error.to_string(),
+    }
+}
+
+fn primary_auth_error(provider: &dyn Provider, error: ProviderError) -> String {
+    if error.detail().is_none() && matches!(error.kind(), ProviderError::AuthFailed) {
+        format!(
+            "{}; use the {} for '{}'",
+            error,
+            provider.password_field().label,
+            provider.id()
+        )
+    } else {
+        unlock_error(error)
     }
 }
 
@@ -329,12 +370,7 @@ async fn try_entered_password(
         return match result {
             Ok(()) if native => Attempt::Local("unlocked with local vault key"),
             Ok(()) => Attempt::Local("unlocked with local provider password"),
-            Err(error) => Attempt::Skipped(format!(
-                "{}; use the {} for '{}'",
-                unlock_error(error),
-                provider.password_field().label,
-                provider.id()
-            )),
+            Err(error) => Attempt::Skipped(primary_auth_error(provider.as_ref(), error)),
         };
     }
     if local_only {
@@ -425,24 +461,18 @@ pub(crate) async fn unlock_entered_password(
                         .await
                         .map(|_| ())
                     }
-                    Err(error) => Err(anyhow!(unlock_error(error))),
+                    Err(error) => Err(anyhow!(primary_auth_error(provider.as_ref(), error))),
                 };
                 match authenticated {
-                    Ok(()) if !state.provider_is_current(id, &provider) => {
-                        Err(anyhow!("Provider was replaced during unlock"))
-                    }
                     Ok(()) => {
-                        if let Err(error) = state.try_sync_provider(id).await {
-                            debug!(provider = %id, %error, "post-unlock sync failed");
-                        }
-                        Ok(unlock_success_message(state, id, "provider password").await)
+                        finish_primary_unlock(state, &provider)
+                            .await
+                            .map(|notice| match notice {
+                                Some(notice) => format!("unlocked (provider password, {notice})"),
+                                None => "unlocked (provider password)".into(),
+                            })
                     }
-                    Err(error) => Err(anyhow!(
-                        "{error}; use the {} for '{}' with `rosec provider {} unlock`",
-                        provider.password_field().label,
-                        id,
-                        id
-                    )),
+                    Err(error) => Err(anyhow!("{error}; see `rosec provider {id} unlock`")),
                 }
             }
         };
@@ -503,11 +533,8 @@ pub async fn auth_provider_via(
         .ok_or_else(|| anyhow!("provider '{provider_id}' not found"))?;
     let (password, _) =
         auth_provider_with_tty_inner(&state, sink, &provider, None, force, None).await?;
-    // auth_provider (called by auth_provider_with_tty_inner) already
-    // called mark_provider_unlocked + touch_activity.
-    // Sync immediately so on_sync_succeeded callbacks fire (e.g. SSH rebuild).
-    if let Err(e) = state.try_sync_provider(provider_id).await {
-        debug!(provider = %provider_id, "post-unlock sync failed: {e}");
+    if let Some(notice) = finish_primary_unlock(&state, &provider).await? {
+        sink.notice(&format!("  {provider_id}: {notice}\n"));
     }
     // Opportunistically try the same password against other locked providers.
     // Spawn as a detached task so the caller returns immediately — the sweep

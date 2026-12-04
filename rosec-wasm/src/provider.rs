@@ -518,7 +518,8 @@ impl WasmProvider {
             .await?;
 
         if !resp.ok {
-            let error = self.guest_error(resp.error, resp.error_kind);
+            let error =
+                map_unlock_guest_error(self.user_facing_errors, resp.error, resp.error_kind);
             // Once the wrapper opens, a guest rejection is a restore error rather
             // than evidence that primary authentication should receive the password.
             if version.is_some()
@@ -1384,7 +1385,11 @@ impl WasmProvider {
             dispatch.await??
         };
         if !response.ok {
-            let error = self.guest_error(response.error, response.error_kind);
+            let error = map_unlock_guest_error(
+                self.user_facing_errors,
+                response.error,
+                response.error_kind,
+            );
             if let Some(salt) = existing_salt
                 && matches!(error.kind(), ProviderError::Unavailable(_))
             {
@@ -1465,7 +1470,7 @@ impl WasmProvider {
                 Some(ErrorKind::TwoFactorRequired) => {
                     map_guest_2fa_error(response.two_factor_methods)
                 }
-                kind => self.guest_error(response.error, kind),
+                kind => map_unlock_guest_error(self.user_facing_errors, response.error, kind),
             });
         }
         if let UnlockInput::WithRegistration {
@@ -2698,6 +2703,15 @@ pub(crate) fn call_guest_json_no_input<O: DeserializeOwned>(
     dispatch_and_deserialize(plugin, func, &[])
 }
 
+/// Interactive unlock and restore can surface errors directly to the caller.
+fn map_unlock_guest_error(
+    public: bool,
+    message: Option<String>,
+    kind: Option<ErrorKind>,
+) -> ProviderError {
+    map_public_guest_error(if public { message } else { None }, kind)
+}
+
 /// Attach reviewed text only when the guest supplied a classification.
 fn map_public_guest_error(message: Option<String>, kind: Option<ErrorKind>) -> ProviderError {
     // Without a category, `error` remains a legacy/internal exception.
@@ -3140,6 +3154,25 @@ mod tests {
         // Fallback path produces empty methods — caller should have
         // used map_guest_2fa_error() instead.
         assert!(methods.is_empty());
+    }
+
+    #[test]
+    fn unlock_and_restore_hide_unmarked_guest_error_text() {
+        let private = "private guest response";
+        for kind in [
+            Some(ErrorKind::InvalidInput),
+            Some(ErrorKind::Unavailable),
+            Some(ErrorKind::Other),
+            None,
+        ] {
+            let error = map_unlock_guest_error(false, Some(private.to_owned()), kind);
+            assert!(!error.to_string().contains(private));
+            assert!(error.detail().is_none());
+        }
+        let public = "The saved snapshot is incompatible";
+        let error =
+            map_unlock_guest_error(true, Some(public.to_owned()), Some(ErrorKind::InvalidInput));
+        assert_eq!(error.to_string(), public);
     }
 
     #[test]

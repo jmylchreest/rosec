@@ -3,7 +3,7 @@
 
 use anyhow::Result;
 
-use crate::{ProviderEntry, conn, open_tty_owned_fd};
+use crate::{conn, open_tty_owned_fd, provider_status_entries};
 
 pub async fn run(gui: bool, local_only: bool) -> Result<()> {
     let conn = conn().await?;
@@ -16,16 +16,18 @@ pub async fn run(gui: bool, local_only: bool) -> Result<()> {
     )
     .await?;
 
-    let providers: Vec<ProviderEntry> = proxy.call("ProviderList", &()).await?;
+    let providers = provider_status_entries(&proxy).await?;
 
     if providers.is_empty() {
         println!("No providers configured. Run `rosec provider add <kind>` to add one.");
         return Ok(());
     }
 
-    let any_locked = providers.iter().any(|(_, _, _, locked, ..)| *locked);
+    let any_locked = providers
+        .iter()
+        .any(|((_, _, _, locked, ..), _, _)| *locked);
     if !any_locked {
-        for (id, ..) in &providers {
+        for ((id, ..), _, _) in &providers {
             println!("  {id}: already unlocked");
         }
         return Ok(());

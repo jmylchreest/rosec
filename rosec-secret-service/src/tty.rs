@@ -247,12 +247,12 @@ pub async fn collect_tty_on_fd(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// Allocate a pty pair.  `read_hidden` drives `tcgetattr`/`tcsetattr` on the
     /// fd, which fail with ENOTTY on a pipe — only a real terminal will do.
-    fn openpty_pair() -> (RawFd, RawFd) {
+    pub(crate) fn openpty_pair() -> (RawFd, RawFd) {
         let mut master: RawFd = -1;
         let mut slave: RawFd = -1;
         let rc = unsafe {
