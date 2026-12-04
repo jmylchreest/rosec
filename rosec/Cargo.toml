@@ -26,3 +26,4 @@ wildmatch = { workspace = true }
 futures-util = { workspace = true }
 clap = { workspace = true }
 rpassword = { workspace = true }
+comfy-table = { version = "7.2.2", default-features = false }

@@ -153,6 +153,14 @@ async fn both_spellings_dispatch_identically_and_scope_instance_operations() {
     assert!(old.status.success());
     assert_eq!(old.status.code(), new.status.code());
     assert_eq!(old.stdout, new.stdout);
+    let listing = std::str::from_utf8(&new.stdout).unwrap();
+    let lines: Vec<_> = listing.lines().collect();
+    assert_eq!(lines.len(), 3, "{listing}");
+    assert_eq!(
+        lines[1].split_whitespace().collect::<Vec<_>>(),
+        ["ENTRY", "ID", "LABEL"]
+    );
+    assert!(!listing.contains('\x1b'));
     assert_eq!(old.stderr, new.stderr);
     for args in [
         &["provider", "work", "password", "add"][..],

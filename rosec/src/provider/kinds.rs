@@ -18,15 +18,19 @@ pub fn run() -> anyhow::Result<()> {
         println!("  {kind}");
         if !required.is_empty() {
             println!("    Required:");
-            for (key, desc) in required {
-                println!("      {key:<20}  {desc}");
-            }
+            crate::table::print(
+                "      ",
+                &[],
+                required.iter().map(|&(key, desc)| [key, desc]),
+            );
         }
         if !optional.is_empty() {
             println!("    Optional:");
-            for (key, desc) in optional {
-                println!("      {key:<20}  {desc}");
-            }
+            crate::table::print(
+                "      ",
+                &[],
+                optional.iter().map(|&(key, desc)| [key, desc]),
+            );
         }
         println!();
     }
@@ -49,15 +53,27 @@ pub fn run() -> anyhow::Result<()> {
         println!("    {}", plugin.manifest.description);
         if !plugin.manifest.required_options.is_empty() {
             println!("    Required:");
-            for opt in &plugin.manifest.required_options {
-                println!("      {:<20}  {}", opt.key, opt.description);
-            }
+            crate::table::print(
+                "      ",
+                &[],
+                plugin
+                    .manifest
+                    .required_options
+                    .iter()
+                    .map(|opt| [&opt.key, &opt.description]),
+            );
         }
         if !plugin.manifest.optional_options.is_empty() {
             println!("    Optional:");
-            for opt in &plugin.manifest.optional_options {
-                println!("      {:<20}  {}", opt.key, opt.description);
-            }
+            crate::table::print(
+                "      ",
+                &[],
+                plugin
+                    .manifest
+                    .optional_options
+                    .iter()
+                    .map(|opt| [&opt.key, &opt.description]),
+            );
         }
         println!();
     }
