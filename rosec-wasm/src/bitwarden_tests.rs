@@ -768,7 +768,7 @@ fn bitwarden_sync_remote_logout_fences_restore_before_waiting_for_cache() {
             provider
                 .slot_owner()
                 .unwrap()
-                .finish_session_check(interrupted)
+                .finish_session_check(interrupted, true)
                 .unwrap();
             let restarted = fixture_provider(&server, true);
             assert!(restarted.login_password_slot().unwrap().is_some());
