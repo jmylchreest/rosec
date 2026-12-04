@@ -697,6 +697,9 @@ pub enum ProviderError {
     NotSupported,
     #[error("provider unavailable: {0}")]
     Unavailable(String),
+    /// An authenticated snapshot exceeded the configured maximum age.
+    #[error("provider unavailable: offline cache expired ({age_days} days old, max {max_days})")]
+    OfflineCacheExpired { age_days: u64, max_days: u64 },
     /// An item with the same attributes already exists (for create with replace=false).
     #[error("item already exists")]
     AlreadyExists,
@@ -794,6 +797,7 @@ impl ProviderError {
             Self::NotFound => "item not found",
             Self::NotSupported => "not supported",
             Self::Unavailable(_) => "provider unavailable",
+            Self::OfflineCacheExpired { .. } => "offline cache expired",
             Self::AlreadyExists => "item already exists",
             Self::InvalidInput(_) => "invalid input",
             Self::RegistrationRequired => "registration required",
@@ -1424,6 +1428,11 @@ pub trait Provider: Send + Sync {
 
     fn login_password_slot(&self) -> Result<Option<(String, String)>, ProviderError> {
         Err(ProviderError::NotSupported)
+    }
+
+    /// Whether the host enforces a local-only primary password unlock.
+    fn primary_unlock_is_local(&self) -> bool {
+        false
     }
 
     /// Presence is advisory. Restore checks integrity and freshness under the cache key.

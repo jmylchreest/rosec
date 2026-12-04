@@ -16,6 +16,7 @@ pub mod secrets;
 
 // Flat re-exports so callers can use short names.
 pub use items::RosecItems;
+pub(crate) use management::supports_native_local_password;
 pub use management::{
     AuthFieldInfo, DaemonStatus, PasswordEntry, ProviderListEntry, RosecManagement,
 };

@@ -297,12 +297,11 @@ fn read_store_file_at(
 ) -> Result<Option<CacheContents>, ProviderError> {
     let path = store_file_path(provider_id, kind)?;
 
-    if !path.exists() {
-        return Ok(None);
-    }
-
-    let file = std::fs::File::open(&path)
-        .map_err(|_| ProviderError::Unavailable("Cannot read cache file".into()))?;
+    let file = match std::fs::File::open(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(ProviderError::Unavailable("Cannot read cache file".into())),
+    };
     let mut raw = Vec::new();
     file.take((kind.max_bytes() + 1) as u64)
         .read_to_end(&mut raw)
@@ -369,9 +368,10 @@ fn read_store_file_at(
             max_days = max_days,
             "offline cache expired"
         );
-        return Err(ProviderError::Unavailable(format!(
-            "offline cache expired ({days} days old, max {max_days})"
-        )));
+        return Err(ProviderError::OfflineCacheExpired {
+            age_days: days,
+            max_days,
+        });
     }
 
     let mut buf = Zeroizing::new(ciphertext.to_vec());
@@ -697,9 +697,7 @@ pub(crate) mod tests {
             let now = boundary + tick;
             let error =
                 read_store_file_at("prov", &key, DEFAULT_MAX_CACHE_AGE, kind, now).unwrap_err();
-            assert!(
-                matches!(error, ProviderError::Unavailable(reason) if reason.contains("offline cache expired"))
-            );
+            assert!(matches!(error, ProviderError::OfflineCacheExpired { .. }));
             assert!(
                 read_store_file_at("prov", &key, Duration::ZERO, kind, now)
                     .unwrap()

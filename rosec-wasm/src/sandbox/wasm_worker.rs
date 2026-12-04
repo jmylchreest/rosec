@@ -978,6 +978,31 @@ mod tests {
     }
 
     #[test]
+    fn local_primary_unlock_requires_effective_network_isolation() {
+        use rosec_core::Provider;
+
+        let cfg = config();
+        let provider = crate::WasmProvider::new(cfg.clone()).unwrap();
+        assert!(provider.primary_unlock_is_local());
+
+        let mut with_network = cfg;
+        with_network.id = "local".into();
+        with_network.allowed_hosts = vec!["example.test".into()];
+        assert!(
+            !crate::WasmProvider::new(with_network)
+                .unwrap()
+                .primary_unlock_is_local()
+        );
+
+        let with_probe = cache_fixture_config(true);
+        assert!(
+            !crate::WasmProvider::new(with_probe)
+                .unwrap()
+                .primary_unlock_is_local()
+        );
+    }
+
+    #[test]
     fn unchanged_sync_renews_vault_cache_only_on_success() {
         use crate::cache::{self, StoreKind};
         use rosec_core::{Provider, UnlockInput};

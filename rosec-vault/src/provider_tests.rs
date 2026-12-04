@@ -12,6 +12,26 @@ fn create_test_provider() -> (LocalVault, NamedTempFile) {
 }
 
 #[tokio::test]
+async fn local_key_unlock_requires_an_existing_vault() {
+    let (provider, temp) = create_test_provider();
+    let password = Zeroizing::new("test-password".to_owned());
+    assert!(
+        provider
+            .unlock_with_login_password(password.clone())
+            .await
+            .is_err()
+    );
+    assert!(!temp.path().exists());
+    provider
+        .unlock(UnlockInput::Password(password.clone()))
+        .await
+        .unwrap();
+    provider.lock().await.unwrap();
+    provider.unlock_with_login_password(password).await.unwrap();
+    assert!(!provider.status().await.unwrap().locked);
+}
+
+#[tokio::test]
 async fn unlock_creates_vault_if_not_exists() {
     let temp = NamedTempFile::new().unwrap();
     std::fs::remove_file(temp.path()).unwrap();

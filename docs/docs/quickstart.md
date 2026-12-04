@@ -18,9 +18,14 @@ rosec provider add local
 
 ```bash
 rosec unlock
-# Master Password [Enter your master password]: ******
-#   local: unlocked
+# Unlock password: ******
+#   local: unlocked with local vault key
 ```
+
+For an enrolled provider, enter your Linux login password to open its fresh
+local snapshot. By default, providers without a matching local key may also
+use the entered password for online authentication. To limit this command to
+local methods, use `rosec unlock --local-only`. Add `--gui` for a graphical prompt.
 
 ## 3. Add an item
 

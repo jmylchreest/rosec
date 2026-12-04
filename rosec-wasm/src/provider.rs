@@ -481,8 +481,21 @@ impl WasmProvider {
                 self.cache_id(),
                 cache_key,
                 self.config.cache.max_age(),
-            )?
-            .ok_or_else(|| ProviderError::Unavailable("no offline cache available".into()))?;
+            )
+            .map_err(|error| match error {
+                // A verified password wrapper already authenticated the entered password.
+                ProviderError::AuthFailed if version.is_some() => {
+                    ProviderError::Unavailable("Offline snapshot integrity check failed".into())
+                }
+                other => other,
+            })?
+            .ok_or_else(|| {
+                if version.is_some() {
+                    ProviderError::NotFound
+                } else {
+                    ProviderError::Unavailable("no offline cache available".into())
+                }
+            })?;
             let blob = std::str::from_utf8(plaintext.as_slice()).map_err(|e| {
                 ProviderError::Other(anyhow::anyhow!("cache blob is not valid UTF-8: {e}"))
             })?;
@@ -505,7 +518,24 @@ impl WasmProvider {
             .await?;
 
         if !resp.ok {
-            return Err(self.guest_error(resp.error, resp.error_kind));
+            let error =
+                map_unlock_guest_error(self.user_facing_errors, resp.error, resp.error_kind);
+            // Once the wrapper opens, a guest rejection is a restore error rather
+            // than evidence that primary authentication should receive the password.
+            if version.is_some()
+                && matches!(
+                    error.kind(),
+                    ProviderError::AuthFailed | ProviderError::NotFound
+                )
+            {
+                let rejected =
+                    ProviderError::Unavailable("The provider rejected its local snapshot".into());
+                return Err(match error.detail() {
+                    Some(message) => rejected.with_detail(message),
+                    None => rejected,
+                });
+            }
+            return Err(error);
         }
 
         let mut cache_key = self.cache_key.lock().unwrap_or_else(|e| e.into_inner());
@@ -978,7 +1008,7 @@ impl WasmProvider {
             .unwrap_or_else(|e| e.into_inner())
             .is_some()
         {
-            return Err(ProviderError::AuthFailed);
+            return Err(ProviderError::Locked);
         }
         crate::cache::login_slot::require_confirmed_slot(self.storage_id())?;
         self.slot_owner()?.require_active(tag)
@@ -1355,7 +1385,11 @@ impl WasmProvider {
             dispatch.await??
         };
         if !response.ok {
-            let error = self.guest_error(response.error, response.error_kind);
+            let error = map_unlock_guest_error(
+                self.user_facing_errors,
+                response.error,
+                response.error_kind,
+            );
             if let Some(salt) = existing_salt
                 && matches!(error.kind(), ProviderError::Unavailable(_))
             {
@@ -1436,7 +1470,7 @@ impl WasmProvider {
                 Some(ErrorKind::TwoFactorRequired) => {
                     map_guest_2fa_error(response.two_factor_methods)
                 }
-                kind => self.guest_error(response.error, kind),
+                kind => map_unlock_guest_error(self.user_facing_errors, response.error, kind),
             });
         }
         if let UnlockInput::WithRegistration {
@@ -1622,6 +1656,12 @@ impl Provider for WasmProvider {
             return Err(ProviderError::Locked);
         }
         Ok(self.read_login_slot()?.map(|slot| (slot.id, slot.label)))
+    }
+
+    fn primary_unlock_is_local(&self) -> bool {
+        self.config.allowed_hosts.is_empty()
+            && self.readiness_probes.is_empty()
+            && !self.capabilities.contains(&Capability::Notifications)
     }
 
     fn has_login_password_snapshot(&self) -> bool {
@@ -2663,6 +2703,15 @@ pub(crate) fn call_guest_json_no_input<O: DeserializeOwned>(
     dispatch_and_deserialize(plugin, func, &[])
 }
 
+/// Interactive unlock and restore can surface errors directly to the caller.
+fn map_unlock_guest_error(
+    public: bool,
+    message: Option<String>,
+    kind: Option<ErrorKind>,
+) -> ProviderError {
+    map_public_guest_error(if public { message } else { None }, kind)
+}
+
 /// Attach reviewed text only when the guest supplied a classification.
 fn map_public_guest_error(message: Option<String>, kind: Option<ErrorKind>) -> ProviderError {
     // Without a category, `error` remains a legacy/internal exception.
@@ -3105,6 +3154,25 @@ mod tests {
         // Fallback path produces empty methods — caller should have
         // used map_guest_2fa_error() instead.
         assert!(methods.is_empty());
+    }
+
+    #[test]
+    fn unlock_and_restore_hide_unmarked_guest_error_text() {
+        let private = "private guest response";
+        for kind in [
+            Some(ErrorKind::InvalidInput),
+            Some(ErrorKind::Unavailable),
+            Some(ErrorKind::Other),
+            None,
+        ] {
+            let error = map_unlock_guest_error(false, Some(private.to_owned()), kind);
+            assert!(!error.to_string().contains(private));
+            assert!(error.detail().is_none());
+        }
+        let public = "The saved snapshot is incompatible";
+        let error =
+            map_unlock_guest_error(true, Some(public.to_owned()), Some(ErrorKind::InvalidInput));
+        assert_eq!(error.to_string(), public);
     }
 
     #[test]

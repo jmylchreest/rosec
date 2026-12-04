@@ -12,8 +12,7 @@ use zbus::message::Header;
 use super::log_dbus_caller;
 use crate::state::{ServiceState, require_capability};
 use crate::unlock::{
-    CredentialSink, auth_provider_with_tty, configure_login_password_with_tty, unlock_all,
-    unlock_with_tty,
+    CredentialSink, auth_provider_with_tty, configure_login_password_with_tty, unlock_interactive,
 };
 
 pub struct RosecManagement {
@@ -23,6 +22,103 @@ pub struct RosecManagement {
 impl RosecManagement {
     pub fn new(state: Arc<ServiceState>) -> Self {
         Self { state }
+    }
+
+    async fn tty_unlock(
+        &self,
+        tty_fd: OwnedFd,
+        header: Header<'_>,
+        local_only: bool,
+    ) -> Result<Vec<UnlockResultEntry>, FdoError> {
+        // Duplicate the tty fd so it survives the move into the Tokio task.
+        use std::os::unix::io::AsRawFd as _;
+        let raw: libc::c_int = unsafe { libc::dup(tty_fd.as_raw_fd()) };
+        if raw < 0 {
+            return Err(FdoError::Failed(format!(
+                "dup(tty_fd) failed: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+
+        // Create a cancellation pipe.  The read end is passed into the auth
+        // task; closing the write end from this side triggers poll() in
+        // read_hidden() to return POLLHUP and abort the blocking read.
+        let (cancel_r, cancel_w) = make_cancel_pipe()?;
+
+        let state = Arc::clone(&self.state);
+        let handle = self.state.spawn_on_tokio(async move {
+            let sink = CredentialSink::tty(raw, Some(cancel_r));
+            let res = unlock_interactive(state, &sink, local_only).await;
+            // Close our dup'd fds after the unlock completes (whether success
+            // or failure) so no fd leaks occur.
+            unsafe {
+                libc::close(raw);
+                libc::close(cancel_r);
+            }
+            res
+        });
+
+        // Race the auth task against peer-disconnect.  If the caller exits
+        // before the task finishes, signal the cancel pipe and abort the task
+        // so its spawn_blocking thread unblocks via poll().
+        let conn = self.state.conn();
+        let result = wait_for_task_or_peer_exit(
+            handle,
+            cancel_w,
+            header.sender().map(|s| s.as_str().to_string()),
+            &conn,
+        )
+        .await;
+
+        match result {
+            Ok(Ok(results)) => Ok(results
+                .into_iter()
+                .map(|r| UnlockResultEntry {
+                    provider_id: r.provider_id,
+                    success: r.success,
+                    message: r.message,
+                })
+                .collect()),
+            Ok(Err(e)) => Err(FdoError::Failed(format!("unlock_with_tty error: {e}"))),
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn prompt_unlock(
+        &self,
+        header: Header<'_>,
+        local_only: bool,
+    ) -> Result<Vec<UnlockResultEntry>, FdoError> {
+        // Anything on the session bus can call this, and a dialog carries no
+        // evidence of who asked for it — so name the caller on every prompt.
+        let caller = crate::prompt::resolve_caller_info(&header, &self.state.conn()).await;
+
+        // One path for the whole walk, so CancelPrompt works as it does for
+        // the spec Prompt flow.
+        let prompt_path = self.state.allocate_prompt("");
+        let state = Arc::clone(&self.state);
+        let path_for_task = prompt_path.clone();
+        let handle = self.state.spawn_on_tokio(async move {
+            let sink = CredentialSink::prompt(path_for_task, caller);
+            unlock_interactive(state, &sink, local_only).await
+        });
+
+        let result = handle
+            .await
+            .map_err(|e| FdoError::Failed(format!("unlock task panicked: {e}")))?;
+        self.state.finish_prompt(&prompt_path);
+
+        match result {
+            Ok(results) => Ok(results
+                .into_iter()
+                .map(|r| UnlockResultEntry {
+                    provider_id: r.provider_id,
+                    success: r.success,
+                    message: r.message,
+                })
+                .collect()),
+            Err(e) => Err(FdoError::Failed(format!("unlock_with_prompt error: {e}"))),
+        }
     }
 
     async fn provider_status_entries(
@@ -309,57 +405,17 @@ impl RosecManagement {
     ) -> Result<Vec<UnlockResultEntry>, FdoError> {
         log_dbus_caller("management", "UnlockWithTty", &header);
 
-        // Duplicate the tty fd so it survives the move into the Tokio task.
-        use std::os::unix::io::AsRawFd as _;
-        let raw: libc::c_int = unsafe { libc::dup(tty_fd.as_raw_fd()) };
-        if raw < 0 {
-            return Err(FdoError::Failed(format!(
-                "dup(tty_fd) failed: {}",
-                std::io::Error::last_os_error()
-            )));
-        }
+        self.tty_unlock(tty_fd, header, false).await
+    }
 
-        // Create a cancellation pipe.  The read end is passed into the auth
-        // task; closing the write end from this side triggers poll() in
-        // read_hidden() to return POLLHUP and abort the blocking read.
-        let (cancel_r, cancel_w) = make_cancel_pipe()?;
-
-        let state = Arc::clone(&self.state);
-        let handle = self.state.spawn_on_tokio(async move {
-            let res = unlock_with_tty(state, raw, Some(cancel_r)).await;
-            // Close our dup'd fds after the unlock completes (whether success
-            // or failure) so no fd leaks occur.
-            unsafe {
-                libc::close(raw);
-                libc::close(cancel_r);
-            }
-            res
-        });
-
-        // Race the auth task against peer-disconnect.  If the caller exits
-        // before the task finishes, signal the cancel pipe and abort the task
-        // so its spawn_blocking thread unblocks via poll().
-        let conn = self.state.conn();
-        let result = wait_for_task_or_peer_exit(
-            handle,
-            cancel_w,
-            header.sender().map(|s| s.as_str().to_string()),
-            &conn,
-        )
-        .await;
-
-        match result {
-            Ok(Ok(results)) => Ok(results
-                .into_iter()
-                .map(|r| UnlockResultEntry {
-                    provider_id: r.provider_id,
-                    success: r.success,
-                    message: r.message,
-                })
-                .collect()),
-            Ok(Err(e)) => Err(FdoError::Failed(format!("unlock_with_tty error: {e}"))),
-            Err(e) => Err(e),
-        }
+    /// Use only local keys and fresh enrolled snapshots.
+    async fn unlock_local_with_tty(
+        &self,
+        tty_fd: OwnedFd,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<Vec<UnlockResultEntry>, FdoError> {
+        log_dbus_caller("management", "UnlockLocalWithTty", &header);
+        self.tty_unlock(tty_fd, header, true).await
     }
 
     /// Unlock every locked provider, prompting in `rosec-prompt` dialogs.
@@ -372,36 +428,16 @@ impl RosecManagement {
     ) -> Result<Vec<UnlockResultEntry>, FdoError> {
         log_dbus_caller("management", "UnlockWithPrompt", &header);
 
-        // Anything on the session bus can call this, and a dialog carries no
-        // evidence of who asked for it — so name the caller on every prompt.
-        let caller = crate::prompt::resolve_caller_info(&header, &self.state.conn()).await;
+        self.prompt_unlock(header, false).await
+    }
 
-        // One path for the whole walk, so CancelPrompt works as it does for
-        // the spec Prompt flow.
-        let prompt_path = self.state.allocate_prompt("");
-        let state = Arc::clone(&self.state);
-        let path_for_task = prompt_path.clone();
-        let handle = self.state.spawn_on_tokio(async move {
-            let sink = CredentialSink::prompt(path_for_task, caller);
-            unlock_all(state, &sink).await
-        });
-
-        let result = handle
-            .await
-            .map_err(|e| FdoError::Failed(format!("unlock task panicked: {e}")))?;
-        self.state.finish_prompt(&prompt_path);
-
-        match result {
-            Ok(results) => Ok(results
-                .into_iter()
-                .map(|r| UnlockResultEntry {
-                    provider_id: r.provider_id,
-                    success: r.success,
-                    message: r.message,
-                })
-                .collect()),
-            Err(e) => Err(FdoError::Failed(format!("unlock_with_prompt error: {e}"))),
-        }
+    /// Render the local-only unlock prompt graphically.
+    async fn unlock_local_with_prompt(
+        &self,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<Vec<UnlockResultEntry>, FdoError> {
+        log_dbus_caller("management", "UnlockLocalWithPrompt", &header);
+        self.prompt_unlock(header, true).await
     }
 
     /// Authenticate a specific provider using credentials prompted on the caller's TTY.
@@ -615,7 +651,9 @@ impl RosecManagement {
                     provider.unlock_with_login_password(password).await
                 }
                 .map_err(local_password_error)?;
-                state.finish_local_unlock(&provider_id, &provider).await?;
+                state
+                    .finish_local_unlock(&provider_id, &provider, true)
+                    .await?;
                 Ok(true)
             })
             .await?
@@ -858,7 +896,7 @@ impl RosecManagement {
     }
 }
 
-fn supports_native_local_password(provider: &dyn rosec_core::Provider) -> bool {
+pub(crate) fn supports_native_local_password(provider: &dyn rosec_core::Provider) -> bool {
     provider.kind() == "local"
         && provider
             .capabilities()

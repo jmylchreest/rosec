@@ -264,3 +264,16 @@ wait_locked false cached
 provider_status cached | jq -e '.cached' >/dev/null
 [[ $(read_cached_secret) == fixture-secret ]]
 echo 'PASS: CLI-enrolled Linux password unlocked the persisted cache and recovered the fixture secret offline'
+
+# The same enrolled Linux password works from a terminal while upstream is down.
+for mode in default local-only; do
+    as_user /opt/rosec/bin/rosec lock
+    wait_locked true cached
+    args=(unlock)
+    if [[ $mode == local-only ]]; then args+=(--local-only); fi
+    as_user timeout 45 python3 /tmp/cli_enrollment.py "${args[@]}"
+    wait_locked false cached
+    provider_status cached | jq -e '.cached' >/dev/null
+    [[ $(read_cached_secret) == fixture-secret ]]
+done
+echo 'PASS: interactive and local-only unlock reopened the enrolled cache offline'
