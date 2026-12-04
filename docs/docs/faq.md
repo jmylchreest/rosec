@@ -22,7 +22,7 @@ Several distros ship XDG autostart entries that launch gnome-keyring before user
 
 ## How is the master password stored?
 
-It isn't. The local vault derives an AES-256 key from the password via PBKDF2-SHA256 with a per-vault salt; only the wrapped key (and an HMAC) lives on disk. Unlocking re-derives the key in memory; locking zeroes it. The same password can wrap multiple key slots (the basis of the PAM-unlock flow) but the password itself never hits the filesystem.
+It isn't. New vaults derive wrapping keys with Argon2id and use AES-256-GCM for key wrapping and vault data encryption. Existing v2/v3 vaults remain readable in their original format; moving them to v4 is an explicit migration, not something a normal write triggers. Existing PBKDF2/CBC password slots continue to work until rotated. The same password can wrap multiple key slots (the basis of the PAM-unlock flow), but the password itself never hits the filesystem.
 
 For WASM providers, the password is held in the guest's WASM linear memory between `unlock()` and `lock()` so file-watch hot-reload can re-decrypt without re-prompting; the WASM sandbox is process-isolated and the entire `AuthState` is zeroized on `lock`.
 

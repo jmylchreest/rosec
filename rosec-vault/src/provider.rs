@@ -17,6 +17,7 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::{
+    crypto::{MAX_ARGON2_MEMORY_KIB, MAX_ARGON2_PARALLELISM, MAX_ARGON2_TIME_COST},
     format,
     storage::{self, write_secret_file},
 };
@@ -24,9 +25,19 @@ use crate::{
 const MAX_WRAPPING_ENTRIES: usize = 32;
 const MAX_ENTRY_KDF_ITERATIONS: u32 = 2_000_000;
 const MAX_TOTAL_KDF_ITERATIONS: u64 = 8_000_000;
+/// Total Argon2 effort across password slots, in KiB × passes × lanes. Memory
+/// is part of the cost so a vault cannot force a larger allocation per slot by
+/// using few, slow passes.
+const MAX_TOTAL_ARGON2_WORK: u64 = 2_097_152;
 static VAULT_LOADS: Semaphore = Semaphore::const_new(4);
 
-type LoadedVault = (VaultData, Zeroizing<[u8; 32]>, Vec<WrappingEntry>, [u8; 32]);
+type LoadedVault = (
+    VaultData,
+    Zeroizing<[u8; 32]>,
+    Vec<WrappingEntry>,
+    format::VaultVersion,
+    [u8; 32],
+);
 
 async fn read_vault_file(path: &Path) -> std::io::Result<Vec<u8>> {
     let path = path.to_path_buf();
@@ -41,22 +52,77 @@ fn validate_wrapping_work(entries: &[WrappingEntry]) -> Result<(), ProviderError
             "vault wrapping entry count is outside supported limits".into(),
         ));
     }
-    let mut total = 0;
+    let mut total_pbkdf2 = 0u64;
+    let mut total_argon_work = 0u64;
     for entry in entries {
-        let iterations = entry.kdf.iterations;
-        if !(1..=MAX_ENTRY_KDF_ITERATIONS).contains(&iterations) {
-            return Err(ProviderError::InvalidInput(
-                "vault entry KDF iterations are outside supported limits".into(),
-            ));
+        match entry.kdf.algorithm {
+            crate::types::KdfAlgorithm::Pbkdf2Sha256 => {
+                let iterations = entry.kdf.iterations;
+                if !(1..=MAX_ENTRY_KDF_ITERATIONS).contains(&iterations)
+                    || entry.kdf.memory_kib != 0
+                    || entry.kdf.parallelism != 0
+                {
+                    return Err(ProviderError::InvalidInput(
+                        "vault entry KDF parameters are outside supported limits".into(),
+                    ));
+                }
+                total_pbkdf2 += u64::from(iterations);
+            }
+            crate::types::KdfAlgorithm::Argon2id => {
+                let kdf = &entry.kdf;
+                if !(1..=MAX_ARGON2_TIME_COST).contains(&kdf.iterations)
+                    || !(8..=MAX_ARGON2_MEMORY_KIB).contains(&kdf.memory_kib)
+                    || !(1..=MAX_ARGON2_PARALLELISM).contains(&kdf.parallelism)
+                    || kdf.memory_kib < 8 * kdf.parallelism
+                {
+                    return Err(ProviderError::InvalidInput(
+                        "vault entry KDF parameters are outside supported limits".into(),
+                    ));
+                }
+                total_argon_work += u64::from(kdf.memory_kib)
+                    * u64::from(kdf.iterations)
+                    * u64::from(kdf.parallelism);
+            }
         }
-        total += u64::from(iterations);
     }
-    if total > MAX_TOTAL_KDF_ITERATIONS {
+    if total_pbkdf2 > MAX_TOTAL_KDF_ITERATIONS {
         return Err(ProviderError::InvalidInput(
             "vault cumulative KDF iterations exceed the supported limit".into(),
         ));
     }
+    if total_argon_work > MAX_TOTAL_ARGON2_WORK {
+        return Err(ProviderError::InvalidInput(
+            "vault cumulative Argon2 work exceeds the supported limit".into(),
+        ));
+    }
     Ok(())
+}
+
+fn decrypt_vault_data(
+    file: &VaultFile,
+    version: format::VaultVersion,
+    vault_key: &[u8; 32],
+    encrypted: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, ProviderError> {
+    if version == format::VaultVersion::V4 {
+        if !file.hmac_bytes().is_empty() {
+            return Err(ProviderError::AuthFailed);
+        }
+        return crypto::decrypt_v4(encrypted, vault_key).map_err(|_| ProviderError::AuthFailed);
+    }
+
+    let mac_key =
+        crypto::derive_mac_key(vault_key).map_err(|error| ProviderError::Other(error.into()))?;
+    let valid = crypto::verify_hmac(
+        &*mac_key,
+        &format::mac_input(version, encrypted),
+        &file.hmac_bytes(),
+    )
+    .map_err(|error| ProviderError::Other(error.into()))?;
+    if !valid {
+        return Err(ProviderError::AuthFailed);
+    }
+    crypto::decrypt(encrypted, vault_key).map_err(|_| ProviderError::AuthFailed)
 }
 
 fn metadata_path_for(vault_path: &Path) -> PathBuf {
@@ -104,8 +170,9 @@ use crate::types::{
 struct UnlockedState {
     /// The random vault key used to encrypt/decrypt vault data.
     vault_key: Zeroizing<[u8; 32]>,
-    /// MAC key derived from the vault key (for HMAC over encrypted data).
-    mac_key: Zeroizing<[u8; 32]>,
+    /// Format the vault was opened with. Existing vaults keep it; only new
+    /// vaults start at v4.
+    version: format::VaultVersion,
     /// The current wrapping entries (preserved for re-saving).
     wrapping_entries: Vec<WrappingEntry>,
     data: VaultData,
@@ -214,22 +281,8 @@ impl LocalVault {
         }
         let vault_key = vault_key.ok_or(ProviderError::AuthFailed)?;
 
-        let mac_key =
-            crypto::derive_mac_key(&*vault_key).map_err(|e| ProviderError::Other(e.into()))?;
-
         let encrypted_data = vault_file.encrypted_data_bytes();
-        let hmac_valid = crypto::verify_hmac(
-            &*mac_key,
-            &format::mac_input(version, &encrypted_data),
-            &vault_file.hmac_bytes(),
-        )
-        .map_err(|e| ProviderError::Other(e.into()))?;
-        if !hmac_valid {
-            return Err(ProviderError::AuthFailed);
-        }
-
-        let decrypted = crypto::decrypt(&encrypted_data, &*vault_key)
-            .map_err(|e| ProviderError::Other(anyhow::anyhow!("decryption failed: {}", e)))?;
+        let decrypted = decrypt_vault_data(&vault_file, version, &vault_key, &encrypted_data)?;
 
         let data = format::decode(&decrypted, version).map_err(ProviderError::Other)?;
 
@@ -237,6 +290,7 @@ impl LocalVault {
             data,
             vault_key,
             vault_file.wrapping_entries,
+            version,
             storage::revision(&content),
         ))
     }
@@ -248,8 +302,6 @@ impl LocalVault {
         lease: &storage::Lease,
     ) -> Result<LoadedVault, ProviderError> {
         let vault_key = crypto::generate_vault_key();
-        let mac_key =
-            crypto::derive_mac_key(&*vault_key).map_err(|e| ProviderError::Other(e.into()))?;
         let data = VaultData::default();
 
         let entry = crypto::wrap_vault_key(&vault_key, password, Some("master".to_string()))
@@ -258,13 +310,15 @@ impl LocalVault {
 
         // Zeroizing: the serialized plaintext holds every secret in the vault;
         // scrub the buffer on drop rather than leaving it in freed heap.
-        let plaintext =
-            format::encode(&data, format::required_version(&data)).map_err(ProviderError::Other)?;
-        let encrypted = crypto::encrypt(&plaintext, &vault_key);
-        let hmac = crypto::compute_hmac(&*mac_key, &encrypted)
+        //
+        // New vaults start at v4. Existing vaults keep their format and gain
+        // v4 only through an explicit migration.
+        let version = format::VaultVersion::V4;
+        validate_wrapping_work(&wrapping_entries)?;
+        let plaintext = format::encode(&data, version).map_err(ProviderError::Other)?;
+        let encrypted = crypto::encrypt_v4(&plaintext, &vault_key)
             .map_err(|e| ProviderError::Other(e.into()))?;
-
-        let vault_file = VaultFile::new(wrapping_entries.clone(), &encrypted, &hmac);
+        let vault_file = VaultFile::new(wrapping_entries.clone(), &encrypted, &[]);
         let content = serde_json::to_string_pretty(&vault_file)
             .map_err(|e| ProviderError::Other(e.into()))?;
 
@@ -282,6 +336,7 @@ impl LocalVault {
             data,
             vault_key,
             wrapping_entries,
+            version,
             storage::revision(content.as_bytes()),
         ))
     }
@@ -295,8 +350,12 @@ impl LocalVault {
                 .map_err(|e| ProviderError::Other(e.into()))?;
             let version =
                 format::VaultVersion::try_from(file.version).map_err(ProviderError::Other)?;
-            let plaintext = crypto::decrypt(&file.encrypted_data_bytes(), &*state.vault_key)
-                .map_err(|e| ProviderError::Other(anyhow::anyhow!(e)))?;
+            let plaintext = decrypt_vault_data(
+                &file,
+                version,
+                &state.vault_key,
+                &file.encrypted_data_bytes(),
+            )?;
             state.data = format::decode(&plaintext, version).map_err(ProviderError::Other)?;
             state.wrapping_entries = file.wrapping_entries;
             state.dirty = false;
@@ -311,11 +370,31 @@ impl LocalVault {
 
         // Zeroizing: the serialized plaintext holds every secret in the vault;
         // scrub the buffer on drop rather than leaving it in freed heap.
-        let version = format::required_version(&state.data);
+        //
+        // Keep the format the vault was opened with. Legacy vaults may still
+        // move from v2 to v3 for non-text content, but never to v4 on write:
+        // that would lock out older rosec builds and leave their recovery
+        // snapshots unable to open the migrated vault.
+        let required = format::required_version(&state.data);
+        let version = if required.number() > state.version.number() {
+            required
+        } else {
+            state.version
+        };
         let plaintext = format::encode(&state.data, version).map_err(ProviderError::Other)?;
-        let encrypted = crypto::encrypt(&plaintext, &state.vault_key);
-        let hmac = crypto::compute_hmac(&*state.mac_key, &format::mac_input(version, &encrypted))
-            .map_err(|e| ProviderError::Other(e.into()))?;
+        let (encrypted, hmac): (Vec<u8>, Vec<u8>) = if version == format::VaultVersion::V4 {
+            let encrypted = crypto::encrypt_v4(&plaintext, &state.vault_key)
+                .map_err(|e| ProviderError::Other(e.into()))?;
+            // v4 authenticates with the GCM tag; no separate HMAC is written.
+            (encrypted, Vec::new())
+        } else {
+            let mac_key = crypto::derive_mac_key(&*state.vault_key)
+                .map_err(|e| ProviderError::Other(e.into()))?;
+            let encrypted = crypto::encrypt(&plaintext, &state.vault_key);
+            let hmac = crypto::compute_hmac(&*mac_key, &format::mac_input(version, &encrypted))
+                .map_err(|e| ProviderError::Other(e.into()))?;
+            (encrypted, hmac.to_vec())
+        };
 
         validate_wrapping_work(&state.wrapping_entries)?;
         let mut vault_file = VaultFile::new(state.wrapping_entries.clone(), &encrypted, &hmac);
@@ -332,6 +411,7 @@ impl LocalVault {
         .map_err(ProviderError::Other)?;
         state.disk_revision = storage::revision(content.as_bytes());
         state.committed_file = content.into_bytes();
+        state.version = version;
 
         // Vault-first ordering: a crash here leaves the sidecar stale, not
         // ghost-pathed.  Sidecar errors are warn-logged, not fatal.
@@ -357,7 +437,7 @@ impl LocalVault {
             ));
         }
         let lease = storage::acquire(&self.path).map_err(ProviderError::Other)?;
-        let (data, _, _, verified_revision) = Self::load_from(snapshot, password).await?;
+        let (data, _, _, _, verified_revision) = Self::load_from(snapshot, password).await?;
         let bytes = read_vault_file(snapshot)
             .await
             .map_err(|e| ProviderError::Other(e.into()))?;
@@ -616,7 +696,7 @@ impl Provider for LocalVault {
 
         let lease = storage::acquire(&self.path).map_err(ProviderError::Other)?;
         let password_bytes = password.as_bytes();
-        let (data, vault_key, wrapping_entries, disk_revision) =
+        let (data, vault_key, wrapping_entries, version, disk_revision) =
             match self.load_vault(password_bytes).await {
                 Ok(result) => result,
                 Err(ProviderError::Unavailable(_)) => {
@@ -625,9 +705,6 @@ impl Provider for LocalVault {
                 }
                 Err(e) => return Err(e),
             };
-
-        let mac_key =
-            crypto::derive_mac_key(&*vault_key).map_err(|e| ProviderError::Other(e.into()))?;
 
         // Populate sidecar on first unlock if it wasn't already loaded.
         // Closes the cold-start gap where SearchItems would return empty
@@ -651,7 +728,7 @@ impl Provider for LocalVault {
         }
         *guard = Some(UnlockedState {
             vault_key,
-            mac_key,
+            version,
             wrapping_entries,
             data,
             dirty: false,
@@ -729,10 +806,14 @@ impl Provider for LocalVault {
         let new_entry = crypto::wrap_vault_key(&state.vault_key, new_password.as_bytes(), label)
             .map_err(|e| ProviderError::Other(e.into()))?;
 
-        // Replace atomically: add new entry, then remove old.
+        // Validate the replacement set before touching the unlocked state: a
+        // refused slot must not leave a half-changed entry list behind.
         let old_entry_id = state.wrapping_entries[old_entry_idx].id.clone();
-        state.wrapping_entries.push(new_entry);
-        state.wrapping_entries.retain(|e| e.id != old_entry_id);
+        let mut entries = state.wrapping_entries.clone();
+        entries.push(new_entry);
+        entries.retain(|e| e.id != old_entry_id);
+        validate_wrapping_work(&entries)?;
+        state.wrapping_entries = entries;
         state.dirty = true;
 
         self.save(state)?;
@@ -1151,7 +1232,10 @@ impl Provider for LocalVault {
         let entry = crypto::wrap_vault_key(&state.vault_key, password, Some(label))
             .map_err(|e| ProviderError::Other(e.into()))?;
         let id = entry.id.clone();
-        state.wrapping_entries.push(entry);
+        let mut entries = state.wrapping_entries.clone();
+        entries.push(entry);
+        validate_wrapping_work(&entries)?;
+        state.wrapping_entries = entries;
         state.dirty = true;
 
         self.save(state)?;
