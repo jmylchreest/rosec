@@ -27,6 +27,7 @@ pub async fn run(request: ProviderRequest) -> Result<()> {
             }
             PasswordOperation::List => super::list_passwords::run(&id).await,
             PasswordOperation::Change => super::change_password::run(&id).await,
+            PasswordOperation::Reset => super::reset_password::run(&id).await,
         },
         operation => {
             let conn = crate::conn().await?;

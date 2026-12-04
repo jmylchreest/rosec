@@ -742,6 +742,33 @@ impl Provider for LocalVault {
         Ok(())
     }
 
+    /// Replace every unlock entry while the vault key is already in memory.
+    async fn reset_password(&self, new_password: Zeroizing<String>) -> Result<(), ProviderError> {
+        if new_password.is_empty() {
+            return Err(ProviderError::InvalidInput(
+                "password cannot be empty".into(),
+            ));
+        }
+
+        let mut guard = self.state.write().await;
+        let state = guard.as_mut().ok_or(ProviderError::Locked)?;
+        let entry = crypto::wrap_vault_key(
+            &state.vault_key,
+            new_password.as_bytes(),
+            Some("master".to_string()),
+        )
+        .map_err(|e| ProviderError::Other(e.into()))?;
+
+        state.wrapping_entries.clear();
+        state.wrapping_entries.push(entry);
+        state.dirty = true;
+        self.save(state)?;
+        drop(guard);
+
+        info!("vault unlock passwords reset");
+        Ok(())
+    }
+
     async fn list_items(&self) -> Result<Vec<ItemMeta>, ProviderError> {
         let guard = self.state.read().await;
         if let Some(state) = guard.as_ref() {

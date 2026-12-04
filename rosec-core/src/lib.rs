@@ -1168,6 +1168,16 @@ pub trait Provider: Send + Sync {
         Err(ProviderError::NotSupported)
     }
 
+    /// Replace all unlock passwords with a single new password.
+    ///
+    /// This is intended for recovery when a provider is already unlocked but
+    /// the user no longer knows any of its current passwords. Implementations
+    /// must require the provider to be unlocked and must not persist the new
+    /// password in plaintext. The default returns `NotSupported`.
+    async fn reset_password(&self, _new_password: Zeroizing<String>) -> Result<(), ProviderError> {
+        Err(ProviderError::NotSupported)
+    }
+
     /// Pull fresh data from the remote source and update the in-memory store.
     ///
     /// Gated behind [`Capability::Sync`].  Returns `Ok(())` on success,

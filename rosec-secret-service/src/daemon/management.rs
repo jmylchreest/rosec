@@ -823,6 +823,35 @@ impl RosecManagement {
             })
             .await?
     }
+
+    /// Reset all unlock passwords for an already-unlocked provider.
+    async fn reset_provider_password(
+        &self,
+        provider_id: String,
+        new_password_fd: OwnedFd,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<(), FdoError> {
+        log_dbus_caller("management", "ResetProviderPassword", &header);
+
+        let permit = credential_pipe_permit()?;
+        let state = Arc::clone(&self.state);
+        self.state
+            .run_on_tokio(async move {
+                let _permit = permit;
+                let new_password =
+                    read_pipe_password(new_password_fd, "new", PIPE_READ_TIMEOUT).await?;
+
+                let provider = state.provider_by_id(&provider_id).ok_or_else(|| {
+                    FdoError::Failed(format!("provider '{provider_id}' not found"))
+                })?;
+
+                provider
+                    .reset_password(new_password)
+                    .await
+                    .map_err(|e| FdoError::Failed(format!("reset_password failed: {e}")))
+            })
+            .await?
+    }
 }
 
 fn supports_native_local_password(provider: &dyn rosec_core::Provider) -> bool {

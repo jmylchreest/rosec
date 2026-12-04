@@ -24,6 +24,7 @@ pub mod list;
 pub mod list_passwords;
 pub mod remove;
 pub mod remove_password;
+pub mod reset_password;
 pub mod set_enabled;
 pub mod validate;
 

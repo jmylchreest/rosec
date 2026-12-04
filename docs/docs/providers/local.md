@@ -67,7 +67,16 @@ rosec provider remove-password local <entry-id>
 
 # Replace an existing wrapping entry with a new password
 rosec provider change-password local
+
+# Replace every unlock password if the vault is already unlocked
+rosec provider local password reset
 ```
+
+Reset requires the vault to be unlocked in `rosecd`. It replaces every existing
+unlock password with the new one and keeps the encrypted vault contents intact.
+Use it when you have forgotten the password but an active session still has the
+vault unlocked. PAM and other secondary unlock passwords must be added again
+after a reset.
 
 ## PAM auto-unlock
 
