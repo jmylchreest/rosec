@@ -520,6 +520,25 @@ fn bitwarden_sync_primary_offline_unlock_fails_after_detach() {
                 port: 443,
                 timeout_secs: 1,
             }];
+            // --force supplies registration fields. A cached unlock cannot
+            // confirm them or replace the saved credentials.
+            let registration = UnlockInput::WithRegistration {
+                password: PASSWORD.to_owned().into(),
+                registration_fields: HashMap::from([
+                    ("client_id".into(), "replacement-id".to_owned().into()),
+                    (
+                        "client_secret".into(),
+                        "replacement-secret".to_owned().into(),
+                    ),
+                ]),
+            };
+            assert!(matches!(
+                provider.unlock(registration).await,
+                Err(ProviderError::Unavailable(_))
+            ));
+            assert!(provider.status().await.unwrap().locked);
+            unlock(&provider).await;
+            provider.lock().await.unwrap();
             let attempt = provider.unlock(UnlockInput::Password(PASSWORD.to_owned().into()));
             tokio::pin!(attempt);
             poll_fn(|cx| {
