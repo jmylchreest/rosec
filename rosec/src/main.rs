@@ -1063,18 +1063,30 @@ pub(crate) fn fit_columns(cols: &mut [ColSpec], gap: usize, avail: usize) -> boo
 
 pub(crate) async fn provider_status_entries(
     proxy: &zbus::Proxy<'_>,
-) -> Result<Vec<(ProviderEntry, String)>> {
+) -> Result<Vec<(ProviderEntry, String, String)>> {
     match proxy
-        .call("ProviderListWithStatus", &())
+        .call("ProviderListWithDiagnostics", &())
         .await
         .map_err(zbus::fdo::Error::from)
     {
-        Ok(entries) => Ok(entries),
+        Ok(entries) => return Ok(entries),
+        Err(zbus::fdo::Error::UnknownMethod(_)) => (),
+        Err(error) => return Err(error.into()),
+    }
+    match proxy
+        .call::<_, _, Vec<(ProviderEntry, String)>>("ProviderListWithStatus", &())
+        .await
+        .map_err(zbus::fdo::Error::from)
+    {
+        Ok(entries) => Ok(entries
+            .into_iter()
+            .map(|(entry, status)| (entry, status, String::new()))
+            .collect()),
         Err(zbus::fdo::Error::UnknownMethod(_)) => {
             let entries: Vec<ProviderEntry> = proxy.call("ProviderList", &()).await?;
             Ok(entries
                 .into_iter()
-                .map(|entry| (entry, String::new()))
+                .map(|entry| (entry, String::new(), String::new()))
                 .collect())
         }
         Err(error) => Err(error.into()),
@@ -1090,7 +1102,7 @@ pub(crate) async fn provider_status_entries(
 /// experimental provider kind, so the caller can print the `*` footnote (and,
 /// for `provider list`, the CAPS legend) in its own order.
 pub(crate) fn render_provider_table(
-    providers: &[(ProviderEntry, String)],
+    providers: &[(ProviderEntry, String, String)],
     disabled: &[&rosec_core::config::ProviderEntry],
     is_experimental_kind: &dyn Fn(&str) -> bool,
     indent: &str,
@@ -1102,6 +1114,7 @@ pub(crate) fn render_provider_table(
         caps: String,
         state: String,
         sync: String,
+        sync_reason: String,
     }
 
     let now_epoch = epoch_now();
@@ -1118,7 +1131,11 @@ pub(crate) fn render_provider_table(
     let mut rows: Vec<RowData> = providers
         .iter()
         .map(
-            |((id, name, kind, locked, cached, _, _, last_sync, capabilities), message)| {
+            |(
+                (id, name, kind, locked, cached, _, _, last_sync, capabilities),
+                message,
+                sync_reason,
+            )| {
                 let state = match (*locked, *cached) {
                     _ if !message.is_empty() => message.to_owned(),
                     (true, _) => "locked".to_string(),
@@ -1137,6 +1154,7 @@ pub(crate) fn render_provider_table(
                     caps: capability_codes(capabilities),
                     state,
                     sync,
+                    sync_reason: sync_reason.clone(),
                 }
             },
         )
@@ -1150,6 +1168,7 @@ pub(crate) fn render_provider_table(
             caps: String::new(),
             state: "disabled".to_string(),
             sync: String::new(),
+            sync_reason: String::new(),
         });
     }
 
@@ -1260,6 +1279,9 @@ pub(crate) fn render_provider_table(
                 trunc(&row.caps, caps_w),
                 row.state,
             );
+        }
+        if !row.sync_reason.is_empty() {
+            println!("{indent}  Last sync failed: {}", row.sync_reason);
         }
     }
 

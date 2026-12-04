@@ -173,9 +173,15 @@ impl SecretService {
             // omitting an item is valid.
             let secret = match secret_result {
                 Ok(s) => s,
-                Err(ProviderError::Other(_)) => continue,
-                Err(ProviderError::NotFound) => continue,
-                Err(ProviderError::Locked) => continue,
+                Err(e) if matches!(e.kind(), ProviderError::Other(_)) => continue,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        ProviderError::NotFound | ProviderError::Locked
+                    ) =>
+                {
+                    continue;
+                }
                 Err(e) => return Err(map_provider_error(e).into()),
             };
             let value = build_secret_value(session, &secret, encoding.aes_key())?;

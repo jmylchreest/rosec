@@ -25,7 +25,10 @@ impl RosecManagement {
         Self { state }
     }
 
-    async fn provider_status_entries(&self) -> Result<Vec<(ProviderListEntry, String)>, FdoError> {
+    async fn provider_status_entries(
+        &self,
+        include_diagnostics: bool,
+    ) -> Result<Vec<(ProviderListEntry, String, String)>, FdoError> {
         let providers = self.state.providers_ordered();
         let (providers, statuses) = self
             .state
@@ -43,14 +46,26 @@ impl RosecManagement {
             let kind = p.kind().to_string();
             let capabilities: Vec<String> =
                 p.capabilities().iter().map(|c| format!("{c:?}")).collect();
-            let status =
-                status.map_err(|e| FdoError::Failed(format!("status error for {id}: {e}")))?;
+            let (status, state_message) = match status {
+                Ok(status) => (
+                    Some(status),
+                    p.status_message().unwrap_or_default().to_owned(),
+                ),
+                Err(error) if include_diagnostics => (
+                    None,
+                    format!("status unavailable ({})", error.status_reason()),
+                ),
+                Err(error) => {
+                    return Err(FdoError::Failed(format!("status error for {id}: {error}")));
+                }
+            };
+            let status = status.as_ref();
             let last_cache_write = status
-                .last_cache_write
+                .and_then(|s| s.last_cache_write)
                 .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
                 .map_or(0, |d| d.as_secs());
             let last_sync = status
-                .last_sync
+                .and_then(|s| s.last_sync)
                 .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
                 .map_or(0, |d| d.as_secs());
             entries.push((
@@ -58,14 +73,19 @@ impl RosecManagement {
                     id,
                     name,
                     kind,
-                    locked: status.locked,
-                    cached: status.cached,
-                    offline_cache: status.offline_cache,
+                    locked: status.is_none_or(|s| s.locked),
+                    cached: status.is_some_and(|s| s.cached),
+                    offline_cache: status.is_some_and(|s| s.offline_cache),
                     last_cache_write,
                     last_sync,
                     capabilities,
                 },
-                p.status_message().unwrap_or_default().to_owned(),
+                state_message,
+                if include_diagnostics {
+                    self.state.registry.sync_diagnostic(&p).unwrap_or_default()
+                } else {
+                    String::new()
+                },
             ));
         }
         Ok(entries)
@@ -165,10 +185,10 @@ impl RosecManagement {
     ) -> Result<Vec<ProviderListEntry>, FdoError> {
         log_dbus_caller("management", "ProviderList", &header);
         Ok(self
-            .provider_status_entries()
+            .provider_status_entries(false)
             .await?
             .into_iter()
-            .map(|(entry, _)| entry)
+            .map(|(entry, _, _)| entry)
             .collect())
     }
 
@@ -177,7 +197,20 @@ impl RosecManagement {
         #[zbus(header)] header: Header<'_>,
     ) -> Result<Vec<(ProviderListEntry, String)>, FdoError> {
         log_dbus_caller("management", "ProviderListWithStatus", &header);
-        self.provider_status_entries().await
+        Ok(self
+            .provider_status_entries(false)
+            .await?
+            .into_iter()
+            .map(|(entry, status, _)| (entry, status))
+            .collect())
+    }
+
+    async fn provider_list_with_diagnostics(
+        &self,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<Vec<(ProviderListEntry, String, String)>, FdoError> {
+        log_dbus_caller("management", "ProviderListWithDiagnostics", &header);
+        self.provider_status_entries(true).await
     }
 
     /// Return the credential fields required by a provider.

@@ -95,6 +95,7 @@ type CallFn = Box<dyn FnOnce(&mut Plugin, &mut bool) + Send + 'static>;
 /// available. The async caller (WasmProvider::new) waits for these on
 /// the init oneshot before returning to its caller.
 pub(crate) struct WasmInitOutputs {
+    pub user_facing_errors: bool,
     pub supports_cache_abi: bool,
     pub capabilities: Vec<rosec_core::Capability>,
     pub attribute_descriptors: &'static [rosec_core::AttributeDescriptor],
@@ -547,14 +548,18 @@ fn worker_thread_main(
             return;
         }
     };
-    if let Err(e) = init_guest(&mut plugin, &config, "init") {
-        let _ = init_tx.send(Err(format!("init: {e}")));
-        return;
-    }
+    let init = match init_guest(&mut plugin, &config, "init") {
+        Ok(response) => response,
+        Err(error) => {
+            let _ = init_tx.send(Err(format!("init: {error}")));
+            return;
+        }
+    };
 
     // 3. Eager metadata queries — once at startup, results outlive the
     // Plugin via Box::leak in the query helpers.
     let outputs = WasmInitOutputs {
+        user_facing_errors: init.user_facing_errors,
         supports_cache_abi: plugin.function_exists("export_cache")
             && plugin.function_exists("restore_cache"),
         capabilities: query_capabilities(&mut plugin, &config.id),

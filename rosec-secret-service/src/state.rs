@@ -2278,7 +2278,13 @@ impl ServiceState {
         retry: &mut SyncBackoff,
         error: ProviderError,
     ) -> FdoError {
-        let auth_failed = matches!(error, ProviderError::AuthFailed);
+        if provider.capabilities().contains(&Capability::Sync)
+            || !matches!(error.kind(), ProviderError::NotSupported)
+        {
+            self.registry
+                .set_sync_diagnostic(provider, Some(error.status_reason()));
+        }
+        let auth_failed = matches!(error.kind(), ProviderError::AuthFailed);
         let delay = retry.failed(Instant::now(), auth_failed);
         if auth_failed {
             warn!(
@@ -2345,6 +2351,7 @@ impl ServiceState {
                     return Err(this.sync_failed(&provider, &mut sync_guard, error).await);
                 }
                 sync_guard.succeeded();
+                this.registry.set_sync_diagnostic(&provider, None);
                 this.refresh_cache_inner().await?;
                 // Count only items belonging to this provider without copying metadata.
                 let count = this
@@ -2427,7 +2434,11 @@ impl ServiceState {
                 }
                 if check_remote {
                     match provider.check_remote_changed().await {
-                        Ok(false) if !status.cached && !sync_guard.has_failures() => {
+                        Ok(false)
+                            if !status.cached
+                                && !sync_guard.has_failures()
+                                && this.registry.sync_diagnostic(&provider).is_none() =>
+                        {
                             return Ok(false);
                         }
                         Ok(_) => {}
@@ -2440,6 +2451,7 @@ impl ServiceState {
                     return Err(this.sync_failed(&provider, &mut sync_guard, error).await);
                 }
                 sync_guard.succeeded();
+                this.registry.set_sync_diagnostic(&provider, None);
                 this.refresh_cache_inner().await?;
                 Ok(true)
             })
@@ -2629,7 +2641,7 @@ impl ServiceState {
                     self.record_provider_success(&bid);
                     items
                 }
-                Err(ProviderError::Locked) => {
+                Err(error) if matches!(error.kind(), ProviderError::Locked) => {
                     // Locked is a normal state, not a fault — reset the
                     // health counter so a previously-failing provider that
                     // is now just locked doesn't stay quarantined.
@@ -2983,6 +2995,15 @@ pub(crate) fn require_capability(provider: &dyn Provider, cap: Capability) -> Re
 
 pub(crate) fn map_provider_error(err: ProviderError) -> FdoError {
     match err {
+        ProviderError::Detailed(ref diagnostic) => match err.kind() {
+            ProviderError::NotSupported => FdoError::NotSupported(diagnostic.to_string()),
+            // Old callers use exact sentinels to continue authentication.
+            ProviderError::RegistrationRequired => FdoError::Failed("registration_required".into()),
+            ProviderError::TwoFactorRequired { .. } => {
+                FdoError::Failed("two_factor_required".into())
+            }
+            _ => FdoError::Failed(diagnostic.to_string()),
+        },
         ProviderError::Locked => FdoError::Failed("locked".to_string()),
         ProviderError::NotFound => FdoError::Failed("not found".to_string()),
         ProviderError::NotSupported => FdoError::NotSupported("not supported".to_string()),
@@ -3076,6 +3097,12 @@ fn extract_cert_reason(msg: &str) -> Option<&str> {
 pub(crate) fn map_provider_error_ss(err: ProviderError) -> crate::error::SecretServiceError {
     use crate::error::SecretServiceError;
     match err {
+        ProviderError::Detailed(ref detail) => match err.kind() {
+            ProviderError::NotFound => SecretServiceError::NoSuchObject(detail.to_string()),
+            ProviderError::Locked => SecretServiceError::IsLocked(detail.to_string()),
+            ProviderError::InvalidInput(_) => SecretServiceError::InvalidArgs(detail.to_string()),
+            _ => SecretServiceError::from(map_provider_error(err)),
+        },
         ProviderError::NotFound => SecretServiceError::NoSuchObject("item not found".into()),
         ProviderError::InvalidInput(reason) => SecretServiceError::InvalidArgs(reason.to_string()),
         ProviderError::Locked => SecretServiceError::IsLocked("item is locked".to_string()),
@@ -3666,6 +3693,37 @@ mod tests {
         let (unlocked, locked) = state.search_items_partition(&HashMap::new()).unwrap();
         assert_eq!(unlocked, vec![state.item_path(provider.id(), "pam-item")]);
         assert!(locked.is_empty());
+    }
+
+    #[tokio::test]
+    async fn sync_diagnostic_is_scoped_to_its_provider_and_successful_sync() {
+        let (provider, control) = MockProvider::syncable("mock");
+        let (healthy, _) = MockProvider::syncable("healthy");
+        let detail = "Proton rejected the saved personal access token";
+        control
+            .sync_results
+            .lock()
+            .unwrap()
+            .push_back(Err(ProviderError::AuthFailed.with_detail(detail)));
+        let provider: Arc<dyn Provider> = provider;
+        let healthy: Arc<dyn Provider> = healthy;
+        let state = state_with(vec![Arc::clone(&provider), Arc::clone(&healthy)]).await;
+        let failure = state.try_sync_provider("mock").await.unwrap_err();
+        assert!(failure.to_string().contains(detail));
+        assert_eq!(control.lock_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            state.registry.sync_diagnostic(&provider).as_deref(),
+            Some(detail)
+        );
+        assert!(state.registry.sync_diagnostic(&healthy).is_none());
+        control.locked.store(false, Ordering::SeqCst);
+        state.mark_provider_unlocked("mock");
+        assert_eq!(
+            state.registry.sync_diagnostic(&provider).as_deref(),
+            Some(detail)
+        );
+        state.sync_provider("mock").await.unwrap();
+        assert!(state.registry.sync_diagnostic(&provider).is_none());
     }
 
     #[tokio::test]

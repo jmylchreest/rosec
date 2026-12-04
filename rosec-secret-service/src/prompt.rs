@@ -321,7 +321,10 @@ async fn run_provider_prompt(
 
         let unlock_result = state.try_auth_provider(&provider_id, fields).await;
 
-        match unlock_result {
+        match unlock_result
+            .as_ref()
+            .map_err(rosec_core::ProviderError::kind)
+        {
             Ok(()) => {
                 return on_unlock_success(
                     &state,

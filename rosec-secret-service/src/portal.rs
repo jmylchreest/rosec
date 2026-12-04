@@ -260,7 +260,7 @@ impl PortalSecret {
                             secret.as_slice().to_vec(),
                         ))));
                     }
-                    Ok(Err(ProviderError::NotFound)) => continue,
+                    Ok(Err(error)) if matches!(error.kind(), ProviderError::NotFound) => continue,
                     Ok(Err(e)) => {
                         tracing::warn!(
                             app_id,

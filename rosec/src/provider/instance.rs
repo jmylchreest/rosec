@@ -38,13 +38,13 @@ pub async fn run(request: ProviderRequest) -> Result<()> {
             )
             .await?;
             let entries = crate::provider_status_entries(&proxy).await?;
-            let (entry, message) = entries
+            let (entry, message, reason) = entries
                 .into_iter()
-                .find(|(entry, _)| entry.0 == id)
+                .find(|(entry, _, _)| entry.0 == id)
                 .ok_or_else(|| anyhow::anyhow!("provider '{id}' is not active"))?;
             match operation {
                 ProviderOperation::Status => {
-                    crate::render_provider_table(&[(entry, message)], &[], &|_| false, "");
+                    crate::render_provider_table(&[(entry, message, reason)], &[], &|_| false, "");
                     Ok(())
                 }
                 ProviderOperation::Sync => {

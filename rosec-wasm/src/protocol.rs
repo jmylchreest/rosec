@@ -27,6 +27,9 @@ pub struct InitRequest {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct InitResponse {
     pub ok: bool,
+    /// Guest guarantees typed operation errors are safe to display and retain.
+    #[serde(default)]
+    pub user_facing_errors: bool,
     #[serde(default)]
     pub error: Option<String>,
 }

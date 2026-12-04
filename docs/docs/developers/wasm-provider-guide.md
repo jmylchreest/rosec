@@ -96,6 +96,19 @@ Clear local secrets first. A provider may attempt bounded, best-effort session
 revocation, but local lock must succeed without the network. Traps, cancellation
 and process termination can prevent remote cleanup.
 
+### Public error explanations
+
+A guest can return `"user_facing_errors": true` in its init response. This
+declares that every classified response's optional `error` string is written
+for display to the user. Audit all guest error paths before opting in. Use
+provider-authored messages and exclude credentials, item data, raw upstream
+response bodies, and exception text. The host rejects multiline or control
+text and messages over 512 UTF-8 bytes. It cannot detect secrets in prose.
+
+Keep returning the existing `error_kind` for classification and retry behavior.
+An omitted declaration keeps legacy error handling. Background sync status
+uses a generic category for guests without reviewed messages.
+
 ## Error handling rules
 
 ### The cardinal rule: never panic in production paths
