@@ -76,10 +76,11 @@ async fn run() -> Result<()> {
     );
 
     let policy_for = |kind: &str| plugin_registry.get(kind).map(|p| &p.policy);
-    rosec_wasm::enrollment::record_cache_revocations_with_policies(
+    let blocked_cache_policies = rosec_wasm::enrollment::prepare_daemon_cache_policy(
         &config_path,
         &config,
         &policy_for,
+        true,
     )?;
     if let Err(error) =
         rosec_wasm::enrollment::reconcile_with_policies(&config_path, &mut config, &policy_for)
@@ -103,6 +104,7 @@ async fn run() -> Result<()> {
     let mut loader = ProviderLoader {
         registry: plugin_registry,
         pending_enrollments: HashMap::new(),
+        blocked_cache_policies,
     };
     let providers = build_providers(&config_path, &config, &mut loader).await?;
 
@@ -1346,6 +1348,7 @@ fn wire_provider_callbacks(
 }
 
 struct ProviderLoader {
+    blocked_cache_policies: HashSet<String>,
     registry: rosec_wasm::PluginRegistry,
     pending_enrollments: HashMap<String, rosec_wasm::enrollment::EnrollmentUnavailable>,
 }
@@ -1356,6 +1359,9 @@ impl ProviderLoader {
         path: &std::path::Path,
         entry: &rosec_core::config::ProviderEntry,
     ) -> Result<Arc<dyn Provider>> {
+        if self.blocked_cache_policies.contains(&entry.id) {
+            return Ok(Arc::new(deferred_provider::DeferredProvider::new(entry)));
+        }
         let result = build_single_provider(path, entry, &self.registry).await;
         self.pending_enrollments.remove(&entry.id);
         match result {
@@ -1565,7 +1571,10 @@ async fn config_watcher(
 
     let mut retry_cleanup = true;
     loop {
-        if retry_cleanup || !loader.pending_enrollments.is_empty() {
+        if retry_cleanup
+            || !loader.pending_enrollments.is_empty()
+            || !loader.blocked_cache_policies.is_empty()
+        {
             tokio::select! {
                 event = rx.recv() => if event.is_none() { break; },
                 _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
@@ -1635,7 +1644,8 @@ async fn config_watcher(
         if new_config.provider.iter().any(|entry| {
             entry.kind != "local"
                 && !loader.registry.contains_kind(&entry.kind)
-                && (!entry.offline_cache_enabled()
+                && (loader.blocked_cache_policies.contains(&entry.id)
+                    || !entry.offline_cache_enabled()
                     || !known
                         .iter()
                         .any(|(id, fp)| id == &entry.id && fp == &provider_fingerprint(entry)))
@@ -1648,15 +1658,20 @@ async fn config_watcher(
             );
         }
         let policy_for = |kind: &str| loader.registry.get(kind).map(|p| &p.policy);
-        if let Err(error) = rosec_wasm::enrollment::record_cache_revocations_with_policies(
+        let blocked = match rosec_wasm::enrollment::prepare_daemon_cache_policy(
             &config_path,
             &new_config,
             &policy_for,
+            false,
         ) {
-            tracing::warn!(%error, "will retry offline cache policy before reloading configuration");
-            retry_cleanup = true;
-            continue;
-        }
+            Ok(blocked) => blocked,
+            Err(error) => {
+                tracing::warn!(%error, "will retry offline cache policy before reloading configuration");
+                retry_cleanup = true;
+                continue;
+            }
+        };
+        let was_blocked = std::mem::replace(&mut loader.blocked_cache_policies, blocked);
         if let Err(error) = rosec_wasm::enrollment::reconcile_with_policies(
             &config_path,
             &mut new_config,
@@ -1680,6 +1695,11 @@ async fn config_watcher(
             .iter()
             .filter(|entry| entry.enabled)
             .filter_map(|entry| {
+                if was_blocked.contains(&entry.id)
+                    != loader.blocked_cache_policies.contains(&entry.id)
+                {
+                    return Some(entry.id.as_str());
+                }
                 if let Some(pending) = loader.pending_enrollments.get(&entry.id) {
                     return pending
                         .ready_to_retry(&config_path, entry)

@@ -384,6 +384,189 @@ mod tests {
     }
 
     #[test]
+    fn startup_outage_fences_sm_until_the_original_snapshot_is_revoked() {
+        cache::tests::with_tmp_home(|| {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("config.toml");
+            let text = |enabled| {
+                format!(
+                    "[[provider]]\nid='native'\nkind='local'\npath='native.vault'\n[[provider]]\nid='team'\nkind='bitwarden-sm'\noffline_cache={enabled}\n[provider.options]\norganization_id='org'\n"
+                )
+            };
+            let active = config_at(&path, &text(true));
+            let owner = open(&path, &active.provider[1]);
+            let snapshot = dummy_snapshot(&owner);
+            let slot = cache::store_file_path(&owner.storage_id, cache::StoreKind::Vault)
+                .unwrap()
+                .with_extension("login-slots");
+            fs::create_dir_all(slot.parent().unwrap()).unwrap();
+            fs::write(&slot, b"original wrapper").unwrap();
+            let base = owner.directory.parent().unwrap();
+            let backup = base.with_extension("unavailable");
+            fs::rename(base, &backup).unwrap();
+            fs::write(base, b"enrollment outage").unwrap();
+            let disabled = config_at(&path, &text(false));
+            let prepare = |config: &Config, startup| {
+                prepare_daemon_cache_policy(&path, config, &fixture_policy, startup).unwrap()
+            };
+            assert_eq!(prepare(&disabled, true), ["team".to_owned()].into());
+            let mut enabled = config_at(&path, &text(true));
+            assert_eq!(prepare(&enabled, true), ["team".to_owned()].into());
+            fs::remove_file(base).unwrap();
+            fs::rename(backup, base).unwrap();
+            assert!(owner.current_guard().is_err());
+            assert!(prepare(&enabled, false).is_empty());
+            reconcile(&path, &mut enabled).unwrap();
+            assert!(!snapshot.exists());
+            assert!(!slot.exists());
+            assert!(prepare(&enabled, true).is_empty());
+        });
+    }
+
+    #[test]
+    fn absent_policy_keeps_only_its_provider_pending_across_restart() {
+        cache::tests::with_tmp_home(|| {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("config.toml");
+            let text = |enabled| {
+                format!(
+                    "[[provider]]\nid='work'\nkind='protonpass'\n[[provider]]\nid='team'\nkind='bitwarden-sm'\noffline_cache={enabled}\n[provider.options]\norganization_id='org'\n"
+                )
+            };
+            let active = config_at(&path, &text(true));
+            let original = open(&path, &active.provider[0]);
+            let snapshot = dummy_snapshot(&original);
+            let disabled = config_at(&path, &text(false));
+            let incomplete = |kind: &str| {
+                if kind == "bitwarden-sm" {
+                    None
+                } else {
+                    fixture_policy(kind)
+                }
+            };
+            let blocked = ["team".to_owned()].into();
+            assert_eq!(
+                prepare_daemon_cache_policy(&path, &disabled, &incomplete, true).unwrap(),
+                blocked
+            );
+            original.current_guard().unwrap();
+            let enabled = config_at(&path, &text(true));
+            assert_eq!(
+                prepare_daemon_cache_policy(&path, &enabled, &fixture_policy, true).unwrap(),
+                blocked
+            );
+            let disabled = config_at(&path, &text(false));
+            assert!(
+                prepare_daemon_cache_policy(&path, &disabled, &fixture_policy, false)
+                    .unwrap()
+                    .is_empty()
+            );
+            original.current_guard().unwrap();
+            assert!(snapshot.is_file());
+        });
+    }
+
+    #[test]
+    fn unresolved_disable_does_not_clear_another_devices_fence() {
+        cache::tests::with_tmp_home(|| {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("config.toml");
+            let text = |enabled| {
+                format!(
+                    "[[provider]]\nid='work'\nkind='bitwarden-pm'\noffline_cache={enabled}\noptions.email='me'\n"
+                )
+            };
+            let device = cache::data_directory().unwrap().join("device_id");
+            fs::create_dir_all(device.parent().unwrap()).unwrap();
+            let enabled = config_at(&path, &text(true));
+            fs::write(&device, "device-a").unwrap();
+            let e = &enabled.provider[0];
+            let binding =
+                crate::login_slot_policy::snapshot_binding(e, fixture_policy(&e.kind).unwrap())
+                    .unwrap();
+            let owner = Enrollment::attach(&path, &e.id, binding, e).unwrap();
+            let original = dummy_snapshot(&owner);
+            fs::remove_file(&device).unwrap();
+            let disabled = config_at(&path, &text(false));
+            assert!(
+                prepare_daemon_cache_policy(&path, &disabled, &fixture_policy, true)
+                    .unwrap()
+                    .contains("work")
+            );
+            fs::write(&device, "device-b").unwrap();
+            assert!(
+                prepare_daemon_cache_policy(&path, &disabled, &fixture_policy, false)
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(original.exists());
+            fs::write(&device, "device-a").unwrap();
+            let enabled = config_at(&path, &text(true));
+            assert!(
+                prepare_daemon_cache_policy(&path, &enabled, &fixture_policy, true)
+                    .unwrap()
+                    .contains("work")
+            );
+            // Spelling out the former managed device leaves the physical account unchanged.
+            let explicit = config_at(
+                &path,
+                &format!("{}options.device_id='device-a'\n", text(true)),
+            );
+            assert!(
+                prepare_daemon_cache_policy(&path, &explicit, &fixture_policy, true)
+                    .unwrap()
+                    .contains("work")
+            );
+            assert!(owner.current_guard().is_err());
+            let mut disabled = config_at(&path, &text(false));
+            assert!(
+                prepare_daemon_cache_policy(&path, &disabled, &fixture_policy, false)
+                    .unwrap()
+                    .is_empty()
+            );
+            reconcile(&path, &mut disabled).unwrap();
+            assert!(!original.exists());
+        });
+    }
+
+    #[test]
+    fn native_only_startup_is_independent_of_both_unavailable_journals() {
+        cache::tests::with_tmp_home(|| {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("config.toml");
+            let data = cache::data_directory().unwrap();
+            fs::create_dir_all(&data).unwrap();
+            for name in ["enrollments", "pending-cache-policy"] {
+                fs::write(data.join(name), b"unavailable").unwrap();
+            }
+            let native = "[[provider]]\nid='native'\nkind='local'\npath='native.vault'\n";
+            let config = config_at(&path, native);
+            assert!(
+                prepare_daemon_cache_policy(&path, &config, &fixture_policy, true)
+                    .unwrap()
+                    .is_empty()
+            );
+            let config = config_at(
+                &path,
+                &format!(
+                    "{native}[[provider]]\nid='team'\nkind='bitwarden-sm'\noptions.organization_id='org'\n"
+                ),
+            );
+            assert!(prepare_daemon_cache_policy(&path, &config, &fixture_policy, true).is_err());
+            let config = config_at(
+                &path,
+                &format!(
+                    "{native}[[provider]]\nid='team'\nkind='bitwarden-sm'\noffline_cache=true\noptions.organization_id='org'\n"
+                ),
+            );
+            assert_eq!(
+                prepare_daemon_cache_policy(&path, &config, &fixture_policy, true).unwrap(),
+                ["team".to_owned()].into()
+            );
+        });
+    }
+
+    #[test]
     fn cache_policy_targets_the_configured_account() {
         cache::tests::with_tmp_home(|| {
             let tmp = tempfile::tempdir().unwrap();
