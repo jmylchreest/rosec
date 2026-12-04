@@ -1053,9 +1053,7 @@ impl WasmProvider {
                 .take();
         }
         if let Err(probe_error) = self.wait_for_readiness(offline_cache).await {
-            if !offline_cache
-                || slot_action.is_some()
-                || (token_registration.is_some() && !matches!(input, UnlockInput::Password(_)))
+            if !offline_cache || slot_action.is_some() || !matches!(input, UnlockInput::Password(_))
             {
                 return Err(probe_error);
             }
