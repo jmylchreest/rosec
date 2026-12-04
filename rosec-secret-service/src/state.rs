@@ -2536,23 +2536,32 @@ impl ServiceState {
 
     async fn refresh_cache_inner(self: &Arc<Self>) -> Result<usize, FdoError> {
         let _refresh = self.events.refresh_guard().await;
-        for _ in 0..2 {
-            let epoch = self.events.begin_refresh();
+        let original = self.events.begin_refresh();
+        let mut epoch = original;
+        for attempt in 0..2 {
             let outcomes = self.fetch_entries(self.providers_ordered()).await?;
             if self.commit_cache_refresh(epoch, outcomes) {
                 self.register_current_items().await?;
                 self.update_cache_time()?;
-                return Ok(self
-                    .cache
-                    .items
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .len());
+                break;
             }
+            let Some(next) = self.events.retry_refresh(original) else {
+                // Return the state published by the superseding mutation.
+                break;
+            };
+            if attempt == 1 {
+                return Err(FdoError::Failed(
+                    "Inventory changed during full refresh".into(),
+                ));
+            }
+            epoch = next;
         }
-        Err(FdoError::Failed(
-            "Inventory changed during full refresh".into(),
-        ))
+        Ok(self
+            .cache
+            .items
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len())
     }
 
     pub(crate) async fn refresh_provider_inventory(
@@ -2560,8 +2569,9 @@ impl ServiceState {
         provider: &Arc<dyn Provider>,
     ) -> Result<(), FdoError> {
         // The epoch rejects stale results without waiting for a full refresh.
+        let original = self.events.begin_refresh();
+        let mut epoch = original;
         for _ in 0..2 {
-            let epoch = self.events.begin_refresh();
             if !self.provider_is_current(provider.id(), provider) {
                 return Err(FdoError::Failed(
                     "Provider was replaced during refresh".into(),
@@ -2571,6 +2581,10 @@ impl ServiceState {
             if self.commit_cache_refresh(epoch, outcomes) {
                 return self.register_current_items().await;
             }
+            let Some(next) = self.events.retry_refresh(original) else {
+                break;
+            };
+            epoch = next;
         }
         Err(FdoError::Failed(
             "Inventory changed during provider refresh".into(),
