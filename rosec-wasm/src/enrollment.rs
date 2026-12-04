@@ -930,7 +930,10 @@ impl Enrollment {
 
     pub(crate) fn require_snapshot_access(&self) -> Result<(), ProviderError> {
         let owner = self.current_owner()?;
-        if owner.offline_cache_disabled || owner.snapshot_suspended {
+        if owner.offline_cache_disabled {
+            return Err(ProviderError::NotSupported);
+        }
+        if owner.snapshot_suspended {
             return Err(ProviderError::Locked);
         }
         Ok(())
