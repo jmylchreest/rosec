@@ -1603,7 +1603,22 @@ mod tests {
                         provider.remove_login_password(grant, id).await.unwrap();
                     };
                     assert!(provider.login_password_slot().is_err());
-                    remove(&ids[0]).await;
+                    let marker = slot_path.with_extension("login-slots.pending");
+                    std::fs::write(&marker, b"").unwrap();
+                    assert!(provider.hardware_entries().await.unwrap().is_empty());
+                    let stored = provider.cache_hardware_enrollments().await.unwrap();
+                    assert_eq!(stored.len(), 2);
+                    assert!(stored.iter().all(|(_, _, suspended)| *suspended));
+                    let removed = &stored
+                        .iter()
+                        .find(|(_, label, _)| label == "key 1")
+                        .unwrap()
+                        .0;
+                    remove(removed).await;
+                    let remaining = provider.cache_hardware_enrollments().await.unwrap();
+                    assert_eq!(remaining, vec![(ids[1].clone(), "key 2".into(), true)]);
+                    assert!(provider.hardware_entries().await.unwrap().is_empty());
+                    std::fs::remove_file(&marker).unwrap();
                     std::fs::write(&slot_path, &password_slot).unwrap();
                     remove(&login).await;
                     assert!(provider.login_password_slot().unwrap().is_none());

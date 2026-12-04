@@ -238,9 +238,11 @@ by a masked PIN prompt and a cancellable touch dialog for a key.
 Use `--entry ENTRY_ID` with a named provider to select its wrapping entry.
 The optional `--device` selects a physical device for the current invocation.
 `--local-only` limits the unlock sweep to local keys and fresh snapshots.
-Hardware unlock verifies the running daemon before requesting credentials.
-If verification fails, check that the installed daemon and identity verifier
-match. Native wrapping-entry removal also requires a matching daemon with
+Every unlock mode verifies the running daemon before reading provider status or requesting credentials.
+Suspended cache keys appear as `[suspended]` in the password list. You can remove
+one by its entry ID after online authentication. Unlock offers only active keys.
+The running daemon must match a trusted, root-owned installation. After an
+upgrade, restart the user service so it runs the installed binary. Native wrapping-entry removal also requires a matching daemon with
 password-pipe support.
 
 **Version compatibility.** A local vault with a security key uses format v5.

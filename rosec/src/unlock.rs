@@ -21,32 +21,13 @@ pub async fn run(
     prefer_fido: bool,
     device: Option<&std::path::Path>,
 ) -> Result<()> {
-    let conn = conn().await?;
-
-    let mut proxy = if prefer_fido {
-        crate::hardware::verified_proxy(conn.clone()).await?
-    } else {
-        zbus::Proxy::new(
-            &conn,
-            "org.freedesktop.secrets",
-            "/org/rosec/Daemon",
-            "org.rosec.Daemon",
-        )
-        .await?
-    };
-    let mut providers = provider_status_entries(&proxy).await?;
+    let proxy = crate::hardware::verified_proxy(conn().await?).await?;
+    let providers = provider_status_entries(&proxy).await?;
     let devices = if !password_only && hardware_providers(&providers).next().is_some() {
         crate::hardware::sweep_devices(device)?
     } else {
         Vec::new()
     };
-    if !devices.is_empty() && !prefer_fido {
-        // Automatic discovery has found a key. Bind the hardware ceremony and
-        // any subsequent password prompt to the same verified connection.
-        proxy = crate::hardware::verified_proxy(conn).await?;
-        providers = provider_status_entries(&proxy).await?;
-    }
-
     if providers.is_empty() {
         println!("No providers configured. Run `rosec provider add <kind>` to add one.");
         return Ok(());
@@ -71,8 +52,24 @@ pub async fn run(
     )
     .await?;
 
-    type ResultEntry = (String, bool, String); // (provider_id, success, message)
+    let results = password_unlock(&proxy, gui, local_only).await?;
 
+    for (id, success, message) in &results {
+        if *success || gui {
+            println!("  {id}: {message}");
+        }
+    }
+    if !hardware_success && !results.is_empty() && results.iter().all(|(_, success, _)| !success) {
+        anyhow::bail!("No providers were unlocked");
+    }
+    Ok(())
+}
+
+async fn password_unlock(
+    proxy: &zbus::Proxy<'_>,
+    gui: bool,
+    local_only: bool,
+) -> Result<Vec<(String, bool, String)>> {
     // Both methods run the same walk inside rosecd and return the same tuples;
     // they differ only in where the daemon renders its prompts.
     let reply = if gui {
@@ -95,7 +92,7 @@ pub async fn run(
         };
         proxy.call(method, &(tty_fd,)).await
     };
-    let results: Vec<ResultEntry> = reply.map_err(|error| {
+    reply.map_err(|error| {
         let unknown_method = match &error {
             zbus::Error::MethodError(name, ..) => {
                 name.as_str() == "org.freedesktop.DBus.Error.UnknownMethod"
@@ -110,15 +107,47 @@ pub async fn run(
         } else {
             error.into()
         }
-    })?;
+    })
+}
 
-    for (id, success, message) in &results {
-        if *success || gui {
-            println!("  {id}: {message}");
+#[cfg(test)]
+mod tests {
+    use crate::private_bus::PrivateBus;
+    use std::sync::Arc;
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn local_only_never_falls_back_to_an_older_daemons_unlock_method() {
+        struct Legacy(Arc<std::sync::atomic::AtomicBool>);
+        #[zbus::interface(name = "org.rosec.Daemon")]
+        impl Legacy {
+            fn unlock_with_prompt(&self) -> Vec<(String, bool, String)> {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+                Vec::new()
+            }
         }
+        let bus = PrivateBus::new();
+        let online = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let _server = zbus::connection::Builder::address(bus.address.as_str())
+            .name("org.freedesktop.secrets")
+            .serve_at("/org/rosec/Daemon", Legacy(Arc::clone(&online)))
+            .build()
+            .await
+            .unwrap();
+        let conn = zbus::connection::Builder::address(bus.address.as_str())
+            .build()
+            .await
+            .unwrap();
+        let proxy = zbus::Proxy::new(
+            &conn,
+            "org.freedesktop.secrets",
+            "/org/rosec/Daemon",
+            "org.rosec.Daemon",
+        )
+        .await
+        .unwrap();
+        let error = super::password_unlock(&proxy, true, true)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("Upgrade rosecd"));
+        assert!(!online.load(std::sync::atomic::Ordering::SeqCst));
     }
-    if !hardware_success && !results.is_empty() && results.iter().all(|(_, success, _)| !success) {
-        anyhow::bail!("No providers were unlocked");
-    }
-    Ok(())
 }

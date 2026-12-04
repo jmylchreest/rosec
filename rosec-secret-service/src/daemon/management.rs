@@ -870,6 +870,22 @@ impl RosecManagement {
             .await?
     }
 
+    /// Management inventory excludes key material and retains suspended enrollments.
+    async fn cache_hardware_enrollments(
+        &self,
+        provider_id: String,
+    ) -> Result<Vec<(String, String, bool)>, FdoError> {
+        let provider = self.provider_with_capability(&provider_id, Capability::LoginPassword)?;
+        self.state
+            .run_on_tokio(async move {
+                provider
+                    .cache_hardware_enrollments()
+                    .await
+                    .map_err(local_password_error)
+            })
+            .await?
+    }
+
     async fn add_hardware_entry(
         &self,
         provider_id: String,

@@ -243,7 +243,7 @@ pub(super) async fn verified_proxy(conn: zbus::Connection) -> Result<zbus::Proxy
     .await?;
     rosec_pam::verified_daemon_proxy(conn, rosec_pam::system_identity::identify)
         .await
-        .context("verify rosecd before security key unlock or enrollment")
+        .context("verify rosecd before unlock or security key enrollment")
 }
 
 pub async fn enroll(id: &str, device: Option<&Path>, label: Option<String>) -> Result<()> {
@@ -480,16 +480,12 @@ pub async fn unlock_available<'a>(
 }
 
 #[cfg(test)]
-#[path = "../../tests/support/private_bus.rs"]
-mod private_bus;
-
-#[cfg(test)]
 mod tests {
     use super::*;
 
     #[tokio::test]
     async fn no_device_skips_provider_entry_queries() {
-        let bus = private_bus::PrivateBus::new();
+        let bus = crate::private_bus::PrivateBus::new();
         let conn = zbus::connection::Builder::address(bus.address.as_str())
             .build()
             .await

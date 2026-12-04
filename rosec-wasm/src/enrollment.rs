@@ -610,17 +610,19 @@ impl Enrollment {
         }))
     }
 
-    pub(crate) fn hardware_slots(&self) -> Result<Vec<HardwareSlot>, ProviderError> {
+    pub(crate) fn stored_hardware(&self) -> Result<(Vec<HardwareSlot>, bool), ProviderError> {
         let _guard = self.current_guard()?;
         let owner = self.current_owner()?;
-        if owner.offline_cache_disabled
+        let suspended = owner.offline_cache_disabled
             || owner.active_epoch.is_none()
             || owner.active_epoch != self.epoch(&owner)?
-            || login_slot::has_suspension_marker(&self.storage_id)?
-        {
-            return Ok(Vec::new());
-        }
-        Ok(owner.hardware)
+            || login_slot::has_suspension_marker(&self.storage_id)?;
+        Ok((owner.hardware, suspended))
+    }
+
+    pub(crate) fn hardware_slots(&self) -> Result<Vec<HardwareSlot>, ProviderError> {
+        let (slots, suspended) = self.stored_hardware()?;
+        Ok(if suspended { Vec::new() } else { slots })
     }
 
     pub(crate) fn save_hardware(

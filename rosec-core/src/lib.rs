@@ -1513,6 +1513,14 @@ pub trait Provider: Send + Sync {
         Err(ProviderError::NotSupported)
     }
 
+    /// Stored cache key IDs and labels for management, including suspended enrollments.
+    /// The final field is true when the enrollment is suspended.
+    async fn cache_hardware_enrollments(
+        &self,
+    ) -> Result<Vec<(String, String, bool)>, ProviderError> {
+        Err(ProviderError::NotSupported)
+    }
+
     async fn add_hardware_entry(
         &self,
         _current: &[u8],

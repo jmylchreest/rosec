@@ -20,6 +20,9 @@ mod hardware;
 mod inspect;
 mod item;
 mod lock;
+#[cfg(test)]
+#[path = "../../tests/support/private_bus.rs"]
+mod private_bus;
 mod provider;
 mod search;
 mod status;

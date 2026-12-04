@@ -1755,6 +1755,17 @@ impl Provider for WasmProvider {
             .collect())
     }
 
+    async fn cache_hardware_enrollments(
+        &self,
+    ) -> Result<Vec<(String, String, bool)>, ProviderError> {
+        self.active_login_binding()?;
+        let (slots, suspended) = self.slot_owner()?.stored_hardware()?;
+        Ok(slots
+            .into_iter()
+            .map(|slot| (slot.wrapper.id, slot.wrapper.label, suspended))
+            .collect())
+    }
+
     async fn enroll_cache_hardware(
         &self,
         authorization: u128,

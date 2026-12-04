@@ -105,15 +105,16 @@ async fn run(bus: &PrivateBus, args: &[&str]) -> std::process::Output {
     .unwrap()
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn explicit_hardware_sweep_rejects_unverified_owner_before_password_fallback() {
+async fn unlock_rejects_unverified_owner_before_provider_discovery_or_prompt() {
     struct Unverified(Arc<Mutex<Vec<String>>>);
     #[zbus::interface(name = "org.rosec.Daemon")]
     impl Unverified {
         fn provider_list(&self) -> Vec<ProviderEntry> {
+            self.0.lock().unwrap().push("list".into());
             vec![(
                 "work".into(),
                 "Work".into(),
-                "local".into(),
+                "fixture".into(),
                 true,
                 false,
                 false,
@@ -135,50 +136,18 @@ async fn explicit_hardware_sweep_rejects_unverified_owner_before_password_fallba
         .build()
         .await
         .unwrap();
-    let output = run(&bus, &["unlock", "--gui", "--fido2"]).await;
-    assert!(
-        !output.status.success(),
-        "unverified daemon accepted the fallback"
-    );
-    assert!(calls.lock().unwrap().is_empty());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("verify rosecd"));
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn local_only_never_falls_back_to_an_older_daemons_unlock_method() {
-    struct Legacy(Arc<std::sync::atomic::AtomicBool>);
-    #[zbus::interface(name = "org.rosec.Daemon")]
-    impl Legacy {
-        fn provider_list(&self) -> Vec<ProviderEntry> {
-            vec![(
-                "work".into(),
-                "Work".into(),
-                "fixture".into(),
-                true,
-                false,
-                false,
-                0,
-                0,
-                vec![],
-            )]
-        }
-        fn unlock_with_prompt(&self) -> Vec<(String, bool, String)> {
-            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
-            Vec::new()
-        }
+    for args in [
+        vec!["unlock"],
+        vec!["unlock", "--gui"],
+        vec!["unlock", "--gui", "--fido2"],
+        vec!["unlock", "--gui", "--password-only"],
+        vec!["unlock", "--gui", "--local-only"],
+    ] {
+        let output = run(&bus, &args).await;
+        assert!(!output.status.success(), "{args:?}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("verify rosecd"));
+        assert!(calls.lock().unwrap().is_empty());
     }
-    let bus = PrivateBus::new();
-    let online = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let _server = zbus::connection::Builder::address(bus.address.as_str())
-        .name("org.freedesktop.secrets")
-        .serve_at("/org/rosec/Daemon", Legacy(Arc::clone(&online)))
-        .build()
-        .await
-        .unwrap();
-    let output = run(&bus, &["unlock", "--gui", "--local-only"]).await;
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("Upgrade rosecd"));
-    assert!(!online.load(std::sync::atomic::Ordering::SeqCst));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -509,11 +478,8 @@ async fn hardware_removal_preflight_is_independent_of_an_unreadable_login_passwo
                 "Malformed login-password wrapper".into(),
             ))
         }
-        fn hardware_entries_with_labels(
-            &self,
-            _id: &str,
-        ) -> Vec<(String, String, Vec<u8>, Vec<u8>)> {
-            vec![("key".into(), "Daily key".into(), vec![1], vec![0; 32])]
+        fn cache_hardware_enrollments(&self, _id: &str) -> Vec<(String, String, bool)> {
+            vec![("key".into(), "Daily key".into(), true)]
         }
     }
     struct Caps;
@@ -542,7 +508,7 @@ async fn hardware_removal_preflight_is_independent_of_an_unreadable_login_passwo
         .lines()
         .find(|line| line.contains("Daily key"))
         .expect("readable hardware entry");
-    assert!(row.contains("Security key"));
+    assert!(row.contains("Security key") && row.contains("[suspended]"));
     let id = row.split_whitespace().next().unwrap();
     let hardware = run(&bus, &["provider", "work", "password", "remove", id]).await;
     assert!(String::from_utf8_lossy(&hardware.stdout).contains("Daily key"));
