@@ -80,7 +80,7 @@ async fn run() -> Result<()> {
         &config_path,
         &config,
         &policy_for,
-        true,
+        None,
     )?;
     if let Err(error) =
         rosec_wasm::enrollment::reconcile_with_policies(&config_path, &mut config, &policy_for)
@@ -1662,7 +1662,7 @@ async fn config_watcher(
             &config_path,
             &new_config,
             &policy_for,
-            false,
+            Some((&state.live_config(), &loader.blocked_cache_policies)),
         ) {
             Ok(blocked) => blocked,
             Err(error) => {
