@@ -73,6 +73,8 @@ pub(crate) struct Enrollment {
     logout: LogoutReceipt,
     pub(crate) storage_id: String,
     pub(crate) cache_id: String,
+    /// Proton can confirm lost vault access independently of a rejected PAT.
+    fence_primary_snapshot: bool,
     /// Set when this instance attaches before the revoked files can be removed.
     pub(crate) cache_cleanup_pending: bool,
     pub(crate) binding: [u8; 32],
@@ -270,6 +272,11 @@ struct Owner {
     snapshot_key: Option<[u8; 32]>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     offline_cache_disabled: bool,
+    /// Fail closed across restart or uncertain remote authorization. A known
+    /// temporary error restores the prior state. A new online snapshot can
+    /// lift an authoritative denial only after its encrypted bytes commit.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    snapshot_suspended: bool,
 }
 
 pub(crate) enum SnapshotRevision<'a> {
@@ -280,6 +287,7 @@ pub(crate) enum SnapshotRevision<'a> {
 pub(crate) struct SessionCheck {
     revision: u64,
     previous_grant_floor: u64,
+    previous_snapshot_suspended: bool,
     previous_epoch: Option<u128>,
     previous_tag: Option<[u8; 32]>,
 }
@@ -639,7 +647,12 @@ impl Enrollment {
                 *rev = owner.revision;
             }
         }
-        publish()
+        let value = publish()?;
+        if owner.snapshot_suspended {
+            owner.snapshot_suspended = false;
+            self.write_owner(&owner)?;
+        }
+        Ok(value)
     }
 
     pub(crate) fn save_slot(
@@ -693,6 +706,10 @@ impl Enrollment {
             return Err(ProviderError::Locked);
         }
         let previous_grant_floor = owner.confirmed_since.unwrap_or(owner.revision);
+        let previous_snapshot_suspended = owner.snapshot_suspended;
+        if self.fence_primary_snapshot && !owner.offline_cache_disabled {
+            owner.snapshot_suspended = true;
+        }
         let previous_epoch = owner.active_epoch;
         let previous_tag = owner.active_tag;
         // A durably disabled owner with no active slot already fences offline unlock.
@@ -705,6 +722,7 @@ impl Enrollment {
         Ok(SessionCheck {
             revision: owner.revision,
             previous_grant_floor,
+            previous_snapshot_suspended,
             previous_epoch,
             previous_tag,
         })
@@ -718,12 +736,14 @@ impl Enrollment {
         let _guard = lock(&self.directory)?;
         let mut owner = self.current_owner()?;
         if owner.revision == check.revision
-            && (check.previous_tag.is_some()
+            && (check.previous_snapshot_suspended != owner.snapshot_suspended
+                || check.previous_tag.is_some()
                 || (confirmed && check.previous_grant_floor < owner.revision))
         {
             if confirmed {
                 owner.confirmed_since = Some(check.previous_grant_floor);
             }
+            owner.snapshot_suspended = check.previous_snapshot_suspended;
             owner.active_epoch = check.previous_epoch;
             owner.active_tag = check.previous_tag;
             self.write_owner(&owner)?;
@@ -841,6 +861,7 @@ impl Enrollment {
                     active_tag: None,
                     snapshot_key: None,
                     offline_cache_disabled: false,
+                    snapshot_suspended: false,
                     logout_id: None,
                 };
                 if crate::login_slot_policy::registration_field(&expected.kind).is_some()
@@ -868,6 +889,7 @@ impl Enrollment {
             record_name: record.into_owned(),
             logout,
             storage_id: owner.storage_id(),
+            fence_primary_snapshot: expected.kind == "protonpass",
             cache_id: format!("scoped:{}", hex(&binding)),
             cache_cleanup_pending: expected.offline_cache_enabled() && owner.offline_cache_disabled,
             binding,
@@ -902,6 +924,14 @@ impl Enrollment {
     pub(crate) fn require_cache_enabled(&self) -> Result<(), ProviderError> {
         if self.current_owner()?.offline_cache_disabled {
             return Err(ProviderError::NotSupported);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn require_snapshot_access(&self) -> Result<(), ProviderError> {
+        let owner = self.current_owner()?;
+        if owner.offline_cache_disabled || owner.snapshot_suspended {
+            return Err(ProviderError::Locked);
         }
         Ok(())
     }

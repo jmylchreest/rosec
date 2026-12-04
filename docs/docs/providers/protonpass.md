@@ -113,6 +113,16 @@ fields, so use it only when you intend to display their contents. Configuration,
 fixture builds, the HTTP policy and isolated-daemon instructions are in
 the [development checks](#development-checks) below. No credentials belong in TOML.
 
+### Sync recovery
+
+A complete sync replaces the prior inventory, including removals. If a
+connection fails, Proton throttles requests, or its servers are temporarily
+unavailable, an enabled offline cache lets you keep reading the last confirmed
+snapshot. Scheduled and manual sync can recover the session. The configured
+maximum age runs from the last successful sync or online unlock, including
+while the daemon is running. Failed attempts do not extend it. With offline
+caching disabled, a failed fetch locks the provider.
+
 ### Unlock the offline cache at Linux login
 
 With offline caching enabled, run:
@@ -146,9 +156,11 @@ pass-cli personal-access-token delete --personal-access-token-id PAT_ID
 pass-cli logout
 ```
 
-You can also manage or delete tokens in Proton Pass web. When Proton rejects the
-currently registered token during online unlock or sync, rosec suspends PAM
-access to the snapshot. A machine that is offline cannot observe the rejection. Disable
+You can also manage or delete tokens in Proton Pass web. Proton checks the PAT when opening a new session.
+A rejected saved PAT requires re-registration. If Proton denies access to vault
+data or rejects the session refresh, rosec locks the provider and suspends its
+offline snapshot. Unlock online with the existing registration to fetch the
+current vault and enroll the Linux login password again if needed. A machine that is offline cannot observe the rejection. Disable
 offline caching and remove the provider/local cache if that is your desired policy.
 An empty item list usually means no vault grant; a rejected token may be expired,
 revoked, or the wrong token type. A wrong local passphrase leaves the encrypted

@@ -127,6 +127,10 @@ impl fmt::Debug for UnlockRequest {
 /// Returned by `unlock`, `lock`, `sync`.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct SimpleResponse {
+    /// The sign-in endpoint rejected a registration credential, independently
+    /// of any subsequent item authorization or session refresh.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub registration_rejected: bool,
     pub ok: bool,
     #[serde(default)]
     pub error: Option<String>,
@@ -605,6 +609,9 @@ pub struct ExportCacheResponse {
 /// the inner blob back to the guest to restore its in-memory state.
 #[derive(Serialize, Deserialize)]
 pub struct RestoreCacheRequest {
+    /// Proton enforces the host-authenticated snapshot deadline on subsequent reads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retain_until_epoch_secs: Option<u64>,
     /// The same opaque blob that was returned by `export_cache`, base64.
     pub blob_b64: zeroize::Zeroizing<String>,
 }

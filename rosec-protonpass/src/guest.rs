@@ -19,6 +19,8 @@ struct State {
     session: Option<Session>,
     items: BTreeMap<String, Entry>,
     offline: bool,
+    // The host derives this deadline from its authenticated last-success time.
+    stale_until: Option<u64>,
 }
 struct Session {
     uid: Zeroizing<String>,
@@ -69,11 +71,51 @@ fn wipe_input() {
 fn fail(kind: &str, message: &str) -> Json<Value> {
     Json(json!({"ok":false,"error_kind":kind,"error":message}))
 }
+const FETCH_UNAVAILABLE: &str = "Proton vault fetch is temporarily unavailable";
+const REFRESH_UNAVAILABLE: &str = "Proton session refresh is temporarily unavailable";
+const LOGIN_UNAVAILABLE: &str = "Proton token sign-in is temporarily unavailable";
+const PAT_REJECTED: &str = "Proton rejected the personal access token";
+const REFRESH_REJECTED: &str =
+    "Proton rejected the session refresh. Unlock online to start a new session.";
+const SESSION_REJECTED: &str =
+    "Proton rejected the vault session after refresh. Unlock online to start a new session.";
+const DENIED: &str = "Proton denied access to vault data";
+const UNAUTHORIZED: &str = "Proton requires a session refresh";
+
 fn error_kind(message: &str) -> &'static str {
     match message {
-        "HTTP transport failed" | "Proton HTTP request failed" => "unavailable",
-        "Proton authorization rejected" | "Proton access token expired" => "auth_failed",
+        FETCH_UNAVAILABLE | REFRESH_UNAVAILABLE | LOGIN_UNAVAILABLE => "unavailable",
+        PAT_REJECTED | REFRESH_REJECTED | SESSION_REJECTED | DENIED => "auth_failed",
         _ => "invalid_input",
+    }
+}
+
+enum RequestStage {
+    SignIn,
+    Refresh,
+    Vault,
+}
+impl RequestStage {
+    fn unavailable(&self) -> &'static str {
+        match self {
+            Self::SignIn => LOGIN_UNAVAILABLE,
+            Self::Refresh => REFRESH_UNAVAILABLE,
+            Self::Vault => FETCH_UNAVAILABLE,
+        }
+    }
+
+    fn check(&self, status: u16) -> Result<(), &'static str> {
+        match (status, self) {
+            (200..=299, _) => Ok(()),
+            (0 | 408 | 429 | 500..=599, _) => Err(self.unavailable()),
+            (401 | 403, Self::SignIn) => Err(PAT_REJECTED),
+            (400 | 401 | 403, Self::Refresh) => Err(REFRESH_REJECTED),
+            (401, Self::Vault) => Err(UNAUTHORIZED),
+            (403, Self::Vault) => Err(DENIED),
+            (_, Self::SignIn) => Err("Proton token sign-in failed"),
+            (_, Self::Refresh) => Err("Proton session refresh failed"),
+            (_, Self::Vault) => Err("Proton vault fetch failed"),
+        }
     }
 }
 // Refresh at most once after an expired access token. Permission failures (403)
@@ -85,14 +127,18 @@ fn request(
     path: &str,
     body: Option<&[u8]>,
 ) -> Result<SensitiveJson, &'static str> {
-    let result = request_once(s, method, path, body);
-    if result.as_ref().err() != Some(&"Proton access token expired")
-        || (s.session.is_none() && !s.offline)
-    {
+    let result = request_once(s, method, path, body, RequestStage::Vault);
+    if result.as_ref().err() != Some(&UNAUTHORIZED) {
         return result;
     }
     refresh_session(s)?;
-    request_once(s, method, path, body)
+    request_once(s, method, path, body, RequestStage::Vault).map_err(|error| {
+        if error == UNAUTHORIZED {
+            SESSION_REJECTED
+        } else {
+            error
+        }
+    })
 }
 
 fn refresh_session(s: &mut State) -> Result<(), &'static str> {
@@ -105,7 +151,13 @@ fn refresh_session(s: &mut State) -> Result<(), &'static str> {
         "GrantType":"refresh_token", "RedirectURI":"https://protonmail.ch"}));
     let bytes =
         Zeroizing::new(serde_json::to_vec(&*refresh_body).map_err(|_| "Invalid refresh request")?);
-    let mut response = request_once(s, "POST", "/auth/v4/refresh", Some(&bytes))?;
+    let mut response = request_once(
+        s,
+        "POST",
+        "/auth/v4/refresh",
+        Some(&bytes),
+        RequestStage::Refresh,
+    )?;
     let uid = take_secret(&mut response, "UID")?;
     let access = take_secret(&mut response, "AccessToken")?;
     let refresh = take_secret(&mut response, "RefreshToken")?;
@@ -142,6 +194,7 @@ fn request_once(
     method: &str,
     path: &str,
     body: Option<&[u8]>,
+    stage: RequestStage,
 ) -> Result<SensitiveJson, &'static str> {
     let mut req = HttpRequest::new(format!("{}{path}", s.api))
         .with_method(method)
@@ -160,18 +213,10 @@ fn request_once(
                 );
         }
     }
-    let response = http::request::<&[u8]>(&req, body).map_err(|_| "HTTP transport failed")?;
+    let response = http::request::<&[u8]>(&req, body).map_err(|_| stage.unavailable())?;
     let code = response.status_code();
     let memory = WipedResponse(ManagedMemory::new(response.into_memory()));
-    if code == 401 {
-        return Err("Proton access token expired");
-    }
-    if code == 403 {
-        return Err("Proton authorization rejected");
-    }
-    if !(200..300).contains(&code) {
-        return Err("Proton HTTP request failed");
-    }
+    stage.check(code)?;
     // Check the host response allocation before making a second guest copy.
     if memory.0.len() > 8 * 1024 * 1024 {
         return Err("Response too large");
@@ -445,8 +490,9 @@ pub fn init(Json(v): Json<Value>) -> FnResult<Json<Value>> {
         session: None,
         items: BTreeMap::new(),
         offline: false,
+        stale_until: None,
     });
-    Ok(Json(json!({"ok":true})))
+    Ok(Json(json!({"ok":true,"user_facing_errors":true})))
 }
 #[plugin_fn]
 pub fn capabilities(_: ()) -> FnResult<Json<Value>> {
@@ -454,11 +500,30 @@ pub fn capabilities(_: ()) -> FnResult<Json<Value>> {
         json!({"capabilities":["Sync","Totp","Ssh","Fido2","OfflineCache"]}),
     ))
 }
+// Every operation which can reveal an item or key passes through this check.
+// Expiry is local even if the service is unreachable.
+fn deadline_elapsed(deadline: u64) -> bool {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(true, |now| now.as_secs() >= deadline)
+}
+
+fn accessible(state: &mut Option<State>) -> Option<&mut State> {
+    let state = state.as_mut()?;
+    if state.stale_until.is_some_and(deadline_elapsed) {
+        state.items.clear();
+        state.session = None;
+        state.offline = false;
+        state.stale_until = None;
+    }
+    (state.session.is_some() || state.offline).then_some(state)
+}
+
 #[plugin_fn]
 pub fn status(_: ()) -> FnResult<Json<Value>> {
-    let guard = STATE.lock().map_err(|_| Error::msg("State unavailable"))?;
+    let mut guard = STATE.lock().map_err(|_| Error::msg("State unavailable"))?;
     Ok(Json(
-        json!({"locked":guard.as_ref().is_none_or(|s|s.session.is_none() && !s.offline),"last_sync_epoch_secs":null}),
+        json!({"locked":accessible(&mut guard).is_none(),"last_sync_epoch_secs":null}),
     ))
 }
 #[plugin_fn]
@@ -510,11 +575,12 @@ pub fn unlock(Json(input): Json<Value>) -> FnResult<Json<Value>> {
             })
             .map_err(|_| "Invalid login request")?,
         );
-        let mut response = request(
+        let mut response = request_once(
             s,
             "POST",
             "/account/v4/personal-access-token/session",
             Some(&body),
+            RequestStage::SignIn,
         )?;
         let uid = take_secret(
             response.get_mut("Session").ok_or("Missing session")?,
@@ -544,23 +610,35 @@ pub fn unlock(Json(input): Json<Value>) -> FnResult<Json<Value>> {
         Ok(()) => Ok(Json(json!({"ok":true}))),
         Err(e) => {
             clear_session(s);
-            Ok(fail(error_kind(e), e))
+            let mut response = fail(error_kind(e), e);
+            if e == PAT_REJECTED {
+                response.0["registration_rejected"] = true.into();
+            }
+            Ok(response)
         }
     }
 }
 fn clear_session(s: &mut State) {
     s.items.clear();
     s.offline = false;
+    s.stale_until = None;
     if let Some(session) = s.session.take() {
         let retired = State {
             api: s.api.clone(),
             session: Some(session),
             items: BTreeMap::new(),
             offline: false,
+            stale_until: None,
         };
         // Best effort: local lock cannot depend on network availability. Only
         // revoke this API session; never revoke the user's PAT or other sessions.
-        let _ = request_once(&retired, "DELETE", "/core/v4/auth", None);
+        let _ = request_once(
+            &retired,
+            "DELETE",
+            "/core/v4/auth",
+            None,
+            RequestStage::Vault,
+        );
     }
 }
 #[plugin_fn]
@@ -574,7 +652,7 @@ pub fn lock(_: ()) -> FnResult<Json<Value>> {
 #[plugin_fn]
 pub fn sync(_: ()) -> FnResult<Json<Value>> {
     let mut guard = STATE.lock().map_err(|_| Error::msg("State unavailable"))?;
-    let Some(s) = guard.as_mut().filter(|s| s.session.is_some() || s.offline) else {
+    let Some(s) = accessible(&mut guard) else {
         return Ok(fail("locked", "locked"));
     };
     if s.offline {
@@ -583,17 +661,24 @@ pub fn sync(_: ()) -> FnResult<Json<Value>> {
             "Unlock again online to refresh the cached vault",
         ));
     }
-    // Drop the old plaintext snapshot before constructing its replacement. The
-    // provider serializes operations, so retaining both buys no concurrent reads.
-    s.items.clear();
+    // A host may authorize reads until a deadline on a temporary outage.
+    // Empty input from an older host retains the original lock-on-error policy.
+    let policy = serde_json::from_slice::<Value>(&extism_pdk::input_bytes()).unwrap_or_default();
     match fetch_items(s) {
         Ok(items) => {
             s.items = items;
+            s.stale_until = None;
             Ok(Json(json!({"ok":true})))
         }
-        Err(e) => {
-            clear_session(s);
-            Ok(fail(error_kind(e), e))
+        Err(error) => {
+            let deadline = policy["retain_until_epoch_secs"].as_u64();
+            if error_kind(error) == "unavailable" && deadline.is_some() {
+                s.stale_until = deadline;
+                accessible(&mut guard);
+            } else {
+                clear_session(s);
+            }
+            Ok(fail(error_kind(error), error))
         }
     }
 }
@@ -609,8 +694,8 @@ pub fn search(Json(v): Json<Value>) -> FnResult<Json<Value>> {
     search_impl(v)
 }
 fn search_impl(v: Value) -> FnResult<Json<Value>> {
-    let guard = STATE.lock().map_err(|_| Error::msg("State unavailable"))?;
-    let Some(s) = guard.as_ref().filter(|s| s.session.is_some() || s.offline) else {
+    let mut guard = STATE.lock().map_err(|_| Error::msg("State unavailable"))?;
+    let Some(s) = accessible(&mut guard) else {
         return Ok(fail("locked", "locked"));
     };
     let items: Vec<_> = s
@@ -628,8 +713,8 @@ fn search_impl(v: Value) -> FnResult<Json<Value>> {
 }
 #[plugin_fn]
 pub fn get_item_attributes(Json(v): Json<Value>) -> FnResult<Json<Value>> {
-    let guard = STATE.lock().map_err(|_| Error::msg("State unavailable"))?;
-    let Some(s) = guard.as_ref().filter(|s| s.session.is_some() || s.offline) else {
+    let mut guard = STATE.lock().map_err(|_| Error::msg("State unavailable"))?;
+    let Some(s) = accessible(&mut guard) else {
         return Ok(fail("locked", "locked"));
     };
     match v["id"].as_str().and_then(|id| s.items.get(id)) {
@@ -641,8 +726,8 @@ pub fn get_item_attributes(Json(v): Json<Value>) -> FnResult<Json<Value>> {
 }
 #[plugin_fn]
 pub fn get_secret_attr(Json(v): Json<Value>) -> FnResult<Json<Value>> {
-    let guard = STATE.lock().map_err(|_| Error::msg("State unavailable"))?;
-    let Some(s) = guard.as_ref().filter(|s| s.session.is_some() || s.offline) else {
+    let mut guard = STATE.lock().map_err(|_| Error::msg("State unavailable"))?;
+    let Some(s) = accessible(&mut guard) else {
         return Ok(fail("locked", "locked"));
     };
     let secret = v["id"]
@@ -665,8 +750,8 @@ pub fn get_secret_attr(Json(v): Json<Value>) -> FnResult<Json<Value>> {
 
 #[plugin_fn]
 pub fn list_ssh_keys(_: ()) -> FnResult<Json<Value>> {
-    let guard = STATE.lock().map_err(|_| Error::msg("State unavailable"))?;
-    let Some(s) = guard.as_ref().filter(|s| s.session.is_some() || s.offline) else {
+    let mut guard = STATE.lock().map_err(|_| Error::msg("State unavailable"))?;
+    let Some(s) = accessible(&mut guard) else {
         return Ok(fail("locked", "locked"));
     };
     let keys: Vec<_> = s.items.values().filter(|e| e.public.get("rosec:type").is_some_and(|t| t == "ssh-key"))
@@ -682,8 +767,8 @@ pub fn list_ssh_keys(_: ()) -> FnResult<Json<Value>> {
 }
 #[plugin_fn]
 pub fn get_ssh_private_key(Json(v): Json<Value>) -> FnResult<Json<Value>> {
-    let guard = STATE.lock().map_err(|_| Error::msg("State unavailable"))?;
-    let Some(s) = guard.as_ref().filter(|s| s.session.is_some() || s.offline) else {
+    let mut guard = STATE.lock().map_err(|_| Error::msg("State unavailable"))?;
+    let Some(s) = accessible(&mut guard) else {
         return Ok(fail("locked", "locked"));
     };
     match v["item_id"]
@@ -697,8 +782,8 @@ pub fn get_ssh_private_key(Json(v): Json<Value>) -> FnResult<Json<Value>> {
 }
 #[plugin_fn]
 pub fn list_fido2_credentials(_: ()) -> FnResult<Json<Value>> {
-    let guard = STATE.lock().map_err(|_| Error::msg("State unavailable"))?;
-    let Some(s) = guard.as_ref().filter(|s| s.session.is_some() || s.offline) else {
+    let mut guard = STATE.lock().map_err(|_| Error::msg("State unavailable"))?;
+    let Some(s) = accessible(&mut guard) else {
         return Ok(fail("locked", "locked"));
     };
     let credentials: Vec<_> = s.items.values().flat_map(|e| e.passkeys.iter().map(move |p| {
@@ -710,8 +795,8 @@ pub fn list_fido2_credentials(_: ()) -> FnResult<Json<Value>> {
 }
 #[plugin_fn]
 pub fn get_fido2_key(Json(v): Json<Value>) -> FnResult<Json<Value>> {
-    let guard = STATE.lock().map_err(|_| Error::msg("State unavailable"))?;
-    let Some(s) = guard.as_ref().filter(|s| s.session.is_some() || s.offline) else {
+    let mut guard = STATE.lock().map_err(|_| Error::msg("State unavailable"))?;
+    let Some(s) = accessible(&mut guard) else {
         return Ok(fail("locked", "locked"));
     };
     let credential = v["item_id"]
@@ -737,8 +822,9 @@ struct Cache {
 }
 #[plugin_fn]
 pub fn export_cache(_: ()) -> FnResult<Json<Value>> {
-    let guard = STATE.lock().map_err(|_| Error::msg("State unavailable"))?;
-    let Some(s) = guard.as_ref().filter(|s| s.session.is_some()) else {
+    let mut guard = STATE.lock().map_err(|_| Error::msg("State unavailable"))?;
+    let Some(s) = accessible(&mut guard).filter(|s| s.session.is_some() && s.stale_until.is_none())
+    else {
         return Ok(fail("locked", "Online snapshot required"));
     };
     #[derive(serde::Serialize)]
@@ -767,6 +853,13 @@ pub fn restore_cache(Json(input): Json<Value>) -> FnResult<Json<Value>> {
         return Ok(fail("invalid_input", "Not initialized"));
     };
     clear_session(s);
+    let deadline = input["retain_until_epoch_secs"].as_u64();
+    if deadline.is_some_and(deadline_elapsed) {
+        return Ok(fail(
+            "unavailable",
+            "The offline Proton snapshot has expired. Unlock online to refresh it.",
+        ));
+    }
     let result = (|| {
         let encoded = input["blob_b64"].as_str().ok_or("Missing cache")?;
         if encoded.len() > 32 * 1024 * 1024 {
@@ -786,6 +879,7 @@ pub fn restore_cache(Json(input): Json<Value>) -> FnResult<Json<Value>> {
         }
         s.items = cache.items;
         s.offline = true;
+        s.stale_until = deadline;
         Ok(())
     })();
     match result {
