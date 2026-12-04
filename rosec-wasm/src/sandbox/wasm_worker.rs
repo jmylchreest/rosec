@@ -1203,6 +1203,8 @@ mod tests {
                     .authenticate_login_password_slot(primary(), LoginPasswordSlotAction::Enroll)
                     .await
                     .unwrap();
+                // The daemon can finish a scheduled sync while the terminal waits for PAM.
+                provider.sync().await.unwrap();
                 let entry = provider
                     .enroll_login_password(handle, "login".to_string().into(), "PAM".into())
                     .await

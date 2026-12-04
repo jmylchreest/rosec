@@ -1220,7 +1220,7 @@ impl WasmProvider {
                 self.clean_revoked_slot(revision);
             }
         } else if let Some((owner, check)) = check {
-            owner.finish_session_check(check)?;
+            owner.finish_session_check(check, result.as_ref().is_ok_and(|r| r.ok))?;
         }
         result
     }

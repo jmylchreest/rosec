@@ -257,6 +257,9 @@ struct Owner {
     logout_id: Option<u128>,
     #[serde(default)]
     revision: u64,
+    // Earliest grant revision connected to this one solely by confirmed session checks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    confirmed_since: Option<u64>,
     #[serde(default)]
     active_epoch: Option<u128>,
     #[serde(default)]
@@ -274,11 +277,22 @@ pub(crate) enum SnapshotRevision<'a> {
 
 pub(crate) struct SessionCheck {
     revision: u64,
+    previous_grant_floor: u64,
     previous_epoch: Option<u128>,
     previous_tag: Option<[u8; 32]>,
 }
 
 impl Owner {
+    fn accepts_grant(&self, revision: u64) -> bool {
+        (self.confirmed_since.unwrap_or(self.revision)..=self.revision).contains(&revision)
+    }
+
+    fn advance_revision(&mut self) -> Result<(), ProviderError> {
+        self.revision = self.revision.checked_add(1).ok_or(ProviderError::Locked)?;
+        self.confirmed_since = None;
+        Ok(())
+    }
+
     fn storage_id(&self) -> String {
         format!("scoped:{:032x}", self.nonce)
     }
@@ -462,10 +476,7 @@ fn apply_cache_policy(
         owner.active_epoch = None;
         owner.active_tag = None;
         owner.snapshot_key = None;
-        owner.revision = owner
-            .revision
-            .checked_add(1)
-            .context("enrollment revision exhausted")?;
+        owner.advance_revision()?;
         write_record(path, owner)?;
     }
     if owner.offline_cache_disabled {
@@ -482,10 +493,7 @@ fn apply_cache_policy(
                 return Ok(CacheCleanup::Deferred(error));
             }
             owner.offline_cache_disabled = false;
-            owner.revision = owner
-                .revision
-                .checked_add(1)
-                .context("enrollment revision exhausted")?;
+            owner.advance_revision()?;
             write_record(path, owner)?;
         }
     }
@@ -662,7 +670,7 @@ impl Enrollment {
         let mut owner = self.current_owner()?;
         if owner.offline_cache_disabled
             || self.epoch(&owner)? != Some(epoch)
-            || owner.revision != revision
+            || !owner.accepts_grant(revision)
             || owner.snapshot_key.is_some_and(|key| key != key_id)
         {
             return Err(ProviderError::Locked);
@@ -689,6 +697,7 @@ impl Enrollment {
         {
             return Err(ProviderError::Locked);
         }
+        let previous_grant_floor = owner.confirmed_since.unwrap_or(owner.revision);
         let previous_epoch = owner.active_epoch;
         let previous_tag = owner.active_tag;
         // A durably disabled owner with no active slot already fences offline unlock.
@@ -700,15 +709,26 @@ impl Enrollment {
         }
         Ok(SessionCheck {
             revision: owner.revision,
+            previous_grant_floor,
             previous_epoch,
             previous_tag,
         })
     }
 
-    pub(crate) fn finish_session_check(&self, check: SessionCheck) -> Result<(), ProviderError> {
+    pub(crate) fn finish_session_check(
+        &self,
+        check: SessionCheck,
+        confirmed: bool,
+    ) -> Result<(), ProviderError> {
         let _guard = lock(&self.directory)?;
         let mut owner = self.current_owner()?;
-        if owner.revision == check.revision && check.previous_tag.is_some() {
+        if owner.revision == check.revision
+            && (check.previous_tag.is_some()
+                || (confirmed && check.previous_grant_floor < owner.revision))
+        {
+            if confirmed {
+                owner.confirmed_since = Some(check.previous_grant_floor);
+            }
             owner.active_epoch = check.previous_epoch;
             owner.active_tag = check.previous_tag;
             self.write_owner(&owner)?;
@@ -761,7 +781,7 @@ impl Enrollment {
     fn suspend_owner(&self, owner: &mut Owner) -> Result<(), ProviderError> {
         owner.active_epoch = None;
         owner.active_tag = None;
-        owner.revision = owner.revision.checked_add(1).ok_or(ProviderError::Locked)?;
+        owner.advance_revision()?;
         self.write_owner(owner)
     }
 
@@ -817,6 +837,7 @@ impl Enrollment {
                     configured,
                     nonce: rand::random(),
                     revision: 0,
+                    confirmed_since: None,
                     active_epoch: None,
                     active_tag: None,
                     snapshot_key: None,
@@ -940,7 +961,7 @@ impl Enrollment {
     ) -> Result<(), ProviderError> {
         let _lock = lock(&self.directory)?;
         let mut owner = self.current_owner()?;
-        if expected != owner.revision {
+        if !owner.accepts_grant(expected) {
             return Err(ProviderError::Locked);
         }
         if let Some(epoch) = epoch
@@ -1576,7 +1597,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn interrupted_session_check_requires_new_auth_even_after_cache_restore() {
+    fn only_confirmed_session_checks_preserve_pending_grants() {
         cache::tests::with_tmp_home(|| {
             let tmp = tempfile::tempdir().unwrap();
             let config = tmp.path().join("config.toml");
@@ -1584,12 +1605,12 @@ pub(crate) mod tests {
             let owner = attach(&config);
             let (rev, epoch) = owner.authorization().unwrap();
             let first = owner.begin_session_check(None).unwrap();
-            owner.finish_session_check(first).unwrap();
-            assert!(
-                owner
-                    .activate(rev, epoch, [0; 32], [1; 32], || Ok(()))
-                    .is_err()
-            );
+            owner.finish_session_check(first, true).unwrap();
+            let second = owner.begin_session_check(None).unwrap();
+            owner.finish_session_check(second, true).unwrap();
+            owner
+                .activate(rev, epoch, [0; 32], [1; 32], || Ok(()))
+                .unwrap();
 
             let data_key = cache::derive_cache_key(&[1; 32], "primary", &owner.cache_id).unwrap();
             let slot = login_slot::LoginSlot::wrap(
@@ -1611,7 +1632,12 @@ pub(crate) mod tests {
             let (old, epoch) = owner.authorization().unwrap();
             let clean = owner.begin_session_check(None).unwrap();
             assert!(owner.require_active(tag).is_err());
-            owner.finish_session_check(clean).unwrap();
+            owner.finish_session_check(clean, true).unwrap();
+            owner.require_active(tag).unwrap();
+            let (pending, _) = owner.authorization().unwrap();
+            let failed = owner.begin_session_check(None).unwrap();
+            owner.finish_session_check(failed, false).unwrap();
+            assert!(owner.remove_slot(pending, Some(epoch)).is_err());
             owner.require_active(tag).unwrap();
             let (pending, _) = owner.authorization().unwrap();
             let _interrupted = owner.begin_session_check(None).unwrap();
@@ -1637,8 +1663,9 @@ pub(crate) mod tests {
                 );
             }
             let later = restarted.begin_session_check(None).unwrap();
-            restarted.finish_session_check(later).unwrap();
+            restarted.finish_session_check(later, true).unwrap();
             assert!(restarted.require_active(tag).is_err());
+            assert!(restarted.remove_slot(pending, Some(epoch)).is_err());
             let (fresh, epoch) = restarted.authorization().unwrap();
             restarted
                 .activate(fresh, epoch, [0; 32], tag, || Ok(()))
