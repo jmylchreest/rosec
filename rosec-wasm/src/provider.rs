@@ -442,7 +442,7 @@ impl WasmProvider {
     ) -> Result<Option<std::fs::File>, ProviderError> {
         let guard = self.unlock_owner_guard(revision, slot_tag)?;
         if let Some(owner) = &self.enrollment {
-            owner.require_cache_enabled()?;
+            owner.require_snapshot_access()?;
         }
         Ok(guard)
     }
@@ -488,6 +488,7 @@ impl WasmProvider {
             })?;
             // The worker can discard a queued request before calling the guest.
             let request = RestoreCacheRequest {
+                retain_until_epoch_secs: self.proton_cache_deadline(cache_time),
                 blob_b64: Zeroizing::new(blob.to_owned()),
             };
             (request, cache_time)
@@ -658,6 +659,25 @@ impl WasmProvider {
             && !self.cache_cleanup_pending()
     }
 
+    /// A deadline is computed only from an authenticated snapshot or successful
+    /// online sync. Retrying an outage must never renew local read access.
+    fn proton_cache_deadline(&self, confirmed_at: SystemTime) -> Option<u64> {
+        if self.config.kind != "protonpass" || !self.offline_cache_enabled() {
+            return None;
+        }
+        let age = self.config.cache.max_age();
+        if age.is_zero() {
+            return Some(u64::MAX);
+        }
+        Some(
+            confirmed_at
+                .duration_since(UNIX_EPOCH)
+                .ok()?
+                .as_secs()
+                .saturating_add(age.as_secs()),
+        )
+    }
+
     fn cache_cleanup_pending(&self) -> bool {
         self.enrollment.as_ref().is_some_and(|owner| {
             owner.cache_cleanup_pending && owner.require_cache_enabled().is_err()
@@ -690,6 +710,15 @@ impl WasmProvider {
                 callback();
             }
         });
+    }
+
+    fn publish_proton_locked(&self) {
+        *self.cache_key.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.registration_session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        self.publish_locked();
     }
 
     fn mark_sync_failed(&self) {
@@ -936,6 +965,7 @@ impl WasmProvider {
     fn load_active_login_slot(
         &self,
     ) -> Result<(crate::cache::login_slot::LoginSlot, u128), ProviderError> {
+        self.slot_owner()?.require_snapshot_access()?;
         let slot = self.read_login_slot()?.ok_or(ProviderError::NotFound)?;
         let epoch = self.require_active_login_slot(slot.tag)?;
         Ok((slot, epoch))
@@ -1545,12 +1575,29 @@ impl Provider for WasmProvider {
     }
 
     async fn status(&self) -> Result<ProviderStatus, ProviderError> {
+        // Keep expiry publication ordered with local restore and recovery.
+        let _operation = if self.config.kind == "protonpass" && self.offline_cache_enabled() {
+            Some(self.cache_operation.lock().await)
+        } else {
+            None
+        };
         let resp: StatusResponse = self.worker.call_json_no_input("status").await?;
+        if self.config.kind == "protonpass"
+            && resp.locked
+            && self
+                .cached
+                .swap(false, std::sync::atomic::Ordering::Relaxed)
+        {
+            self.publish_proton_locked();
+        }
         Ok(ProviderStatus {
             locked: resp.locked,
-            last_sync: resp
-                .last_sync_epoch_secs
-                .map(|s| UNIX_EPOCH + Duration::from_secs(s)),
+            last_sync: if self.config.kind == "protonpass" {
+                self.last_synced_at().map(Into::into)
+            } else {
+                resp.last_sync_epoch_secs
+                    .map(|s| UNIX_EPOCH + Duration::from_secs(s))
+            },
             cached: self.cached.load(std::sync::atomic::Ordering::Relaxed),
             offline_cache: self.offline_cache_enabled(),
             last_cache_write: *self
@@ -1792,9 +1839,14 @@ impl Provider for WasmProvider {
         };
         // Background sync — use quick mode so we don't block for ~100 s
         // on exponential backoff when the network is down.
-        self.wait_for_readiness(true)
-            .await
-            .inspect_err(|_| self.mark_sync_failed())?;
+        let proton = self.config.kind == "protonpass";
+        // Proton must observe a failed fetch so that it can enforce the cache
+        // policy and retain the session for a recoverable retry.
+        if !proton {
+            self.wait_for_readiness(true)
+                .await
+                .inspect_err(|_| self.mark_sync_failed())?;
+        }
 
         // Snapshot the cached flag before sync — if we were cached and
         // sync succeeds, we need to (re)start notifications because
@@ -1833,12 +1885,24 @@ impl Provider for WasmProvider {
             .as_ref()
             .map(|owner| owner.revision())
             .transpose()?;
-        let dispatch = self.worker.dispatch_for_generation(generation, |plugin| {
-            if !plugin.function_exists("sync") {
-                return (Err(ProviderError::NotSupported), CallOutcome::Clean);
-            }
-            call_guest_json_no_input::<SimpleResponse>(plugin, "sync")
-        });
+        let deadline = self
+            .last_synced_at()
+            .and_then(|t| self.proton_cache_deadline(t.into()));
+        let dispatch = self
+            .worker
+            .dispatch_for_generation(generation, move |plugin| {
+                if !plugin.function_exists("sync") {
+                    return (Err(ProviderError::NotSupported), CallOutcome::Clean);
+                }
+                if let Some(deadline) = deadline {
+                    return call_guest_json(
+                        plugin,
+                        "sync",
+                        &serde_json::json!({"retain_until_epoch_secs": deadline}),
+                    );
+                }
+                call_guest_json_no_input::<SimpleResponse>(plugin, "sync")
+            });
         let resp = self
             .check_remote_session(revision.as_mut(), dispatch)
             .await
@@ -1882,8 +1946,17 @@ impl Provider for WasmProvider {
             });
             Ok(())
         } else {
-            // Sync call failed — mark data as unconfirmed.
-            self.mark_sync_failed();
+            if proton
+                && self
+                    .worker
+                    .call_json_no_input::<StatusResponse>("status")
+                    .await?
+                    .locked
+            {
+                self.publish_proton_locked();
+            } else {
+                self.mark_sync_failed();
+            }
             Err(self.guest_error(resp.error, resp.error_kind))
         }
     }
@@ -2080,6 +2153,10 @@ impl Provider for WasmProvider {
     async fn check_remote_changed(&self) -> Result<bool, ProviderError> {
         // Renew an expiring snapshot through a full sync even when delta polls
         // keep finding no changes. Leave half its lifetime for retries.
+        if self.config.kind == "protonpass" {
+            // This provider fetches the complete vault on every scheduled sync.
+            return Ok(true);
+        }
         let max_age = self.config.cache.max_age();
         if self.offline_cache_enabled()
             && !max_age.is_zero()

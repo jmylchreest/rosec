@@ -605,6 +605,9 @@ pub struct ExportCacheResponse {
 /// the inner blob back to the guest to restore its in-memory state.
 #[derive(Serialize, Deserialize)]
 pub struct RestoreCacheRequest {
+    /// Proton enforces the host-authenticated snapshot deadline on subsequent reads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retain_until_epoch_secs: Option<u64>,
     /// The same opaque blob that was returned by `export_cache`, base64.
     pub blob_b64: zeroize::Zeroizing<String>,
 }

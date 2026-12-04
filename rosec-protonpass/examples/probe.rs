@@ -198,6 +198,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     (200, json!({"Code":1000}))
                 } else if current == 10 {
                     (403, json!({"Error":"synthetic permission denial"}))
+                } else if current == 16 && path == "/auth/v4/refresh" {
+                    (503, json!({}))
+                } else if current == 16 || current == 17 && path != "/auth/v4/refresh" {
+                    (401, json!({}))
+                } else if current == 17 {
+                    (403, json!({}))
+                } else if current == 18 && path.contains("&Since=") {
+                    (429, json!({}))
+                } else if current == 20 && path.contains("/item?") {
+                    drop(stream);
+                    continue;
+                } else if current == 19 && path.contains("/item?") {
+                    (403, json!({}))
                 } else if current == 11 {
                     (503, json!({"Error":"synthetic outage"}))
                 } else if path == "/account/v4/personal-access-token/session" {
@@ -244,7 +257,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         "Content":seal(&folder.write_to_bytes().unwrap(), &[4;32],rosec_protonpass::folders::FOLDER_CONTENT,5)}],"LastToken":null}}),
                     )
                 } else if path.starts_with("/pass/v1/share/share1/item?") {
-                    let mut item = fixture(current == 3, current == 14);
+                    let mut item = fixture(matches!(current, 3 | 18), current == 14);
                     if current == 12 {
                         item["FolderID"] = json!("folder1");
                         item["ItemKey"] = json!(seal(&[3; 32], &[4; 32], crypto::ITEM_KEY, 6));
@@ -313,7 +326,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     } else {
                         vec![item]
                     };
-                    let next = if bench && start + 100 < 1000 {
+                    let next = if current == 18 || bench && start + 100 < 1000 {
                         Some((start + 100).to_string())
                     } else {
                         None
@@ -552,6 +565,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "unavailable"
         );
         assert_eq!(
+            call(
+                &mut p,
+                "restore_cache",
+                json!({
+                    "blob_b64": cache["blob_b64"], "retain_until_epoch_secs": 1
+                })
+            )?["ok"],
+            false
+        );
+        assert_eq!(
+            call(&mut p, "get_item_attributes", json!({"id":"share1/item1"}))?["error_kind"],
+            "locked"
+        );
+        assert_eq!(
             call(&mut p, "restore_cache", json!({"blob_b64":"invalid"}))?["ok"],
             false
         );
@@ -699,14 +726,61 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             5,
             "one refresh and one retried share request"
         );
-        for (failure, kind) in [(10, "auth_failed"), (11, "unavailable")] {
+        // Late item-page throttling and a temporary outage during session refresh
+        // must preserve the last complete inventory and permit a successful retry.
+        for (failure, message) in [(18, "vault fetch"), (16, "session refresh")] {
+            mode.store(failure, Ordering::SeqCst);
+            let result = call(&mut p, "sync", json!({"retain_until_epoch_secs":u64::MAX}))?;
+            assert_eq!(result["error_kind"], "unavailable");
+            assert!(result["error"].as_str().unwrap().contains(message));
+            assert_eq!(call(&mut p, "status", Value::Null)?["locked"], false);
+            assert_eq!(
+                call(&mut p, "list_items", Value::Null)?["items"],
+                list["items"]
+            );
+            mode.store(0, Ordering::SeqCst);
+            assert_eq!(call(&mut p, "sync", Value::Null)?["ok"], true);
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs();
+        mode.store(18, Ordering::SeqCst);
+        assert_eq!(
+            call(&mut p, "sync", json!({"retain_until_epoch_secs":now+2}))?["error_kind"],
+            "unavailable"
+        );
+        assert_eq!(call(&mut p, "status", Value::Null)?["locked"], false);
+        std::thread::sleep(Duration::from_secs(2));
+        assert_eq!(
+            call(
+                &mut p,
+                "get_secret_attr",
+                json!({"id":"share1/item1","attr":"password"})
+            )?["error_kind"],
+            "locked"
+        );
+        assert_eq!(call(&mut p, "status", Value::Null)?["locked"], true);
+        mode.store(0, Ordering::SeqCst);
+        assert_eq!(
+            call(
+                &mut p,
+                "unlock",
+                json!({"password":"test","auth_fields":{"personal_access_token":pat.as_str()}})
+            )?["ok"],
+            true
+        );
+        for (failure, kind) in [
+            (10, "auth_failed"),
+            (11, "unavailable"),
+            (17, "auth_failed"),
+        ] {
             mode.store(failure, Ordering::SeqCst);
             let before = requests.load(Ordering::SeqCst);
             assert_eq!(call(&mut p, "sync", Value::Null)?["error_kind"], kind);
             assert_eq!(
                 requests.load(Ordering::SeqCst) - before,
-                2,
-                "failure plus logout; no refresh retry"
+                if failure == 17 { 3 } else { 2 },
+                "failed request, optional refresh, and logout"
             );
             assert_eq!(call(&mut p, "status", Value::Null)?["locked"], true);
             mode.store(0, Ordering::SeqCst);
@@ -854,6 +928,27 @@ fn host_cache_probe(
     let login = || Zeroizing::new("fixture-login".into());
     use rosec_core::LoginPasswordSlotAction::Enroll;
     tokio::runtime::Runtime::new()?.block_on(async {
+        let mut config_without_cache = config.clone();
+        config_without_cache.id = "no-cache".into();
+        config_without_cache.offline_cache = false;
+        let online_only = WasmProvider::new(config_without_cache)?;
+        online_only
+            .unlock(UnlockInput::WithRegistration {
+                password: "local".to_owned().into(),
+                registration_fields: std::collections::HashMap::from([(
+                    "personal_access_token".into(),
+                    pat.to_owned().into(),
+                )]),
+            })
+            .await?;
+        mode.store(18, Ordering::SeqCst);
+        assert!(matches!(
+            online_only.sync().await.unwrap_err().kind(),
+            rosec_core::ProviderError::Unavailable(_)
+        ));
+        assert!(online_only.status().await?.locked);
+        assert!(online_only.list_items().await.is_err());
+        mode.store(0, Ordering::SeqCst);
         let provider = open()?;
         assert!(
             provider
@@ -868,6 +963,14 @@ fn host_cache_probe(
                 Zeroizing::new(token.into()),
             )]),
         };
+        assert!(matches!(
+            provider
+                .unlock_with_login_password(login())
+                .await
+                .unwrap_err()
+                .kind(),
+            rosec_core::ProviderError::NotFound
+        ));
         // Simulate an upgrade from a host that stored the PAT under the provider ID.
         let legacy = WasmProvider::new(config.clone())?;
         legacy.unlock(register(pat)).await?;
@@ -898,6 +1001,88 @@ fn host_cache_probe(
         let [snapshot] = snapshots.as_slice() else {
             return Err("expected one encrypted vault snapshot".into());
         };
+        provider.unlock(password()).await?;
+        let confirmed = provider.last_synced_at();
+        for failure in [18, 20, 16] {
+            mode.store(failure, Ordering::SeqCst);
+            assert!(matches!(
+                provider.sync().await.unwrap_err().kind(),
+                rosec_core::ProviderError::Unavailable(_)
+            ));
+            let status = provider.status().await?;
+            assert!(!status.locked && status.cached);
+            assert_eq!(provider.last_synced_at(), confirmed);
+            assert_eq!(
+                provider
+                    .get_secret_attr(&items[0].id, "password")
+                    .await?
+                    .as_slice(),
+                b"synthetic-password"
+            );
+        }
+        mode.store(3, Ordering::SeqCst);
+        provider.sync().await?;
+        assert!(!provider.status().await?.cached);
+        assert_eq!(
+            provider
+                .get_secret_attr(&items[0].id, "password")
+                .await?
+                .as_slice(),
+            b"synthetic-updated-password"
+        );
+        let slot_path = std::fs::read_dir(snapshot.parent().unwrap())?
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "login-slots"))
+            .expect("fixture has an enrolled slot");
+        let retired_slot = std::fs::read(&slot_path)?;
+        mode.store(19, Ordering::SeqCst);
+        assert!(
+            provider
+                .sync()
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("denied access")
+        );
+        assert!(provider.status().await?.locked);
+        assert!(
+            provider
+                .get_secret_attr(&items[0].id, "password")
+                .await
+                .is_err()
+        );
+        mode.store(0, Ordering::SeqCst);
+        assert!(!slot_path.exists());
+        for restored in [false, true] {
+            if restored {
+                std::fs::write(&slot_path, &retired_slot)?;
+            }
+            let error = open()?
+                .unlock_with_login_password(login())
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error.kind(), rosec_core::ProviderError::Unavailable(_)),
+                "{error}"
+            );
+            assert!(error.to_string().contains("Authenticate online"));
+        }
+        let mut offline_config = config.clone();
+        offline_config.allowed_hosts.clear();
+        let offline = WasmProvider::new_for_config(offline_config, &root, entry)?;
+        assert!(
+            offline.unlock(password()).await.is_err(),
+            "a denied snapshot survived restart"
+        );
+        provider.unlock(password()).await?;
+        let grant = provider
+            .authenticate_login_password_slot(password(), Enroll)
+            .await?;
+        provider
+            .enroll_login_password(grant, login(), "restored".into())
+            .await?;
+        provider.lock().await?;
         let retired_snapshot = std::fs::read(snapshot)?;
         let replacement = open()?;
         let second_pat = format!(
@@ -908,13 +1093,17 @@ fn host_cache_probe(
         assert_ne!(pat, second_pat);
         mode.store(10, Ordering::SeqCst);
         assert!(matches!(
-            replacement.unlock(register(&second_pat)).await,
-            Err(rosec_core::ProviderError::AuthFailed)
+            replacement
+                .unlock(register(&second_pat))
+                .await
+                .unwrap_err()
+                .kind(),
+            rosec_core::ProviderError::AuthFailed
         ));
         mode.store(11, Ordering::SeqCst);
         assert!(matches!(
-            replacement.unlock(password()).await,
-            Err(rosec_core::ProviderError::Unavailable(_))
+            replacement.unlock(password()).await.unwrap_err().kind(),
+            rosec_core::ProviderError::Unavailable(_)
         ));
         mode.store(0, Ordering::SeqCst);
         assert!(matches!(
@@ -927,10 +1116,17 @@ fn host_cache_probe(
         replacement.lock().await?;
 
         mode.store(10, Ordering::SeqCst);
-        assert!(matches!(
-            replacement.unlock(password()).await,
-            Err(rosec_core::ProviderError::AuthFailed)
-        ));
+        let rejected_pat = replacement.unlock(password()).await.unwrap_err();
+        assert!(
+            rejected_pat
+                .to_string()
+                .contains("rejected the personal access token")
+        );
+        assert!(
+            rejected_pat
+                .to_string()
+                .contains("rosec provider auth proton.fixture --force")
+        );
         mode.store(0, Ordering::SeqCst);
         assert!(
             open()?.unlock_with_login_password(login()).await.is_err(),
