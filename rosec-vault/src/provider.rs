@@ -160,6 +160,84 @@ impl LocalVault {
         }
     }
 
+    async fn open_with_password(
+        &self,
+        password: &str,
+        create_if_missing: bool,
+    ) -> Result<(), ProviderError> {
+        if password.is_empty() {
+            return Err(ProviderError::InvalidInput(
+                "password cannot be empty".into(),
+            ));
+        }
+
+        let mut guard = self.state.write().await;
+
+        if guard.is_some() {
+            debug!("provider already unlocked");
+            return Ok(());
+        }
+
+        let lease = storage::acquire(&self.path).map_err(ProviderError::Other)?;
+        let password_bytes = password.as_bytes();
+        let (data, vault_key, wrapping_entries, disk_revision) =
+            match self.load_vault(password_bytes).await {
+                Ok(result) => result,
+                Err(ProviderError::Unavailable(_)) if create_if_missing => {
+                    info!("vault not found, creating new vault");
+                    self.create_vault(password_bytes, &lease).await?
+                }
+                Err(e) => return Err(e),
+            };
+
+        let mac_key =
+            crypto::derive_mac_key(&*vault_key).map_err(|e| ProviderError::Other(e.into()))?;
+
+        // Populate sidecar on first unlock if it wasn't already loaded.
+        // Closes the cold-start gap where SearchItems would return empty
+        // until the first item write.
+        let needs_sidecar = self
+            .metadata_cache
+            .read()
+            .map(|c| c.is_none())
+            .unwrap_or(true);
+        if needs_sidecar {
+            self.write_sidecar(&data.items);
+        }
+
+        let committed_file = read_vault_file(&self.path)
+            .await
+            .map_err(|e| ProviderError::Other(e.into()))?;
+        if storage::revision(&committed_file) != disk_revision {
+            return Err(ProviderError::Unavailable(
+                "vault changed during unlock".into(),
+            ));
+        }
+        *guard = Some(UnlockedState {
+            vault_key,
+            mac_key,
+            wrapping_entries,
+            data,
+            dirty: false,
+            disk_revision,
+            committed_file,
+            lease,
+        });
+
+        info!("provider unlocked");
+
+        let callbacks = self
+            .callbacks
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(cb) = callbacks.on_unlocked {
+            cb();
+        }
+
+        Ok(())
+    }
+
     /// Load and decrypt a vault file using the given password.
     ///
     /// Tries each wrapping entry to unwrap the vault key. The first entry whose
@@ -601,77 +679,14 @@ impl Provider for LocalVault {
             | UnlockInput::WithAuth { password, .. } => password,
         };
 
-        if password.is_empty() {
-            return Err(ProviderError::InvalidInput(
-                "password cannot be empty".into(),
-            ));
-        }
+        self.open_with_password(&password, true).await
+    }
 
-        let mut guard = self.state.write().await;
-
-        if guard.is_some() {
-            debug!("provider already unlocked");
-            return Ok(());
-        }
-
-        let lease = storage::acquire(&self.path).map_err(ProviderError::Other)?;
-        let password_bytes = password.as_bytes();
-        let (data, vault_key, wrapping_entries, disk_revision) =
-            match self.load_vault(password_bytes).await {
-                Ok(result) => result,
-                Err(ProviderError::Unavailable(_)) => {
-                    info!("vault not found, creating new vault");
-                    self.create_vault(password_bytes, &lease).await?
-                }
-                Err(e) => return Err(e),
-            };
-
-        let mac_key =
-            crypto::derive_mac_key(&*vault_key).map_err(|e| ProviderError::Other(e.into()))?;
-
-        // Populate sidecar on first unlock if it wasn't already loaded.
-        // Closes the cold-start gap where SearchItems would return empty
-        // until the first item write.
-        let needs_sidecar = self
-            .metadata_cache
-            .read()
-            .map(|c| c.is_none())
-            .unwrap_or(true);
-        if needs_sidecar {
-            self.write_sidecar(&data.items);
-        }
-
-        let committed_file = read_vault_file(&self.path)
-            .await
-            .map_err(|e| ProviderError::Other(e.into()))?;
-        if storage::revision(&committed_file) != disk_revision {
-            return Err(ProviderError::Unavailable(
-                "vault changed during unlock".into(),
-            ));
-        }
-        *guard = Some(UnlockedState {
-            vault_key,
-            mac_key,
-            wrapping_entries,
-            data,
-            dirty: false,
-            disk_revision,
-            committed_file,
-            lease,
-        });
-
-        info!("provider unlocked");
-
-        let callbacks = self
-            .callbacks
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        if let Some(cb) = callbacks.on_unlocked {
-            cb();
-        }
-
-        Ok(())
+    async fn unlock_with_login_password(
+        &self,
+        password: Zeroizing<String>,
+    ) -> Result<(), ProviderError> {
+        self.open_with_password(&password, false).await
     }
 
     async fn lock(&self) -> Result<(), ProviderError> {

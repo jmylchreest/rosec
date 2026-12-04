@@ -96,6 +96,43 @@ async fn run(bus: &PrivateBus, args: &[&str]) -> std::process::Output {
     .unwrap()
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_only_never_falls_back_to_an_older_daemons_unlock_method() {
+    struct Legacy(Arc<std::sync::atomic::AtomicBool>);
+    #[zbus::interface(name = "org.rosec.Daemon")]
+    impl Legacy {
+        fn provider_list(&self) -> Vec<ProviderEntry> {
+            vec![(
+                "work".into(),
+                "Work".into(),
+                "fixture".into(),
+                true,
+                false,
+                false,
+                0,
+                0,
+                vec![],
+            )]
+        }
+        fn unlock_with_prompt(&self) -> Vec<(String, bool, String)> {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            Vec::new()
+        }
+    }
+    let bus = PrivateBus::new();
+    let online = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let _server = zbus::connection::Builder::address(bus.address.as_str())
+        .name("org.freedesktop.secrets")
+        .serve_at("/org/rosec/Daemon", Legacy(Arc::clone(&online)))
+        .build()
+        .await
+        .unwrap();
+    let output = run(&bus, &["unlock", "--gui", "--local-only"]).await;
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Upgrade rosecd"));
+    assert!(!online.load(std::sync::atomic::Ordering::SeqCst));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn both_spellings_dispatch_identically_and_scope_instance_operations() {
     let bus = PrivateBus::new();
     let calls = Arc::new(Mutex::new(vec![]));

@@ -114,7 +114,7 @@ async fn run() -> Result<()> {
         Commands::Totp(cmd) => totp::dispatch(cmd).await,
         Commands::Inspect(args) => inspect::run(args).await,
         Commands::Lock => lock::run().await,
-        Commands::Unlock { gui } => unlock::run(gui).await,
+        Commands::Unlock { gui, local_only } => unlock::run(gui, local_only).await,
         Commands::Enable(args) => enable::cmd_enable(args),
         Commands::Disable(args) => enable::cmd_disable(args),
     }

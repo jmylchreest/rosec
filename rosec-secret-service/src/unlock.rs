@@ -214,15 +214,21 @@ pub async fn unlock_with_tty(
 
 /// Unlock all locked providers, prompting through `sink`.
 ///
-/// Implements the opportunistic sweep: if there are multiple locked providers,
-/// prompts once and tries the same password against all of them.  Any that
-/// fail (wrong password) or require registration are handled individually
-/// afterwards.
+/// Prompt once for local unlock, then attempt primary authentication for providers
+/// whose local key was missing, unmatched or expired if online fallback is enabled.
 ///
 /// This function must be called from a Tokio task context.
 pub async fn unlock_all(
     state: Arc<ServiceState>,
     sink: &CredentialSink,
+) -> Result<Vec<UnlockResult>> {
+    unlock_interactive(state, sink, false).await
+}
+
+pub(crate) async fn unlock_interactive(
+    state: Arc<ServiceState>,
+    sink: &CredentialSink,
+    local_only: bool,
 ) -> Result<Vec<UnlockResult>> {
     let providers = state.providers_ordered();
     let mut locked: Vec<_> = Vec::new();
@@ -241,241 +247,216 @@ pub async fn unlock_all(
         return Ok(Vec::new());
     }
 
-    let mut results: Vec<UnlockResult> = Vec::new();
-
-    // Single-provider fast path — go straight to targeted auth.
-    if locked.len() == 1 {
-        let provider = &locked[0];
-        let id = provider.id().to_string();
-        auth_provider_with_tty_inner(&state, sink, provider, None, false, None).await?;
-        // Sync immediately so on_sync_succeeded callbacks fire (e.g. SSH rebuild).
-        if let Err(e) = state.try_sync_provider(&id).await {
-            debug!(provider = %id, "post-unlock sync failed: {e}");
-        }
-        let message = unlock_success_message(&state, &id, "").await;
-        results.push(UnlockResult {
-            provider_id: id.clone(),
-            success: true,
-            message,
-        });
-        // auth_provider_with_tty_inner -> auth_provider already called
-        // mark_provider_unlocked + touch_activity, so no need to repeat here.
-        return Ok(results);
+    let title = format!(
+        "Unlocking {} provider{}",
+        locked.len(),
+        if locked.len() == 1 { "" } else { "s" }
+    );
+    sink.header(&format!("{title}\n"));
+    for provider in &locked {
+        sink.list_item(provider.id(), provider.name());
     }
-
-    // Multiple providers — print a header listing them all, then prompt once.
-    sink.notice("\n");
-    sink.header(&format!("Unlocking {} providers:\n", locked.len()));
-    for b in &locked {
-        sink.list_item(b.id(), b.name());
+    if local_only {
+        sink.notice("Using local unlock methods only.\n");
+    } else {
+        sink.notice("Providers may use the entered password for online authentication.\n");
     }
-
-    // Use the first provider's password field descriptor as representative for
-    // the TTY prompt (label, hidden flag, etc.).
-    let first_fields = provider_auth_fields(locked[0].as_ref());
-    let pw_field = first_fields
-        .first()
-        .ok_or_else(|| anyhow!("provider returned no auth fields"))?;
-
-    let collected = sink
-        .collect(
-            &state,
-            &format!("Unlocking {} providers", locked.len()),
-            std::slice::from_ref(pw_field),
-        )
+    let password = sink
+        .prompt_field(&state, "Unlock password", "", "password")
         .await?;
+    anyhow::ensure!(!password.is_empty(), "Unlock password must not be empty");
+    unlock_entered_password(&state, sink, locked, password, local_only).await
+}
 
-    // Extract the raw password value.  The collected map is keyed by the first
-    // provider's field ID, but other providers may use a different field name
-    // (e.g. "unlock_password" vs "password").  We must re-map the value to each
-    // provider's own password_field().id — the same approach opportunistic_sweep() uses.
-    let raw_password: Zeroizing<String> = collected
-        .values()
-        .next()
-        .cloned()
-        .ok_or_else(|| anyhow!("no password value collected"))?;
+enum Attempt {
+    Local(&'static str),
+    Skipped(String),
+    CreateVault,
+    Provider(Result<(), ProviderError>),
+}
 
-    // Track which providers need a registration flow (password already collected).
-    let mut need_registration: Vec<(String, Zeroizing<String>)> = Vec::new();
-    // Track which providers need 2FA (password already collected).
-    let mut need_2fa: Vec<(String, Zeroizing<String>)> = Vec::new();
-    // Track which providers had a plain auth failure (wrong password etc).
-    let mut need_individual: Vec<String> = Vec::new();
+fn unlock_error(error: ProviderError) -> String {
+    match error {
+        ProviderError::Other(error) => crate::state::user_facing_hint(&error),
+        error => error.to_string(),
+    }
+}
 
-    // Phase 1: try the password against all locked providers **in parallel**,
-    // each bounded by its own `unlock_timeout`.  This avoids one slow provider
-    // (e.g. slow readiness probes / API) blocking the rest.
-    let futures = locked.iter().map(|provider| {
-        let id = provider.id().to_string();
-        let pw_field_id = provider.password_field().id.to_string();
-        let timeout = provider.unlock_timeout();
-        let state = Arc::clone(&state);
-        let password = raw_password.clone();
-        async move {
-            let mut fields_for_provider = HashMap::new();
-            fields_for_provider.insert(pw_field_id, password);
-            let result =
-                tokio::time::timeout(timeout, state.try_auth_provider(&id, fields_for_provider))
-                    .await;
-            match result {
-                Ok(inner) => (id, inner),
-                Err(_elapsed) => (
-                    id,
-                    Err(ProviderError::Unavailable(format!(
-                        "unlock timed out after {}s",
-                        timeout.as_secs()
-                    ))),
-                ),
-            }
-        }
-    });
-
-    let outcomes = join_all(futures).await;
-
-    for (id, result) in outcomes {
-        match result {
+async fn try_entered_password(
+    state: &Arc<ServiceState>,
+    provider: &Arc<dyn Provider>,
+    password: &Zeroizing<String>,
+    local_only: bool,
+) -> Attempt {
+    if !state.provider_is_current(provider.id(), provider) {
+        return Attempt::Skipped("Provider was replaced during unlock".into());
+    }
+    let native = crate::daemon::supports_native_local_password(provider.as_ref());
+    let miss = if provider.capabilities().contains(&Capability::LoginPassword) {
+        match provider.unlock_with_login_password(password.clone()).await {
             Ok(()) => {
-                // Sync immediately so on_sync_succeeded callbacks fire.
-                if let Err(e) = state.try_sync_provider(&id).await {
-                    debug!(provider = %id, "post-unlock sync failed: {e}");
-                }
-                let message = unlock_success_message(&state, &id, "").await;
-                results.push(UnlockResult {
-                    provider_id: id.clone(),
-                    success: true,
-                    message,
-                });
+                return Attempt::Local("unlocked from local snapshot with enrolled login password");
             }
-            Err(error) if matches!(error.kind(), ProviderError::RegistrationRequired) => {
-                debug!(provider = %id, "registration required after opportunistic unlock");
-                need_registration.push((id, raw_password.clone()));
+            Err(error) if matches!(error.kind(), ProviderError::AuthFailed) => {
+                "Enrolled login password did not match".into()
             }
-            Err(error) if matches!(error.kind(), ProviderError::TwoFactorRequired { .. }) => {
-                debug!(provider = %id, "2FA required after opportunistic unlock");
-                need_2fa.push((id, raw_password.clone()));
+            Err(error) if matches!(error.kind(), ProviderError::NotFound) => {
+                "No enrolled login password or local snapshot".into()
             }
-            Err(error) if error.detail().is_some() => {
-                let message = error.to_string();
-                sink.notice(&format!("  {id}: {message}\n"));
-                results.push(UnlockResult {
-                    provider_id: id,
-                    success: false,
-                    message,
-                });
+            Err(error) if matches!(error.kind(), ProviderError::OfflineCacheExpired { .. }) => {
+                error.to_string()
             }
-            Err(ProviderError::AuthFailed) => {
-                sink.notice(&format!("  {id}: wrong password (skipped)\n"));
-                results.push(UnlockResult {
-                    provider_id: id.clone(),
-                    success: false,
-                    message: "wrong password".to_string(),
-                });
-            }
-            Err(ProviderError::Unavailable(ref reason)) => {
-                sink.notice(&format!("  {id}: {reason}\n"));
-                results.push(UnlockResult {
-                    provider_id: id.clone(),
-                    success: false,
-                    message: reason.clone(),
-                });
-            }
-            Err(ProviderError::NotFound) => {
-                sink.notice(&format!(
-                    "  {id}: not available — run `rosec provider auth {id}` to initialise\n"
-                ));
-                results.push(UnlockResult {
-                    provider_id: id.clone(),
-                    success: false,
-                    message: "unavailable".to_string(),
-                });
-            }
-            Err(ProviderError::Other(ref e)) => {
-                let hint = crate::state::user_facing_hint(e);
-                sink.notice(&format!("  {id}: {hint}\n"));
-                results.push(UnlockResult {
-                    provider_id: id.clone(),
-                    success: false,
-                    message: hint,
-                });
-            }
-            Err(e) => {
-                debug!(provider = %id, "opportunistic unlock failed: {e}");
-                need_individual.push(id);
-            }
+            Err(error) => return Attempt::Skipped(unlock_error(error)),
         }
-    }
-
-    // Handle providers that need registration (password already collected).
-    for (id, password) in need_registration {
-        let provider = state
-            .provider_by_id(&id)
-            .ok_or_else(|| anyhow!("provider '{id}' not found"))?;
-        let pw_field_id = provider.password_field().id.to_string();
-        // Build prefill map using this provider's own password field name.
-        let mut prefill = HashMap::new();
-        prefill.insert(pw_field_id, password);
-        auth_provider_with_tty_inner(&state, sink, &provider, Some(prefill), false, None).await?;
-        if let Err(e) = state.try_sync_provider(&id).await {
-            debug!(provider = %id, "post-unlock sync failed: {e}");
+    } else {
+        "No eligible local unlock method".into()
+    };
+    if native || provider.primary_unlock_is_local() {
+        if provider.needs_new_password_confirmation() {
+            return if local_only {
+                Attempt::Skipped("No existing vault key; create the vault with rosec unlock".into())
+            } else {
+                Attempt::CreateVault
+            };
         }
-        let message = unlock_success_message(&state, &id, "registered").await;
-        results.push(UnlockResult {
-            provider_id: id.clone(),
-            success: true,
-            message,
-        });
-    }
-
-    // Handle providers that need 2FA (password already collected — only prompt
-    // for the 2FA code, not the master password again).
-    for (id, password) in need_2fa {
-        let provider = state
-            .provider_by_id(&id)
-            .ok_or_else(|| anyhow!("provider '{id}' not found"))?;
-        let pw_field_id = provider.password_field().id.to_string();
-        let name = provider.name();
-        // Print a header so the user knows which provider needs 2FA.
-        sink.notice("\n");
-        if name.is_empty() || name == id {
-            sink.notice(&format!("Unlocking {id}\n"));
+        let result = if native {
+            provider.unlock_with_login_password(password.clone()).await
         } else {
-            sink.notice(&format!("Unlocking {id}  ({name})\n"));
+            provider
+                .unlock(rosec_core::UnlockInput::Password(password.clone()))
+                .await
+        };
+        return match result {
+            Ok(()) if native => Attempt::Local("unlocked with local vault key"),
+            Ok(()) => Attempt::Local("unlocked with local provider password"),
+            Err(error) => Attempt::Skipped(format!(
+                "{}; use the {} for '{}'",
+                unlock_error(error),
+                provider.password_field().label,
+                provider.id()
+            )),
+        };
+    }
+    if local_only {
+        return Attempt::Skipped(miss);
+    }
+    let fields = HashMap::from([(provider.password_field().id.to_owned(), password.clone())]);
+    Attempt::Provider(
+        state
+            .try_auth_provider_instance(provider, fields, None)
+            .await
+            .map(|_| ()),
+    )
+}
+
+pub(crate) async fn unlock_entered_password(
+    state: &Arc<ServiceState>,
+    sink: &CredentialSink,
+    providers: Vec<Arc<dyn Provider>>,
+    password: Zeroizing<String>,
+    local_only: bool,
+) -> Result<Vec<UnlockResult>> {
+    // Run primary attempts concurrently. Prompt for registration or 2FA in config order.
+    let attempts = join_all(providers.iter().map(|provider| async {
+        let timeout = provider.unlock_timeout();
+        tokio::time::timeout(
+            timeout,
+            try_entered_password(state, provider, &password, local_only),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            Attempt::Skipped(format!("Unlock timed out after {}s", timeout.as_secs()))
+        })
+    }))
+    .await;
+    let mut results = Vec::with_capacity(providers.len());
+    for (provider, attempt) in providers.into_iter().zip(attempts) {
+        let id = provider.id();
+        let outcome: Result<String> = match attempt {
+            Attempt::Local(message) => state
+                .finish_local_unlock(id, &provider, false)
+                .await
+                .map(|()| message.to_owned())
+                .map_err(Into::into),
+            Attempt::Skipped(reason) => Err(anyhow!(reason)),
+            Attempt::CreateVault => {
+                sink.notice(&format!(
+                    "Creating vault '{id}' with the entered password.\n"
+                ));
+                let confirm = sink
+                    .prompt_field(state, "Confirm unlock password", "", "password")
+                    .await?;
+                if confirm != password {
+                    Err(anyhow!("Vault password confirmation did not match"))
+                } else {
+                    let fields = HashMap::from([(
+                        provider.password_field().id.to_owned(),
+                        password.clone(),
+                    )]);
+                    state
+                        .try_auth_provider_instance(&provider, fields, None)
+                        .await
+                        .map(|_| "created and unlocked local vault".into())
+                        .map_err(Into::into)
+                }
+            }
+            Attempt::Provider(result) => {
+                let authenticated = match result {
+                    Ok(()) => Ok(()),
+                    Err(challenge)
+                        if matches!(
+                            challenge.kind(),
+                            ProviderError::RegistrationRequired
+                                | ProviderError::TwoFactorRequired { .. }
+                        ) =>
+                    {
+                        let fields = HashMap::from([(
+                            provider.password_field().id.to_owned(),
+                            password.clone(),
+                        )]);
+                        finish_provider_auth(
+                            state,
+                            sink,
+                            &provider,
+                            fields,
+                            Some(Err(challenge)),
+                            None,
+                        )
+                        .await
+                        .map(|_| ())
+                    }
+                    Err(error) => Err(anyhow!(unlock_error(error))),
+                };
+                match authenticated {
+                    Ok(()) if !state.provider_is_current(id, &provider) => {
+                        Err(anyhow!("Provider was replaced during unlock"))
+                    }
+                    Ok(()) => {
+                        if let Err(error) = state.try_sync_provider(id).await {
+                            debug!(provider = %id, %error, "post-unlock sync failed");
+                        }
+                        Ok(unlock_success_message(state, id, "provider password").await)
+                    }
+                    Err(error) => Err(anyhow!(
+                        "{error}; use the {} for '{}' with `rosec provider {} unlock`",
+                        provider.password_field().label,
+                        id,
+                        id
+                    )),
+                }
+            }
+        };
+        if let Err(error) = &outcome
+            && matches!(sink, CredentialSink::Tty { .. })
+        {
+            sink.notice(&format!("  {id}: {error}\n"));
         }
-        let mut prefill = HashMap::new();
-        prefill.insert(pw_field_id, password);
-        auth_provider_with_tty_inner(&state, sink, &provider, Some(prefill), false, None).await?;
-        if let Err(e) = state.try_sync_provider(&id).await {
-            debug!(provider = %id, "post-unlock sync failed: {e}");
-        }
-        let message = unlock_success_message(&state, &id, "2FA").await;
         results.push(UnlockResult {
-            provider_id: id.clone(),
-            success: true,
-            message,
+            provider_id: id.to_owned(),
+            success: outcome.is_ok(),
+            message: outcome.unwrap_or_else(|error| error.to_string()),
         });
     }
-
-    // Handle providers that need a fresh individual prompt.
-    for id in need_individual {
-        let provider = state
-            .provider_by_id(&id)
-            .ok_or_else(|| anyhow!("provider '{id}' not found"))?;
-        auth_provider_with_tty_inner(&state, sink, &provider, None, false, None).await?;
-        if let Err(e) = state.try_sync_provider(&id).await {
-            debug!(provider = %id, "post-unlock sync failed: {e}");
-        }
-        let message = unlock_success_message(&state, &id, "").await;
-        results.push(UnlockResult {
-            provider_id: id.clone(),
-            success: true,
-            message,
-        });
-    }
-
-    // mark_provider_unlocked + touch_activity are already called inside
-    // auth_provider for each successful provider unlock, so no need
-    // for a separate mark_unlocked() call here.
-
     Ok(results)
 }
 
@@ -677,7 +658,7 @@ async fn auth_provider_with_tty_inner(
         ));
     }
 
-    let mut cred_map: HashMap<String, Zeroizing<String>> = if let Some(existing) = prefill {
+    let cred_map: HashMap<String, Zeroizing<String>> = if let Some(existing) = prefill {
         // Credentials already collected by the sweep — skip prompting.
         existing
     } else {
@@ -739,6 +720,19 @@ async fn auth_provider_with_tty_inner(
         )
     };
 
+    finish_provider_auth(state, sink, provider, cred_map, auth_result, slot_action).await
+}
+
+/// Continue an existing primary authentication challenge using the entered password.
+async fn finish_provider_auth(
+    state: &Arc<ServiceState>,
+    sink: &CredentialSink,
+    provider: &Arc<dyn Provider>,
+    mut cred_map: HashMap<String, Zeroizing<String>>,
+    auth_result: Option<Result<Option<u128>, ProviderError>>,
+    slot_action: Option<LoginPasswordSlotAction>,
+) -> Result<(Zeroizing<String>, Option<u128>)> {
+    let provider_id = provider.id();
     let auth_error = auth_result
         .as_ref()
         .and_then(|r| r.as_ref().err())

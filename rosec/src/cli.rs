@@ -198,6 +198,9 @@ EXAMPLES:
         /// controlling TTY, so it works from keybindings and systemd units.
         #[arg(long)]
         gui: bool,
+        /// Use local keys and fresh enrolled snapshots only. Skip online authentication.
+        #[arg(long)]
+        local_only: bool,
     },
 
     /// Activate rosec as the Secret Service provider

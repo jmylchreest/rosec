@@ -1868,6 +1868,7 @@ impl ServiceState {
         self: &Arc<Self>,
         id: &str,
         provider: &Arc<dyn Provider>,
+        sync_after_restore: bool,
     ) -> Result<(), FdoError> {
         if !self.provider_is_current(id, provider) {
             return Err(FdoError::Failed(
@@ -1895,6 +1896,9 @@ impl ServiceState {
             if provider.status().await.map_err(map_provider_error)?.locked {
                 self.clear_provider_unlocked(id);
                 return Err(map_provider_error(ProviderError::Locked));
+            }
+            if !sync_after_restore {
+                return Ok(());
             }
             let state = Arc::clone(self);
             let id = id.to_owned();
@@ -3010,6 +3014,7 @@ pub(crate) fn map_provider_error(err: ProviderError) -> FdoError {
         // Unavailable carries a reason string already intended for callers
         // (e.g. "provider locked", "network unreachable") — pass it through.
         ProviderError::Unavailable(reason) => FdoError::Failed(reason),
+        error @ ProviderError::OfflineCacheExpired { .. } => FdoError::Failed(error.to_string()),
         // Sentinel string detected by the CLI to trigger the registration retry flow.
         ProviderError::RegistrationRequired => {
             FdoError::Failed("registration_required".to_string())
@@ -3231,6 +3236,11 @@ mod tests {
 
     #[derive(Debug, Default)]
     struct MockSync {
+        file_local: bool,
+        native: bool,
+        auth_calls: AtomicUsize,
+        local_calls: AtomicUsize,
+        interactive_local_result: std::sync::Mutex<Option<Result<(), ProviderError>>>,
         sync_results: std::sync::Mutex<VecDeque<Result<(), ProviderError>>>,
         check_results: std::sync::Mutex<VecDeque<Result<bool, ProviderError>>>,
         sync_calls: AtomicUsize,
@@ -3335,7 +3345,15 @@ mod tests {
         }
 
         fn kind(&self) -> &str {
-            "mock"
+            if self.sync.as_ref().is_some_and(|s| s.native) {
+                "local"
+            } else {
+                "mock"
+            }
+        }
+
+        fn primary_unlock_is_local(&self) -> bool {
+            self.sync.as_ref().is_some_and(|s| s.file_local)
         }
 
         async fn status(&self) -> Result<ProviderStatus, ProviderError> {
@@ -3361,8 +3379,35 @@ mod tests {
             Ok(())
         }
 
+        fn login_password_slot(&self) -> Result<Option<(String, String)>, ProviderError> {
+            Ok(self
+                .caps
+                .contains(&Capability::LoginPassword)
+                .then(|| ("id".into(), "PAM".into())))
+        }
+
+        async fn unlock_with_login_password(
+            &self,
+            password: zeroize::Zeroizing<String>,
+        ) -> Result<(), ProviderError> {
+            assert_eq!(password.as_str(), "entered");
+            let sync = self.sync.as_ref().unwrap();
+            sync.local_calls.fetch_add(1, Ordering::SeqCst);
+            let result = sync
+                .interactive_local_result
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap();
+            if result.is_ok() {
+                sync.locked.store(false, Ordering::SeqCst);
+            }
+            result
+        }
+
         async fn unlock(&self, _input: UnlockInput) -> Result<(), ProviderError> {
             if let Some(sync) = &self.sync {
+                sync.auth_calls.fetch_add(1, Ordering::SeqCst);
                 sync.locked.store(false, Ordering::SeqCst);
             }
             Ok(())
@@ -3509,6 +3554,112 @@ mod tests {
             conn,
             tokio::runtime::Handle::current(),
         ))
+    }
+
+    #[tokio::test]
+    async fn interactive_unlock_routes_each_provider_independently() {
+        use crate::unlock::{CredentialSink, unlock_entered_password};
+        use std::os::fd::AsRawFd;
+
+        for local_only in [false, true] {
+            let mut counters = Vec::new();
+            let mut providers: Vec<Arc<dyn Provider>> = Vec::new();
+            for (id, local) in [
+                ("cached", Some(Ok(()))),
+                ("different-password", Some(Err(ProviderError::AuthFailed))),
+                ("suspended", Some(Err(ProviderError::Locked))),
+                ("online", None),
+                (
+                    "expired",
+                    Some(Err(ProviderError::OfflineCacheExpired {
+                        age_days: 11,
+                        max_days: 10,
+                    })),
+                ),
+                ("missing", Some(Err(ProviderError::NotFound))),
+                (
+                    "damaged",
+                    Some(Err(ProviderError::Unavailable("invalid snapshot".into()))),
+                ),
+            ] {
+                let sync = Arc::new(MockSync::default());
+                sync.locked.store(true, Ordering::SeqCst);
+                let caps: &'static [Capability] = if local.is_some() {
+                    &[Capability::LoginPassword, Capability::Sync]
+                } else {
+                    &[Capability::Sync]
+                };
+                *sync.interactive_local_result.lock().unwrap() = local;
+                providers.push(Arc::new(MockProvider {
+                    sync: Some(Arc::clone(&sync)),
+                    ..MockProvider::configured(id, caps)
+                }));
+                counters.push(sync);
+            }
+            for (id, native) in [("private-vault", true), ("password-file", false)] {
+                let sync = Arc::new(MockSync {
+                    native,
+                    file_local: !native,
+                    ..Default::default()
+                });
+                sync.locked.store(true, Ordering::SeqCst);
+                *sync.interactive_local_result.lock().unwrap() = Some(Ok(()));
+                let caps: &'static [Capability] = if native {
+                    &[Capability::KeyWrapping]
+                } else {
+                    &[]
+                };
+                providers.push(Arc::new(MockProvider {
+                    sync: Some(Arc::clone(&sync)),
+                    ..MockProvider::configured(id, caps)
+                }));
+                counters.push(sync);
+            }
+            let state = state_with(providers.clone()).await;
+            let tty = std::fs::File::options()
+                .write(true)
+                .open("/dev/null")
+                .unwrap();
+            let sink = CredentialSink::tty(tty.as_raw_fd(), None);
+            let results = unlock_entered_password(
+                &state,
+                &sink,
+                providers,
+                "entered".to_owned().into(),
+                local_only,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                results.iter().map(|r| r.success).collect::<Vec<_>>(),
+                [
+                    true,
+                    !local_only,
+                    false,
+                    !local_only,
+                    !local_only,
+                    !local_only,
+                    false,
+                    true,
+                    true
+                ]
+            );
+            assert!(results[0].message.contains("snapshot"));
+            assert!(results[7].message.contains("local vault key"));
+            assert!(results[8].message.contains("local provider password"));
+            for (index, sync) in counters.iter().enumerate() {
+                let online = !local_only && matches!(index, 1 | 3 | 4 | 5);
+                assert_eq!(
+                    sync.auth_calls.load(Ordering::SeqCst),
+                    usize::from(online || sync.file_local)
+                );
+                assert_eq!(sync.sync_calls.load(Ordering::SeqCst), usize::from(online));
+                assert_eq!(
+                    sync.local_calls.load(Ordering::SeqCst),
+                    usize::from(index != 3 && !sync.file_local)
+                );
+            }
+        }
     }
 
     #[tokio::test]
@@ -3684,7 +3835,7 @@ mod tests {
 
         tokio::time::timeout(
             Duration::from_secs(1),
-            state.finish_local_unlock(provider.id(), &provider),
+            state.finish_local_unlock(provider.id(), &provider, true),
         )
         .await
         .expect("PAM restore must not wait for the global refresh guard")

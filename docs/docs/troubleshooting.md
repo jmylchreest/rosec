@@ -126,9 +126,24 @@ By default, readiness probes inherit the same TLS mode. You can override this
 separately with `tls_mode_probe` (accepts `"bundled"`, `"system"`, or
 `"disabled"` to skip TLS verification entirely).
 
-## Wrong password is skipped during unlock
+## A provider stays locked after `rosec unlock`
 
-The initial `rosec unlock` sweep tries one password across locked providers.
-Providers that reject it are reported as `wrong password (skipped)` without a
-second prompt. If a provider uses a different password, unlock it individually
-with `rosec provider auth <id>`.
+The command prompts once for an unlock password. Native vaults try their
+wrapping keys. Enrolled providers try their login-password slot and check
+the integrity and age of the snapshot. File providers such as GNOME Keyring
+and KeePassXC can use their own password locally when the host's effective
+policy grants no network access.
+
+If a provider has no local enrollment, the password does not match, or the
+snapshot has expired, the default command tries the same input through that
+provider's normal authentication flow. The provider may then request
+registration or a second factor. A suspended enrollment, unreadable storage,
+or damaged snapshot produces a per-provider failure. Use
+`rosec provider <id> unlock` to enter that provider's own credential directly.
+
+Use `rosec unlock --local-only` to skip all online authentication attempts.
+Each successful result identifies the local key, file-provider password, or
+enrolled snapshot that opened it. Interactive local success refreshes the local
+item inventory. Background sync can later use a provider session according to
+its configured schedule. PAM uses its own local unlock method and never
+submits the entered Linux password to a provider for online authentication.
