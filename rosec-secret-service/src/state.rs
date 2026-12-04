@@ -2536,11 +2536,26 @@ impl ServiceState {
 
     async fn refresh_cache_inner(self: &Arc<Self>) -> Result<usize, FdoError> {
         let _refresh = self.events.refresh_guard().await;
-        let epoch = self.events.begin_refresh();
-        let outcomes = self.fetch_entries(self.providers_ordered()).await?;
-        self.commit_cache_refresh(epoch, outcomes);
-        self.register_current_items().await?;
-        self.update_cache_time()?;
+        let original = self.events.begin_refresh();
+        let mut epoch = original;
+        for attempt in 0..2 {
+            let outcomes = self.fetch_entries(self.providers_ordered()).await?;
+            if self.commit_cache_refresh(epoch, outcomes) {
+                self.register_current_items().await?;
+                self.update_cache_time()?;
+                break;
+            }
+            let Some(next) = self.events.retry_refresh(original) else {
+                // Return the state published by the superseding mutation.
+                break;
+            };
+            if attempt == 1 {
+                return Err(FdoError::Failed(
+                    "Inventory changed during full refresh".into(),
+                ));
+            }
+            epoch = next;
+        }
         Ok(self
             .cache
             .items
@@ -2554,8 +2569,9 @@ impl ServiceState {
         provider: &Arc<dyn Provider>,
     ) -> Result<(), FdoError> {
         // The epoch rejects stale results without waiting for a full refresh.
+        let original = self.events.begin_refresh();
+        let mut epoch = original;
         for _ in 0..2 {
-            let epoch = self.events.begin_refresh();
             if !self.provider_is_current(provider.id(), provider) {
                 return Err(FdoError::Failed(
                     "Provider was replaced during refresh".into(),
@@ -2565,6 +2581,10 @@ impl ServiceState {
             if self.commit_cache_refresh(epoch, outcomes) {
                 return self.register_current_items().await;
             }
+            let Some(next) = self.events.retry_refresh(original) else {
+                break;
+            };
+            epoch = next;
         }
         Err(FdoError::Failed(
             "Inventory changed during provider refresh".into(),
@@ -3192,6 +3212,9 @@ mod tests {
         locked: AtomicBool,
         lock_fails: AtomicBool,
         block_sync: AtomicBool,
+        block_list_once: AtomicBool,
+        list_started: tokio::sync::Notify,
+        list_resume: tokio::sync::Notify,
         sync_started: tokio::sync::Notify,
         sync_resume: tokio::sync::Notify,
     }
@@ -3365,6 +3388,12 @@ mod tests {
         }
 
         async fn list_items(&self) -> Result<Vec<ItemMeta>, ProviderError> {
+            if let Some(sync) = &self.sync
+                && sync.block_list_once.swap(false, Ordering::SeqCst)
+            {
+                sync.list_started.notify_one();
+                sync.list_resume.notified().await;
+            }
             Ok(self.items.clone())
         }
 
@@ -3593,6 +3622,24 @@ mod tests {
         let (unlocked, locked) = state.search_items_partition(&query).unwrap();
         assert_eq!(unlocked.len(), 1);
         assert!(locked.is_empty());
+    }
+
+    #[tokio::test]
+    async fn full_refresh_retries_after_provider_refresh_commits() {
+        let control = Arc::new(MockSync::default());
+        control.block_list_once.store(true, Ordering::SeqCst);
+        let provider: Arc<dyn Provider> = Arc::new(MockProvider {
+            sync: Some(Arc::clone(&control)),
+            ..MockProvider::new(vec![meta("item", "New item", false)])
+        });
+        let unrelated: Arc<dyn Provider> = Arc::new(MockProvider::configured("other", &[]));
+        let state = state_with(vec![provider, Arc::clone(&unrelated)]).await;
+        let (full, ()) = tokio::join!(state.refresh_cache_inner(), async {
+            control.list_started.notified().await;
+            state.refresh_provider_inventory(&unrelated).await.unwrap();
+            control.list_resume.notify_one();
+        });
+        assert_eq!(full.unwrap(), 1);
     }
 
     #[tokio::test]

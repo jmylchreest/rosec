@@ -12,7 +12,15 @@ struct DomainState {
     inventory: Inventory,
     journal: ChangeJournal,
     epoch: u64,
+    last_mutation: u64,
     dirty: HashSet<String>,
+}
+
+impl DomainState {
+    fn mutated(&mut self) {
+        self.epoch += 1;
+        self.last_mutation = self.epoch;
+    }
 }
 
 /// Owns the committed view and its history. Projection readers share the same
@@ -31,6 +39,7 @@ impl<K: Eq + Hash> EventCoordinator<K> {
                 inventory: Inventory::default(),
                 journal: ChangeJournal::new(256),
                 epoch: 0,
+                last_mutation: 0,
                 dirty: HashSet::new(),
             }),
             items: Arc::new(Mutex::new(HashMap::new())),
@@ -72,7 +81,7 @@ impl<K: Eq + Hash> EventCoordinator<K> {
         if !current() {
             return;
         }
-        domain.epoch += 1;
+        domain.mutated();
         if let Some(batch) = domain.journal.invalidate_provider(provider) {
             self.revision.send_replace(batch.revision);
         }
@@ -81,13 +90,13 @@ impl<K: Eq + Hash> EventCoordinator<K> {
     pub fn note_hint(&self, provider: &str) {
         let mut domain = self.domain.lock().unwrap_or_else(|e| e.into_inner());
         domain.dirty.insert(provider.to_owned());
-        domain.epoch += 1;
+        domain.mutated();
     }
     /// Invalidate pending listings atomically with a registry mutation.
     pub fn registry_change<T>(&self, change: impl FnOnce() -> T) -> T {
         let mut domain = self.domain.lock().unwrap_or_else(|e| e.into_inner());
         let result = change();
-        domain.epoch += 1;
+        domain.mutated();
         result
     }
     pub fn remove_provider<T>(&self, id: &str, remove: impl FnOnce() -> Option<T>) -> Option<T> {
@@ -97,7 +106,7 @@ impl<K: Eq + Hash> EventCoordinator<K> {
         domain.inventory.remove_provider(id);
         domain.dirty.remove(id);
         domain.journal.forget_provider(id);
-        domain.epoch += 1;
+        domain.mutated();
         items.retain(|_, meta| meta.provider_id != id);
         if let Some(batch) = domain.journal.commit_with_provider_changes(
             &items.values().cloned().collect::<Vec<_>>(),
@@ -129,7 +138,7 @@ impl<K: Eq + Hash> EventCoordinator<K> {
                 meta.locked = locked;
             }
         }
-        domain.epoch += 1;
+        domain.mutated();
         if let Some(batch) = domain
             .journal
             .commit(&items.values().cloned().collect::<Vec<_>>())
@@ -149,7 +158,7 @@ impl<K: Eq + Hash> EventCoordinator<K> {
         let mut domain = self.domain.lock().unwrap_or_else(|e| e.into_inner());
         let mut items = self.items.lock().unwrap_or_else(|e| e.into_inner());
         let provider = edit(&mut domain.inventory, &mut items);
-        domain.epoch += 1;
+        domain.mutated();
         if let Some(batch) = domain
             .journal
             .commit(&items.values().cloned().collect::<Vec<_>>())
@@ -173,7 +182,7 @@ impl<K: Eq + Hash> EventCoordinator<K> {
             .into_iter()
             .map(|meta| ((self.key)(&meta), meta))
             .collect();
-        domain.epoch += 1;
+        domain.mutated();
     }
 
     pub async fn refresh_guard(&self) -> tokio::sync::MutexGuard<'_, ()> {
@@ -181,6 +190,12 @@ impl<K: Eq + Hash> EventCoordinator<K> {
     }
     pub fn begin_refresh(&self) -> u64 {
         self.domain.lock().unwrap_or_else(|e| e.into_inner()).epoch
+    }
+    /// Retry after competing inventory listings, while preserving locks and other
+    /// mutations that superseded the original fetch.
+    pub fn retry_refresh(&self, original: u64) -> Option<u64> {
+        let domain = self.domain.lock().unwrap_or_else(|e| e.into_inner());
+        (domain.last_mutation <= original).then_some(domain.epoch)
     }
     /// Return false when a concurrent mutation made these results stale.
     pub fn commit_refresh(
