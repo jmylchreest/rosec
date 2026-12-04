@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Run as root (or namespace root with a second mapped UID). Arguments are
-# the host binary directory and repository root. Build the release Bitwarden
+# the host binary directory, repository root, and verifier installation prefix. Build the release Bitwarden
 # guest for wasm32-wasip1 in rosec-bitwarden-pm/target first.
 set -euo pipefail
 if [[ ${1:-} != --inside ]]; then
@@ -32,7 +32,7 @@ if [[ ${1:-} != --inside ]]; then
         --ro-bind "$repo/tests/pam_handoff.sh" /src/test.sh \
         --ro-bind "$binaries/rosecd" /build/rosecd --ro-bind "$binaries/rosec" /build/rosec \
         --ro-bind "$binaries/rosec-pam-unlock" /build/rosec-pam-unlock \
-        --chdir /tmp bash /src/test.sh --inside
+        --chdir /tmp bash /src/test.sh --inside "${3:-/usr}"
     exit
 fi
 
@@ -49,7 +49,7 @@ helper=/opt/rosec/lib/rosec/rosec-pam-unlock
 install -m755 /build/rosec-pam-unlock "$helper"
 cp -r /src/pam /tmp/pam
 make -B -C /tmp/pam ROSEC_PAM_UNLOCK_PATH="$helper" pam_rosec.so pam_mock_auth.so rosec-verify-login
-install -Dm755 /tmp/pam/rosec-verify-login /usr/lib/rosec/rosec-verify-login
+make -C /tmp/pam PREFIX="$2" install-enrollment
 cat > /etc/pam.d/rosec-test <<'PAM'
 auth required /tmp/pam/pam_mock_auth.so
 auth required /tmp/pam/pam_rosec.so
@@ -81,7 +81,6 @@ export XDG_STATE_HOME=/home/pamtest/state XDG_CACHE_HOME=/home/pamtest/cache
 export DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus
 as_user() { setpriv --reuid=1000 --regid=1000 --clear-groups "$@"; }
 # Exercise the enrollment verifier against this namespace's password database.
-install -m644 /src/pam/rosec-enroll /etc/pam.d/rosec-enroll
 hash=$(printf '%s' fixture-login | openssl passwd -6 -stdin)
 printf 'pamtest:%s:19000:0:99999:7:::\n' "$hash" > /etc/shadow
 # Bubblewrap disables set-ID on /usr. Give only these verifier calls the

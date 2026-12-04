@@ -80,10 +80,12 @@ jobs:
       - name: Test PAM handoff and offline cache enrollment through the installed CLI
         if: matrix.provider == 'rosec-bitwarden-pm' && runner.environment == 'github-hosted'
         working-directory: .
+        env:
+          ROSEC_PAM_VERIFY_LOGIN_PATH: /opt/rosec/lib/rosec/rosec-verify-login
         run: |
           sudo apt-get update && sudo apt-get install -y libpam0g-dev pamtester bubblewrap iproute2
           cargo build --locked --bin rosecd --bin rosec --bin rosec-pam-unlock
-          sudo bash tests/pam_handoff.sh target/debug
+          sudo bash tests/pam_handoff.sh target/debug . /opt/rosec
       - name: Verify Proton Pass production isolation
         if: matrix.provider == 'rosec-protonpass'
         run: PROTONPASS_WASM="$PWD/target/wasm32-wasip1/release/rosec_protonpass.wasm" cargo run --locked --example probe -- --check-production

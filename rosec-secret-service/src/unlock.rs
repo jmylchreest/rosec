@@ -537,7 +537,13 @@ pub(crate) async fn verify_linux_password(password: &str) -> Result<()> {
     use std::process::Stdio;
     use tokio::io::AsyncWriteExt;
 
-    let mut verifier = tokio::process::Command::new("/usr/lib/rosec/rosec-verify-login")
+    let path =
+        option_env!("ROSEC_PAM_VERIFY_LOGIN_PATH").unwrap_or("/usr/lib/rosec/rosec-verify-login");
+    anyhow::ensure!(
+        std::path::Path::new(path).is_absolute(),
+        "The configured PAM verifier path must be absolute"
+    );
+    let mut verifier = tokio::process::Command::new(path)
         .env_clear()
         .stdin(Stdio::piped())
         .stdout(Stdio::null())

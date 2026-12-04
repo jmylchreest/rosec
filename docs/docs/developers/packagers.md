@@ -26,6 +26,14 @@ Root-started PAM unlock and password changes use a private verification worker f
 
 To support cached-provider enrollment from the CLI and helpers invoked directly as a normal user with a hardened daemon, also run `make -C contrib/pam install-identity`. It installs D-Bus activation and policy files plus a systemd unit for systems that use it. Both install targets accept `DESTDIR`, `PREFIX`, and `ROSEC_PAM_UNLOCK_PATH`. The AUR packages include standalone support.
 
+For a custom prefix, set `ROSEC_PAM_VERIFY_LOGIN_PATH` to the absolute installed verifier path when building `rosecd`. The PAM Makefile installs the verifier at `$(PREFIX)/lib/rosec/rosec-verify-login` by default and accepts the same variable for split layouts. For example:
+
+```sh
+export ROSEC_PAM_VERIFY_LOGIN_PATH=/opt/rosec/lib/rosec/rosec-verify-login
+cargo build --release --locked -p rosecd
+make -C contrib/pam PREFIX=/opt/rosec DESTDIR="$pkgdir" install
+```
+
 These paths refer to the installed system, outside the staging directory. An entry beginning with `@ORIGIN@/` is resolved from the directory containing the installed PAM helper. Only a root-owned daemon in a trusted installation qualifies. If the helper cannot verify it, OS login continues. The user can unlock the vault manually and may need to update its unlock password separately.
 
 ## How provider packages establish trust

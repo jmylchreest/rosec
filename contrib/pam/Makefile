@@ -16,6 +16,7 @@ DESTDIR ?=
 PREFIX ?= /usr
 
 ROSEC_PAM_UNLOCK_PATH ?= /usr/lib/rosec/rosec-pam-unlock
+ROSEC_PAM_VERIFY_LOGIN_PATH ?= $(PREFIX)/lib/rosec/rosec-verify-login
 
 PAM_MODULE_DIR = $(PREFIX)/lib/security
 PAM_CONFIG_DIR = /etc/pam.d
@@ -72,7 +73,7 @@ install-identity:
 		"$(DESTDIR)$(PREFIX)/lib/systemd/system/rosec-pam-identity.service"
 
 install-enrollment: rosec-verify-login
-	install -Dm755 rosec-verify-login "$(DESTDIR)/usr/lib/rosec/rosec-verify-login"
+	install -Dm755 rosec-verify-login "$(DESTDIR)$(ROSEC_PAM_VERIFY_LOGIN_PATH)"
 	install -Dm644 rosec-enroll "$(DESTDIR)$(PAM_CONFIG_DIR)/rosec-enroll"
 
 install: pam_rosec.so install-enrollment
