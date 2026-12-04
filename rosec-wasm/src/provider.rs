@@ -775,9 +775,17 @@ impl WasmProvider {
         let max_age_secs = policy.max_age_secs.min(crate::auth_cache::MAX_AGE_SECS);
         let id = self.storage_id().to_owned();
         if max_age_secs == 0 {
-            tokio::task::spawn_blocking(move || crate::auth_cache::clear(&id))
-                .await
-                .map_err(|_| ProviderError::Unavailable("Auth cache cleanup failed".into()))??;
+            let legacy = (self.config.kind == "bitwarden-pm" && self.config.id != id)
+                .then(|| self.config.id.clone());
+            tokio::task::spawn_blocking(move || {
+                crate::auth_cache::clear(&id)?;
+                if let Some(legacy) = legacy {
+                    crate::auth_cache::clear_legacy(&legacy)?;
+                }
+                Ok::<(), ProviderError>(())
+            })
+            .await
+            .map_err(|_| ProviderError::Unavailable("Auth cache cleanup failed".into()))??;
             return Ok((None, None));
         }
         let password = Zeroizing::new(password.to_owned());

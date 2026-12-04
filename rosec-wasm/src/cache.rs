@@ -463,6 +463,13 @@ pub(crate) fn store_file_path(
     Ok(root.join(format!("{name}.bin")))
 }
 
+// Linux limits each filename component to 255 bytes, including its extension.
+const MAX_FILENAME_BYTES: usize = 255;
+
+pub(crate) fn fits_legacy_filename(id: &str, suffix: &str) -> bool {
+    id.len() <= MAX_FILENAME_BYTES - suffix.len() && validate_provider_id(id).is_ok()
+}
+
 pub(crate) fn validate_provider_id(provider_id: &str) -> Result<(), ProviderError> {
     if provider_id.is_empty()
         || !provider_id

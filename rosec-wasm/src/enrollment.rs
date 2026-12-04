@@ -312,16 +312,9 @@ impl Removal {
     }
 }
 
-// Linux limits each filename component to 255 bytes, including its extension.
-const MAX_FILENAME_BYTES: usize = 255;
-
-fn fits_legacy_filename(id: &str, suffix: &str) -> bool {
-    id.len() <= MAX_FILENAME_BYTES - suffix.len() && cache::validate_provider_id(id).is_ok()
-}
-
 /// Retain existing filenames. The hash prefix is outside the legacy ID alphabet.
 fn record_name(id: &str) -> Cow<'_, str> {
-    if fits_legacy_filename(id, ".detach") {
+    if cache::fits_legacy_filename(id, ".detach") {
         Cow::Borrowed(id)
     } else {
         Cow::Owned(format!("~{}", hex(&Sha256::digest(id.as_bytes()))))
@@ -995,10 +988,10 @@ fn finish_detach(
     )?;
     let mut removed = None;
     if let Some(current) = remove_entry {
-        if crate::login_slot_policy::configured_binding(current).is_none()
-            && fits_legacy_filename(&current.id, ".bin")
+        if current.kind == "bitwarden-pm"
+            || crate::login_slot_policy::configured_binding(current).is_none()
         {
-            crate::auth_cache::clear(&current.id)?;
+            crate::auth_cache::clear_legacy(&current.id)?;
         }
         rosec_core::config_edit::remove_matching_provider(config_path, current)?;
         removed = Some(current.clone());
