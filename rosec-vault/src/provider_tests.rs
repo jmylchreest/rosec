@@ -650,7 +650,8 @@ async fn add_password_enables_second_unlock() {
 
 #[tokio::test]
 async fn hardware_entry_survives_lock_and_preserves_password_recovery() {
-    let (provider, _temp) = create_test_provider();
+    let dir = tempfile::tempdir().unwrap();
+    let provider = LocalVault::new("test", dir.path().join("vault"));
     let master = || UnlockInput::Password(Zeroizing::new("master".into()));
     let credential = rosec_core::HardwareCredential {
         credential_id: vec![3; 64],
@@ -712,6 +713,28 @@ async fn hardware_entry_survives_lock_and_preserves_password_recovery() {
     provider.lock().await.unwrap();
     provider.unlock(master()).await.unwrap();
     provider.remove_password(b"master", &entry).await.unwrap();
+    let snapshots: Vec<VaultFile> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| {
+            p.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("vault.recovery-")
+        })
+        .map(|p| serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap())
+        .collect();
+    assert_eq!(
+        snapshots.len(),
+        1,
+        "only the pre-enrollment snapshot should exist"
+    );
+    assert!(
+        snapshots[0]
+            .wrapping_entries
+            .iter()
+            .all(|e| e.hardware.is_none())
+    );
     assert_eq!(version(), 2);
     provider.lock().await.unwrap();
     assert!(provider.hardware_entries().await.unwrap().is_empty());

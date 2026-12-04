@@ -1563,7 +1563,19 @@ mod tests {
                         .unlock_with_login_password("login".to_owned().into())
                         .await
                         .unwrap();
-                    for id in [&login, &ids[0]] {
+                    let cache_path = crate::cache::store_file_path(
+                        provider.cache_id(),
+                        crate::cache::StoreKind::Vault,
+                    )
+                    .unwrap();
+                    let slot_path = std::fs::read_dir(cache_path.parent().unwrap())
+                        .unwrap()
+                        .map(|entry| entry.unwrap().path())
+                        .find(|path| path.extension().is_some_and(|ext| ext == "login-slots"))
+                        .expect("enrolled login wrapper");
+                    let password_slot = std::fs::read(&slot_path).unwrap();
+                    std::fs::write(&slot_path, b"invalid password wrapper").unwrap();
+                    let remove = async |id: &str| {
                         let grant = provider
                             .authenticate_login_password_slot(
                                 primary(),
@@ -1572,7 +1584,11 @@ mod tests {
                             .await
                             .unwrap();
                         provider.remove_login_password(grant, id).await.unwrap();
-                    }
+                    };
+                    assert!(provider.login_password_slot().is_err());
+                    remove(&ids[0]).await;
+                    std::fs::write(&slot_path, &password_slot).unwrap();
+                    remove(&login).await;
                     assert!(provider.login_password_slot().unwrap().is_none());
                     assert!(
                         provider

@@ -616,6 +616,7 @@ impl Enrollment {
         if owner.offline_cache_disabled
             || owner.active_epoch.is_none()
             || owner.active_epoch != self.epoch(&owner)?
+            || login_slot::has_suspension_marker(&self.storage_id)?
         {
             return Ok(Vec::new());
         }
@@ -1829,6 +1830,7 @@ pub(crate) mod tests {
                 .unwrap()
                 .with_extension("login-slots.pending");
             fs::create_dir(&marker).unwrap();
+            assert!(owner.hardware_slots().unwrap().is_empty());
             assert!(add_hardware().is_err());
             assert!(attach(&config).require_active(key).is_err());
             assert!(owner.require_active(login).is_err());

@@ -692,4 +692,15 @@ async fn hardware_wrapping_management_roundtrip() {
         .unwrap();
     assert!(restored);
     assert!(!vault.status().await.unwrap().locked);
+    assert!(
+        management
+            .call_method("RemovePasswordFromPipe", &("test", pipe(b"wrong"), &entry))
+            .await
+            .is_err()
+    );
+    let _: () = management
+        .call("RemovePasswordFromPipe", &("test", pipe(b"master"), &entry))
+        .await
+        .unwrap();
+    assert!(vault.hardware_entries().await.unwrap().is_empty());
 }

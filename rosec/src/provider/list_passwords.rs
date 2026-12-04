@@ -16,7 +16,7 @@ pub async fn run(vault_id: &str) -> Result<()> {
     let (entries, scope) = match management {
         PasswordManagement::Native => (
             proxy.call("ListPasswords", &(vault_id,)).await?,
-            format!("vault '{vault_id}'"),
+            format!("vault '{}'", vault_id.escape_debug()),
         ),
         PasswordManagement::LoginPassword {
             mut entries,
@@ -28,7 +28,10 @@ pub async fn run(vault_id: &str) -> Result<()> {
             let keys = super::cache_hardware_labels(&proxy, vault_id).await?;
             cache_keys.extend(keys.iter().map(|(id, _)| id.clone()));
             entries.extend(keys);
-            (entries, format!("'{vault_id}' on this installation"))
+            (
+                entries,
+                format!("'{}' on this installation", vault_id.escape_debug()),
+            )
         }
     };
 
@@ -74,7 +77,11 @@ fn print_entries(
                 None => "Wrapping entry",
             };
             let label = if label.is_empty() { "(none)" } else { label };
-            [id.as_str(), kind, label]
+            [
+                id.escape_debug().to_string(),
+                kind.to_owned(),
+                label.escape_debug().to_string(),
+            ]
         }),
     );
 }

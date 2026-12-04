@@ -44,7 +44,12 @@ impl Fixture {
     }
     fn hardware_entries_with_labels(&self, id: &str) -> Vec<(String, String, Vec<u8>, Vec<u8>)> {
         assert_eq!(id, "work");
-        vec![("key-entry".into(), "Daily key".into(), vec![1], vec![0; 32])]
+        vec![(
+            "key-entry".into(),
+            "Daily key\nstatus\u{1b}".into(),
+            vec![1],
+            vec![0; 32],
+        )]
     }
     fn list_passwords(&self, id: &str) -> Vec<(String, String)> {
         self.calls.lock().unwrap().push(format!("passwords:{id}"));
@@ -99,6 +104,46 @@ async fn run(bus: &PrivateBus, args: &[&str]) -> std::process::Output {
     .await
     .unwrap()
 }
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explicit_hardware_sweep_rejects_unverified_owner_before_password_fallback() {
+    struct Unverified(Arc<Mutex<Vec<String>>>);
+    #[zbus::interface(name = "org.rosec.Daemon")]
+    impl Unverified {
+        fn provider_list(&self) -> Vec<ProviderEntry> {
+            vec![(
+                "work".into(),
+                "Work".into(),
+                "local".into(),
+                true,
+                false,
+                false,
+                0,
+                0,
+                vec![],
+            )]
+        }
+        fn unlock_with_prompt(&self) -> Vec<(String, bool, String)> {
+            self.0.lock().unwrap().push("unlock".into());
+            vec![("work".into(), true, "unlocked".into())]
+        }
+    }
+    let bus = PrivateBus::new();
+    let calls = Arc::new(Mutex::new(vec![]));
+    let _server = zbus::connection::Builder::address(bus.address.as_str())
+        .name("org.freedesktop.secrets")
+        .serve_at("/org/rosec/Daemon", Unverified(Arc::clone(&calls)))
+        .build()
+        .await
+        .unwrap();
+    let output = run(&bus, &["unlock", "--gui", "--fido2"]).await;
+    assert!(
+        !output.status.success(),
+        "unverified daemon accepted the fallback"
+    );
+    assert!(calls.lock().unwrap().is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("verify rosecd"));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn local_only_never_falls_back_to_an_older_daemons_unlock_method() {
     struct Legacy(Arc<std::sync::atomic::AtomicBool>);
@@ -177,7 +222,27 @@ async fn both_spellings_dispatch_identically_and_scope_instance_operations() {
     assert!(
         listing
             .lines()
-            .any(|line| line.contains("Security key") && line.contains("Daily key"))
+            .any(|line| line.contains("Security key") && line.contains(r"Daily key\nstatus\u{1b}"))
+    );
+
+    let native_remove = run(
+        &bus,
+        &["provider", "personal", "password", "remove", "entry"],
+    )
+    .await;
+    assert!(!native_remove.status.success());
+    assert!(String::from_utf8_lossy(&native_remove.stderr).contains("verify rosecd"));
+    assert!(!String::from_utf8_lossy(&native_remove.stderr).contains("Current vault password"));
+
+    let remove = run(
+        &bus,
+        &["provider", "work", "password", "remove", "key-entry"],
+    )
+    .await;
+    let notice = std::str::from_utf8(&remove.stdout).unwrap();
+    assert_eq!(
+        notice.trim_end(),
+        r"Removing password entry: key-entry Daily key\nstatus\u{1b}"
     );
 
     for args in [
@@ -429,4 +494,46 @@ async fn native_password_commands_work_with_a_daemon_without_login_password_slot
             "provider 'readonly' does not support key wrapping (multiple unlock passwords)"
         )
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hardware_removal_preflight_is_independent_of_an_unreadable_login_password_slot() {
+    struct Damaged;
+    #[zbus::interface(name = "org.rosec.Daemon")]
+    impl Damaged {
+        fn password_management(
+            &self,
+            _id: &str,
+        ) -> zbus::fdo::Result<rosec_core::PasswordManagementStatus> {
+            Err(zbus::fdo::Error::Failed(
+                "Malformed login-password wrapper".into(),
+            ))
+        }
+        fn hardware_entries_with_labels(
+            &self,
+            _id: &str,
+        ) -> Vec<(String, String, Vec<u8>, Vec<u8>)> {
+            vec![("key".into(), "Daily key".into(), vec![1], vec![0; 32])]
+        }
+    }
+    struct Caps;
+    #[zbus::interface(name = "org.rosec.Items")]
+    impl Caps {
+        fn get_capabilities(&self, _id: &str) -> Vec<String> {
+            vec!["LoginPassword".into()]
+        }
+    }
+    let bus = PrivateBus::new();
+    let _server = zbus::connection::Builder::address(bus.address.as_str())
+        .name("org.freedesktop.secrets")
+        .serve_at("/org/rosec/Daemon", Damaged)
+        .serve_at("/org/rosec/Items", Caps)
+        .build()
+        .await
+        .unwrap();
+    let hardware = run(&bus, &["provider", "work", "password", "remove", "key"]).await;
+    assert!(String::from_utf8_lossy(&hardware.stdout).contains("Daily key"));
+    assert!(String::from_utf8_lossy(&hardware.stderr).contains("verify rosecd"));
+    let unknown = run(&bus, &["provider", "work", "password", "remove", "other"]).await;
+    assert!(String::from_utf8_lossy(&unknown.stderr).contains("Malformed login-password wrapper"));
 }

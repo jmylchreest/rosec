@@ -3,7 +3,16 @@
 
 use anyhow::Result;
 
-use crate::{conn, open_tty_owned_fd, provider_status_entries};
+use crate::{ProviderEntry, conn, open_tty_owned_fd, provider_status_entries};
+
+fn hardware_providers(providers: &[(ProviderEntry, String, String)]) -> impl Iterator<Item = &str> {
+    providers
+        .iter()
+        .filter(|((_, _, kind, locked, _, _, _, _, caps), _, _)| {
+            *locked && (kind == "local" || caps.iter().any(|c| c == "LoginPassword"))
+        })
+        .map(|((id, ..), _, _)| id.as_str())
+}
 
 pub async fn run(
     gui: bool,
@@ -14,15 +23,29 @@ pub async fn run(
 ) -> Result<()> {
     let conn = conn().await?;
 
-    let proxy = zbus::Proxy::new(
-        &conn,
-        "org.freedesktop.secrets",
-        "/org/rosec/Daemon",
-        "org.rosec.Daemon",
-    )
-    .await?;
-
-    let providers = provider_status_entries(&proxy).await?;
+    let mut proxy = if prefer_fido {
+        crate::hardware::verified_proxy(conn.clone()).await?
+    } else {
+        zbus::Proxy::new(
+            &conn,
+            "org.freedesktop.secrets",
+            "/org/rosec/Daemon",
+            "org.rosec.Daemon",
+        )
+        .await?
+    };
+    let mut providers = provider_status_entries(&proxy).await?;
+    let devices = if !password_only && hardware_providers(&providers).next().is_some() {
+        crate::hardware::sweep_devices(device)?
+    } else {
+        Vec::new()
+    };
+    if !devices.is_empty() && !prefer_fido {
+        // Automatic discovery has found a key. Bind the hardware ceremony and
+        // any subsequent password prompt to the same verified connection.
+        proxy = crate::hardware::verified_proxy(conn).await?;
+        providers = provider_status_entries(&proxy).await?;
+    }
 
     if providers.is_empty() {
         println!("No providers configured. Run `rosec provider add <kind>` to add one.");
@@ -39,17 +62,14 @@ pub async fn run(
         return Ok(());
     }
 
-    let mut hardware_success = false;
-    if !password_only {
-        let candidates = providers
-            .iter()
-            .filter(|((_, _, kind, locked, _, _, _, _, caps), _, _)| {
-                *locked && (kind == "local" || caps.iter().any(|c| c == "LoginPassword"))
-            })
-            .map(|((id, ..), _, _)| id.as_str());
-        hardware_success =
-            crate::hardware::unlock_available(candidates, gui, prefer_fido, device).await?;
-    }
+    let hardware_success = crate::hardware::unlock_available(
+        &proxy,
+        hardware_providers(&providers),
+        gui,
+        prefer_fido,
+        &devices,
+    )
+    .await?;
 
     type ResultEntry = (String, bool, String); // (provider_id, success, message)
 

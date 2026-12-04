@@ -959,6 +959,31 @@ impl RosecManagement {
             .await?
     }
 
+    /// Remove a native wrapping entry using a recovery password passed by pipe.
+    async fn remove_password_from_pipe(
+        &self,
+        provider_id: String,
+        current_fd: OwnedFd,
+        entry_id: String,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<(), FdoError> {
+        log_dbus_caller("management", "RemovePasswordFromPipe", &header);
+        let provider = self.provider_with_capability(&provider_id, Capability::KeyWrapping)?;
+        let permit = credential_pipe_permit()?;
+        self.state
+            .run_on_tokio(async move {
+                let _permit = permit;
+                let current = read_pipe_bytes(current_fd, "current", PIPE_READ_TIMEOUT).await?;
+                provider
+                    .remove_password(&current, &entry_id)
+                    .await
+                    .map_err(|error| {
+                        password_operation_error(&provider_id, "remove an unlock password", error)
+                    })
+            })
+            .await?
+    }
+
     /// List all wrapping entries (passwords) for a local vault provider.
     ///
     /// Returns `Vec<(entry_id, label)>` where `label` is empty if none was set.

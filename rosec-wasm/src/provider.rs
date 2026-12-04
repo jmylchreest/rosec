@@ -1839,13 +1839,15 @@ impl Provider for WasmProvider {
         let _operation = self.cache_operation.lock().await;
         let (generation, revision, epoch) =
             self.consume_login_authorization(authorization, LoginPasswordSlotAction::Remove)?;
-        if !self.read_login_slot()?.is_some_and(|slot| slot.id == id) {
-            return self.worker.commit_for_generation(generation, || {
-                self.slot_owner()?.remove_hardware(revision, epoch, id)
-            });
-        }
         self.worker.commit_for_generation(generation, || {
             let owner = self.slot_owner()?;
+            match owner.remove_hardware(revision, epoch, id) {
+                Err(ProviderError::NotFound) => {}
+                result => return result,
+            }
+            if !self.read_login_slot()?.is_some_and(|slot| slot.id == id) {
+                return Err(ProviderError::NotFound);
+            }
             owner.remove_slot(revision, Some(epoch))
         })
     }

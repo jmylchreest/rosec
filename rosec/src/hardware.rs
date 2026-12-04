@@ -231,16 +231,26 @@ fn assertion_secret(output: &[u8], challenge: &str) -> Result<Zeroizing<[u8; 32]
     Ok(secret)
 }
 
-async fn proxy() -> Result<zbus::Proxy<'static>> {
-    rosec_pam::verified_daemon_proxy(crate::conn().await?, rosec_pam::system_identity::identify)
+pub(super) async fn verified_proxy(conn: zbus::Connection) -> Result<zbus::Proxy<'static>> {
+    // Wake an activatable daemon without sending credentials to the well-known name.
+    conn.call_method(
+        Some("org.freedesktop.secrets"),
+        "/org/rosec/Daemon",
+        Some("org.freedesktop.DBus.Peer"),
+        "Ping",
+        &(),
+    )
+    .await?;
+    rosec_pam::verified_daemon_proxy(conn, rosec_pam::system_identity::identify)
         .await
+        .context("verify rosecd before security key unlock or enrollment")
 }
 
 pub async fn enroll(id: &str, device: Option<&Path>, label: Option<String>) -> Result<()> {
     let tty = crate::open_tty_owned_fd().context("enrollment requires a terminal")?;
     let candidates = devices(device)?;
     let device = select_device(&candidates, false).await?;
-    let proxy = proxy().await?;
+    let proxy = verified_proxy(crate::conn().await?).await?;
     // Check support and vault state before asking for a PIN or creating a credential.
     let enrolled = entries(&proxy, id).await?;
     let management = proxy
@@ -391,7 +401,7 @@ fn entry_label(entry: &Entry) -> String {
 }
 
 pub async fn unlock(id: &str, device: Option<&Path>, entry: Option<&str>, gui: bool) -> Result<()> {
-    let proxy = proxy().await?;
+    let proxy = verified_proxy(crate::conn().await?).await?;
     let rows = entries(&proxy, id).await?;
     let selected = if let Some(entry) = entry {
         rows.iter()
@@ -405,30 +415,28 @@ pub async fn unlock(id: &str, device: Option<&Path>, entry: Option<&str>, gui: b
     submit(&proxy, id, selected, device, gui).await
 }
 
-/// Attempt hardware before the existing daemon walk, which rechecks lock state
-/// and collects a single password for the providers still locked.
+/// An absent tool or disconnected key leaves the ordinary password walk available.
+pub(super) fn sweep_devices(device: Option<&Path>) -> Result<Vec<(PathBuf, String)>> {
+    match devices(device) {
+        Err(_) if device.is_none() => Ok(Vec::new()),
+        result => result,
+    }
+}
+
+/// Attempt hardware before the daemon rechecks which providers still need a password.
 pub async fn unlock_available<'a>(
+    proxy: &zbus::Proxy<'_>,
     ids: impl Iterator<Item = &'a str>,
     gui: bool,
     prefer: bool,
-    device: Option<&Path>,
+    candidates: &[(PathBuf, String)],
 ) -> Result<bool> {
-    let mut ids = ids.peekable();
-    if ids.peek().is_none() {
+    if candidates.is_empty() {
         return Ok(false);
     }
-    let proxy = match proxy().await {
-        Ok(proxy) => proxy,
-        Err(error) => {
-            if prefer {
-                eprintln!("Hardware unlock unavailable: {error}");
-            }
-            return Ok(false);
-        }
-    };
     let mut enrolled = Vec::new();
     for id in ids {
-        match entries(&proxy, id).await {
+        match entries(proxy, id).await {
             Ok(rows) if !rows.is_empty() => enrolled.push((id, rows)),
             Ok(_) => (),
             Err(error) => {
@@ -437,17 +445,6 @@ pub async fn unlock_available<'a>(
                 }
             }
         }
-    }
-    if enrolled.is_empty() {
-        return Ok(false);
-    }
-    let candidates = match devices(device) {
-        Ok(list) => list,
-        Err(error) if device.is_some() => return Err(error),
-        Err(_) => return Ok(false),
-    };
-    if candidates.is_empty() {
-        return Ok(false);
     }
     let mut unlocked = false;
     for (id, rows) in enrolled {
@@ -461,8 +458,8 @@ pub async fn unlock_available<'a>(
         })
         .await?;
         let Some(selected) = selection else { continue };
-        let device = select_device(&candidates, gui).await?;
-        match submit(&proxy, id, selected, device, gui).await {
+        let device = select_device(candidates, gui).await?;
+        match submit(proxy, id, selected, device, gui).await {
             Ok(()) => unlocked = true,
             Err(error) if error.is::<dialog::Cancelled>() => return Err(error),
             Err(error) => {
@@ -485,6 +482,37 @@ pub async fn unlock_available<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn no_device_skips_provider_entry_queries() {
+        mod fixture {
+            include!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../tests/support/private_bus.rs"
+            ));
+        }
+        let bus = fixture::PrivateBus::new();
+        let conn = zbus::connection::Builder::address(bus.address.as_str())
+            .build()
+            .await
+            .unwrap();
+        let proxy = zbus::Proxy::new(
+            &conn,
+            "org.freedesktop.DBus",
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+        )
+        .await
+        .unwrap();
+        let ids = std::iter::once_with(|| {
+            panic!("hardware discovery visited a provider without a device")
+        });
+        assert!(
+            !unlock_available(&proxy, ids, false, false, &[])
+                .await
+                .unwrap()
+        );
+    }
 
     #[test]
     fn saved_label_cannot_insert_terminal_controls_into_the_pin_prompt() {

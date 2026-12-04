@@ -238,10 +238,16 @@ by a masked PIN prompt and a cancellable touch dialog for a key.
 Use `--entry ENTRY_ID` with a named provider to select its wrapping entry.
 The optional `--device` selects a physical device for the current invocation.
 `--local-only` limits the unlock sweep to local keys and fresh snapshots.
+Hardware unlock verifies the running daemon before requesting credentials.
+If verification fails, check that the installed daemon and identity verifier
+match. Native wrapping-entry removal also requires a matching daemon with
+password-pipe support.
 
 **Version compatibility.** A local vault with a security key uses format v5.
 Keep a recovery password. Removing the last key restores the format required
-by the remaining contents. The new daemon can read hardware vaults created by
-the earlier v4 test build. Before downgrading to a release without security-key
+by the remaining contents. Removing a key does not create a recovery snapshot
+with its retired wrapping entry. Existing snapshots and backups retain the
+unlock methods they contained when they were made. The new daemon can read
+hardware vaults created by the earlier v4 test build. Before downgrading to a release without security-key
 support, remove security-key enrollments from local vaults and provider caches
 using the newer daemon.
