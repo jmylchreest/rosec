@@ -99,6 +99,7 @@ struct AuthCacheContext {
 /// All plugin calls go through a `Mutex<Plugin>` because `extism::Plugin`
 /// is `Send + Sync` but `call` takes `&mut self`.
 pub struct WasmProvider {
+    user_facing_errors: bool,
     config: WasmProviderConfig,
     enrollment: Option<Arc<crate::enrollment::Enrollment>>,
     degraded_enrollment: Option<Arc<crate::enrollment::LogoutReceipt>>,
@@ -268,6 +269,7 @@ impl WasmProvider {
         }
 
         Ok(Self {
+            user_facing_errors: init.user_facing_errors,
             config,
             enrollment,
             degraded_enrollment,
@@ -288,6 +290,14 @@ impl WasmProvider {
             cache_operation: tokio::sync::Mutex::new(()),
             notifications_handle: std::sync::Mutex::new(None),
         })
+    }
+
+    fn guest_error(&self, message: Option<String>, kind: Option<ErrorKind>) -> ProviderError {
+        if self.user_facing_errors {
+            map_public_guest_error(message, kind)
+        } else {
+            map_guest_error(message, kind)
+        }
     }
 
     /// Evaluate all readiness probes before attempting unlock.
@@ -494,7 +504,7 @@ impl WasmProvider {
             .await?;
 
         if !resp.ok {
-            return Err(map_guest_error(resp.error, resp.error_kind));
+            return Err(self.guest_error(resp.error, resp.error_kind));
         }
 
         let mut cache_key = self.cache_key.lock().unwrap_or_else(|e| e.into_inner());
@@ -1122,7 +1132,7 @@ impl WasmProvider {
                 .await
             {
                 Ok(time) => (time, None),
-                Err(error @ ProviderError::TwoFactorRequired { .. }) => {
+                Err(error) if matches!(error.kind(), ProviderError::TwoFactorRequired { .. }) => {
                     guard.done = true;
                     return Err(error);
                 }
@@ -1315,9 +1325,9 @@ impl WasmProvider {
             dispatch.await??
         };
         if !response.ok {
-            let error = map_guest_error(response.error, response.error_kind);
+            let error = self.guest_error(response.error, response.error_kind);
             if let Some(salt) = existing_salt
-                && matches!(error, ProviderError::Unavailable(_))
+                && matches!(error.kind(), ProviderError::Unavailable(_))
             {
                 return Ok(RegisteredTokenAuth::RemoteUnavailable { salt, error });
             }
@@ -1396,7 +1406,7 @@ impl WasmProvider {
                 Some(ErrorKind::TwoFactorRequired) => {
                     map_guest_2fa_error(response.two_factor_methods)
                 }
-                kind => map_guest_error(response.error, kind),
+                kind => self.guest_error(response.error, kind),
             });
         }
         if let UnlockInput::WithRegistration {
@@ -1767,7 +1777,7 @@ impl Provider for WasmProvider {
             self.publish_locked();
             Ok(())
         } else {
-            Err(map_guest_error(resp.error, resp.error_kind))
+            Err(self.guest_error(resp.error, resp.error_kind))
         }
     }
 
@@ -1833,7 +1843,10 @@ impl Provider for WasmProvider {
             .check_remote_session(revision.as_mut(), dispatch)
             .await
             .inspect_err(|error| {
-                if !matches!(error, ProviderError::Locked | ProviderError::NotSupported) {
+                if !matches!(
+                    error.kind(),
+                    ProviderError::Locked | ProviderError::NotSupported
+                ) {
                     self.mark_sync_failed();
                 }
             })?;
@@ -1871,14 +1884,14 @@ impl Provider for WasmProvider {
         } else {
             // Sync call failed — mark data as unconfirmed.
             self.mark_sync_failed();
-            Err(map_guest_error(resp.error, resp.error_kind))
+            Err(self.guest_error(resp.error, resp.error_kind))
         }
     }
 
     async fn list_items(&self) -> Result<Vec<ItemMeta>, ProviderError> {
         let resp: ItemListResponse = self.worker.call_json_no_input("list_items").await?;
         if !resp.ok {
-            return Err(map_guest_error(resp.error, resp.error_kind));
+            return Err(self.guest_error(resp.error, resp.error_kind));
         }
         Ok(resp
             .items
@@ -1893,7 +1906,7 @@ impl Provider for WasmProvider {
         };
         let resp: ItemListResponse = self.worker.call_json("search", req).await?;
         if !resp.ok {
-            return Err(map_guest_error(resp.error, resp.error_kind));
+            return Err(self.guest_error(resp.error, resp.error_kind));
         }
         Ok(resp
             .items
@@ -1907,7 +1920,7 @@ impl Provider for WasmProvider {
         let resp: ItemAttributesResponse =
             self.worker.call_json("get_item_attributes", req).await?;
         if !resp.ok {
-            return Err(map_guest_error(resp.error, resp.error_kind));
+            return Err(self.guest_error(resp.error, resp.error_kind));
         }
         Ok(ItemAttributes {
             public: resp.public,
@@ -1922,7 +1935,7 @@ impl Provider for WasmProvider {
         };
         let resp: SecretAttrResponse = self.worker.call_json("get_secret_attr", req).await?;
         if !resp.ok {
-            return Err(map_guest_error(resp.error, resp.error_kind));
+            return Err(self.guest_error(resp.error, resp.error_kind));
         }
         let mut b64 = resp.value_b64.ok_or(ProviderError::NotFound)?;
         let bytes = base64::engine::general_purpose::STANDARD
@@ -1952,7 +1965,7 @@ impl Provider for WasmProvider {
             return Ok(Vec::new());
         };
         if !resp.ok {
-            return Err(map_guest_error(resp.error, resp.error_kind));
+            return Err(self.guest_error(resp.error, resp.error_kind));
         }
         Ok(resp
             .keys
@@ -1986,7 +1999,7 @@ impl Provider for WasmProvider {
             return Err(ProviderError::NotSupported);
         };
         if !resp.ok {
-            return Err(map_guest_error(resp.error, resp.error_kind));
+            return Err(self.guest_error(resp.error, resp.error_kind));
         }
         let pem = resp.pem.ok_or(ProviderError::NotFound)?;
         Ok(SshPrivateKeyMaterial { pem })
@@ -2013,7 +2026,7 @@ impl Provider for WasmProvider {
             return Ok(Vec::new());
         };
         if !resp.ok {
-            return Err(map_guest_error(resp.error, resp.error_kind));
+            return Err(self.guest_error(resp.error, resp.error_kind));
         }
         Ok(resp
             .credentials
@@ -2049,7 +2062,7 @@ impl Provider for WasmProvider {
             return Err(ProviderError::NotSupported);
         };
         if !resp.ok {
-            return Err(map_guest_error(resp.error, resp.error_kind));
+            return Err(self.guest_error(resp.error, resp.error_kind));
         }
         let pem = resp.pem.ok_or(ProviderError::NotFound)?;
         Ok(Fido2KeyMaterial { pem })
@@ -2396,7 +2409,7 @@ pub(crate) fn init_guest(
     plugin: &mut Plugin,
     config: &WasmProviderConfig,
     context: &str,
-) -> Result<(), ProviderError> {
+) -> Result<InitResponse, ProviderError> {
     let mut options = config.options.clone();
     if !options.contains_key("home_dir")
         && let Ok(home) = std::env::var("HOME")
@@ -2442,7 +2455,7 @@ pub(crate) fn init_guest(
             init_resp.error.unwrap_or_else(|| "unknown error".into()),
         )));
     }
-    Ok(())
+    Ok(init_resp)
 }
 
 /// Whether a `plugin.call()` failure occurred (as opposed to a
@@ -2573,11 +2586,19 @@ pub(crate) fn call_guest_json_no_input<O: DeserializeOwned>(
     dispatch_and_deserialize(plugin, func, &[])
 }
 
-/// Map a guest error response to a `ProviderError`.
-///
-/// For `TwoFactorRequired`, the caller must pass the methods separately
-/// via [`map_guest_error_2fa`] since `SimpleResponse` carries them in a
-/// dedicated field.
+/// Attach reviewed text only when the guest supplied a classification.
+fn map_public_guest_error(message: Option<String>, kind: Option<ErrorKind>) -> ProviderError {
+    // Without a category, `error` remains a legacy/internal exception.
+    if kind.is_none() {
+        return map_guest_error(None, kind);
+    }
+    let error = map_guest_error(None, kind);
+    match message {
+        Some(message) => error.with_detail(message),
+        None => error,
+    }
+}
+
 fn map_guest_error(message: Option<String>, kind: Option<ErrorKind>) -> ProviderError {
     let msg = message.unwrap_or_else(|| "unknown plugin error".into());
     match kind {
@@ -3007,6 +3028,27 @@ mod tests {
         // Fallback path produces empty methods — caller should have
         // used map_guest_2fa_error() instead.
         assert!(methods.is_empty());
+    }
+
+    #[test]
+    fn public_guest_detail_preserves_auth_category_and_legacy_fallback() {
+        let detail = "Proton rejected the saved personal access token";
+        let public = map_public_guest_error(Some(detail.into()), Some(ErrorKind::AuthFailed));
+        assert!(matches!(public.kind(), ProviderError::AuthFailed));
+        assert_eq!(public.to_string(), detail);
+        for unsafe_text in ["", "first line\nsecond line", "\x1b[2J", "\u{202e}hidden"] {
+            let error =
+                map_public_guest_error(Some(unsafe_text.into()), Some(ErrorKind::AuthFailed));
+            assert_eq!(error.to_string(), "authentication failed");
+        }
+        let raw = "device registration failed: private HTTP response";
+        let legacy = map_guest_error(Some(raw.into()), Some(ErrorKind::AuthFailed));
+        assert_eq!(legacy.to_string(), "authentication failed");
+        let unavailable = map_guest_error(Some(raw.into()), Some(ErrorKind::Unavailable));
+        assert_eq!(unavailable.status_reason(), "provider unavailable");
+        let internal = map_public_guest_error(Some(raw.into()), None);
+        assert!(!internal.to_string().contains(raw));
+        assert_eq!(internal.status_reason(), "provider error");
     }
 
     #[test]

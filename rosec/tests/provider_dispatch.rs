@@ -220,6 +220,65 @@ async fn both_spellings_dispatch_identically_and_scope_instance_operations() {
     );
 }
 
+const SAVED_TOKEN_REJECTION: &str =
+    "Proton rejected the saved personal access token. Register a replacement with --force.";
+
+struct DiagnosticFixture;
+#[zbus::interface(name = "org.rosec.Daemon")]
+impl DiagnosticFixture {
+    fn status(&self) -> u32 {
+        0
+    }
+    fn provider_list_with_diagnostics(&self) -> Vec<(ProviderEntry, String, String)> {
+        vec![(
+            (
+                "personal".into(),
+                "Personal".into(),
+                "fixture".into(),
+                false,
+                true,
+                true,
+                0,
+                0,
+                vec!["Sync".into()],
+            ),
+            String::new(),
+            SAVED_TOKEN_REJECTION.into(),
+        )]
+    }
+    fn sync_provider(&self, _id: &str) -> zbus::fdo::Result<u32> {
+        Err(zbus::fdo::Error::Failed(SAVED_TOKEN_REJECTION.into()))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sync_reason_is_visible_alongside_state_and_on_manual_failure() {
+    let bus = PrivateBus::new();
+    let _server = zbus::connection::Builder::address(bus.address.as_str())
+        .name("org.freedesktop.secrets")
+        .serve_at("/org/rosec/Daemon", DiagnosticFixture)
+        .build()
+        .await
+        .unwrap();
+    for args in [&["status"][..], &["provider", "personal", "status"][..]] {
+        let status = run(&bus, args).await;
+        assert!(
+            status.status.success(),
+            "{}",
+            String::from_utf8_lossy(&status.stderr)
+        );
+        let output = String::from_utf8_lossy(&status.stdout);
+        assert!(output.contains("unlocked (cached)"), "{output}");
+        assert!(
+            output.contains(&format!("Last sync failed: {SAVED_TOKEN_REJECTION}")),
+            "{output}"
+        );
+    }
+    let sync = run(&bus, &["provider", "personal", "sync"]).await;
+    assert!(!sync.status.success());
+    assert!(String::from_utf8_lossy(&sync.stderr).contains(SAVED_TOKEN_REJECTION));
+}
+
 struct Secrets;
 #[zbus::interface(name = "org.rosec.Secrets")]
 impl Secrets {

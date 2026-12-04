@@ -346,13 +346,22 @@ pub async fn unlock_all(
                     message,
                 });
             }
-            Err(ProviderError::RegistrationRequired) => {
+            Err(error) if matches!(error.kind(), ProviderError::RegistrationRequired) => {
                 debug!(provider = %id, "registration required after opportunistic unlock");
                 need_registration.push((id, raw_password.clone()));
             }
-            Err(ProviderError::TwoFactorRequired { .. }) => {
+            Err(error) if matches!(error.kind(), ProviderError::TwoFactorRequired { .. }) => {
                 debug!(provider = %id, "2FA required after opportunistic unlock");
                 need_2fa.push((id, raw_password.clone()));
+            }
+            Err(error) if error.detail().is_some() => {
+                let message = error.to_string();
+                sink.notice(&format!("  {id}: {message}\n"));
+                results.push(UnlockResult {
+                    provider_id: id,
+                    success: false,
+                    message,
+                });
             }
             Err(ProviderError::AuthFailed) => {
                 sink.notice(&format!("  {id}: wrong password (skipped)\n"));
@@ -730,13 +739,14 @@ async fn auth_provider_with_tty_inner(
         )
     };
 
-    let needs_registration = matches!(
-        &auth_result,
-        None | Some(Err(ProviderError::RegistrationRequired))
-    );
-
-    let two_fa_methods = match &auth_result {
-        Some(Err(ProviderError::TwoFactorRequired { methods })) => Some(methods.clone()),
+    let auth_error = auth_result
+        .as_ref()
+        .and_then(|r| r.as_ref().err())
+        .map(ProviderError::kind);
+    let needs_registration =
+        auth_result.is_none() || matches!(auth_error, Some(ProviderError::RegistrationRequired));
+    let two_fa_methods = match auth_error {
+        Some(ProviderError::TwoFactorRequired { methods }) => Some(methods.clone()),
         _ => None,
     };
 

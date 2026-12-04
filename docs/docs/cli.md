@@ -32,6 +32,8 @@ gnome-keyring   GNOME Keyring    gnome-keyring           unlocked
 
 The **CAPS** column packs each provider's capabilities into a single token (`WsKP`, `SsCN`, etc). Decoding rules and a per-provider matrix live in the [provider capabilities reference](./providers/capabilities). The same column is shown by `rosec status`.
 
+A failed sync adds a reason beneath the affected provider in `rosec status`, `rosec provider list`, and `rosec provider <id> status`. The daemon keeps this reason in memory until a sync succeeds or the provider instance is removed. Unlock attempts leave the sync result intact.
+
 ## Provider Validate
 
 ```bash

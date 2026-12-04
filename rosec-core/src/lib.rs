@@ -730,6 +730,78 @@ pub enum ProviderError {
     },
     #[error(transparent)]
     Other(#[from] anyhow::Error),
+    /// The provider explicitly supplied a public explanation for this classification.
+    #[error("{0}")]
+    Detailed(ProviderDiagnostic),
+}
+
+#[derive(Debug)]
+pub struct ProviderDiagnostic {
+    kind: Box<ProviderError>,
+    message: Box<str>,
+}
+
+impl std::fmt::Display for ProviderDiagnostic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl ProviderError {
+    /// Classify failures without losing their public explanation on propagation.
+    pub fn kind(&self) -> &Self {
+        match self {
+            Self::Detailed(detail) => &detail.kind,
+            other => other,
+        }
+    }
+
+    pub fn detail(&self) -> Option<&str> {
+        match self {
+            Self::Detailed(detail) => Some(&detail.message),
+            _ => None,
+        }
+    }
+
+    /// Attach provider-authored user-facing text. The caller must exclude
+    /// secrets, item data, raw server responses, and internal exception text.
+    pub fn with_detail(self, detail: impl AsRef<str>) -> Self {
+        let text = detail.as_ref();
+        if text.len() > 512 || text.chars().any(|ch| ch.is_control() || matches!(ch,
+            '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')) {
+            return self;
+        }
+        let text = text.trim();
+        if text.is_empty() {
+            return self;
+        }
+        let kind = match self {
+            Self::Detailed(detail) => detail.kind,
+            other => Box::new(other),
+        };
+        Self::Detailed(ProviderDiagnostic {
+            kind,
+            message: text.into(),
+        })
+    }
+
+    /// Safe for persistent per-operation status. Legacy errors may contain a
+    /// raw response or a secret identifier and retain only their classification.
+    pub fn status_reason(&self) -> &str {
+        match self {
+            Self::Detailed(detail) => &detail.message,
+            Self::Locked => "provider locked",
+            Self::NotFound => "item not found",
+            Self::NotSupported => "not supported",
+            Self::Unavailable(_) => "provider unavailable",
+            Self::AlreadyExists => "item already exists",
+            Self::InvalidInput(_) => "invalid input",
+            Self::RegistrationRequired => "registration required",
+            Self::AuthFailed => "authentication failed",
+            Self::TwoFactorRequired { .. } => "two-factor authentication required",
+            Self::Other(_) => "provider error",
+        }
+    }
 }
 
 /// Describes a single attribute that a provider can produce for items.
@@ -1496,7 +1568,7 @@ pub async fn selected_secret_value(
         if let Some(name) = attrs.secret_names.iter().find(|n| matcher.matches(n)) {
             match provider.get_secret_value(id, name).await {
                 Ok(value) => return Ok(value),
-                Err(ProviderError::NotFound) => continue,
+                Err(error) if matches!(error.kind(), ProviderError::NotFound) => continue,
                 Err(error) => return Err(error),
             }
         }

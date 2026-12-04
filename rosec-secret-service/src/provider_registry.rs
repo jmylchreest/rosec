@@ -11,10 +11,24 @@ use rosec_core::Provider;
 
 const DEFAULT_RETURN_ATTR: &[&str] = &["password", "number", "private_key", "notes"];
 
+struct RegisteredProvider {
+    provider: Arc<dyn Provider>,
+    sync_diagnostic: Option<String>,
+}
+
+impl RegisteredProvider {
+    fn new(provider: Arc<dyn Provider>) -> Self {
+        Self {
+            provider,
+            sync_diagnostic: None,
+        }
+    }
+}
+
 pub struct ProviderRegistry {
     /// All registered providers, keyed by provider ID.  `RwLock` to support
     /// hot-reload without restarting the daemon.
-    providers: RwLock<HashMap<String, Arc<dyn Provider>>>,
+    providers: RwLock<HashMap<String, RegisteredProvider>>,
     /// Provider IDs in the order they were configured (fan-out order).
     provider_order: RwLock<Vec<String>>,
     /// Per-provider ordered list of attribute name glob patterns used to
@@ -34,9 +48,9 @@ impl ProviderRegistry {
         collection_map: HashMap<String, String>,
     ) -> Self {
         let provider_order: Vec<String> = providers.iter().map(|b| b.id().to_string()).collect();
-        let providers_map: HashMap<String, Arc<dyn Provider>> = providers
+        let providers_map = providers
             .into_iter()
-            .map(|b| (b.id().to_string(), b))
+            .map(|p| (p.id().to_owned(), RegisteredProvider::new(p)))
             .collect();
         Self {
             providers: RwLock::new(providers_map),
@@ -56,7 +70,7 @@ impl ProviderRegistry {
         order
             .iter()
             .filter_map(|id| map.get(id))
-            .map(Arc::clone)
+            .map(|entry| Arc::clone(&entry.provider))
             .collect()
     }
 
@@ -65,7 +79,26 @@ impl ProviderRegistry {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .get(id)
-            .map(Arc::clone)
+            .map(|entry| Arc::clone(&entry.provider))
+    }
+
+    /// An in-flight sync from a removed provider must not affect its replacement.
+    pub(crate) fn set_sync_diagnostic(&self, provider: &Arc<dyn Provider>, reason: Option<&str>) {
+        let mut map = self.providers.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = map.get_mut(provider.id())
+            && Arc::ptr_eq(&entry.provider, provider)
+        {
+            entry.sync_diagnostic = reason.map(str::to_owned);
+        }
+    }
+
+    pub(crate) fn sync_diagnostic(&self, provider: &Arc<dyn Provider>) -> Option<String> {
+        self.providers
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(provider.id())
+            .filter(|entry| Arc::ptr_eq(&entry.provider, provider))
+            .and_then(|entry| entry.sync_diagnostic.clone())
     }
 
     pub fn order_snapshot(&self) -> Vec<String> {
@@ -98,7 +131,7 @@ impl ProviderRegistry {
         if map.contains_key(&id) {
             return;
         }
-        map.insert(id.clone(), provider);
+        map.insert(id.clone(), RegisteredProvider::new(provider));
         drop(map);
         self.provider_order
             .write()
@@ -148,7 +181,7 @@ impl ProviderRegistry {
                 .unwrap_or_else(|e| e.into_inner())
                 .retain(|existing| existing != id);
         }
-        provider
+        provider.map(|entry| entry.provider)
     }
 
     /// Return the `return_attr` patterns for a given provider ID, or the
