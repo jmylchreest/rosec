@@ -24,9 +24,15 @@ pub async fn run() -> Result<()> {
         "session bus"
     };
 
-    println!("  {:<14}{ver}", "Daemon");
-    println!("  {:<14}{cfg_display}", "Config");
-    println!("  {:<14}{socket_display}", "Socket");
+    crate::table::print(
+        "  ",
+        &[],
+        [
+            ["Daemon", &ver],
+            ["Config", &cfg_display],
+            ["Socket", socket_display],
+        ],
+    );
     println!();
 
     let conn = conn().await?;
@@ -72,36 +78,40 @@ pub async fn run() -> Result<()> {
     println!();
 
     println!("Daemon");
-    println!("  {:<14}{cache_size} items", "Items");
+    crate::table::print("  ", &[], [["Items", &format!("{cache_size} items")]]);
     println!();
 
     println!("Components");
-    println!("  {:<22}{ver}", "rosec");
+    let mut components = vec![("rosec", ver)];
 
     for bin in &["rosecd", "rosec-prompt"] {
         let bin_ver = probe_binary_version(bin).unwrap_or_else(|| "not found".to_string());
-        println!("  {:<22}{bin_ver}", bin);
+        components.push((bin, bin_ver));
     }
 
     let pam_unlock_ver = probe_binary_version("rosec-pam-unlock")
         .or_else(|| probe_binary_version_at("/usr/lib/rosec/rosec-pam-unlock"));
-    println!(
-        "  {:<22}{}",
+    components.push((
         "rosec-pam-unlock",
-        pam_unlock_ver.unwrap_or_else(|| "not found".to_string())
-    );
-
+        pam_unlock_ver.unwrap_or_else(|| "not found".into()),
+    ));
     let pam_so = std::path::Path::new("/usr/lib/security/pam_rosec.so");
-    println!(
-        "  {:<22}{}",
+    components.push((
         "pam_rosec.so",
         if pam_so.exists() {
             "installed"
         } else {
             "not found"
         }
+        .into(),
+    ));
+    crate::table::print(
+        "  ",
+        &[],
+        components
+            .iter()
+            .map(|(name, value)| [*name, value.as_str()]),
     );
-
     Ok(())
 }
 

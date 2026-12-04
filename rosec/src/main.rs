@@ -23,6 +23,7 @@ mod provider;
 mod search;
 mod status;
 mod sync;
+mod table;
 mod totp;
 mod unlock;
 
@@ -988,19 +989,6 @@ pub(crate) fn capability_codes(caps: &[String]) -> String {
     out
 }
 
-pub(crate) fn trunc(s: &str, max: usize) -> String {
-    if s.len() <= max {
-        s.to_string()
-    } else {
-        // Cut at a char boundary safely.
-        let mut end = max.saturating_sub(1); // 1 char for …
-        while !s.is_char_boundary(end) {
-            end -= 1;
-        }
-        format!("{}…", &s[..end])
-    }
-}
-
 /// Detect the terminal width via `TIOCGWINSZ` ioctl, falling back to 120.
 pub(crate) fn terminal_width() -> usize {
     let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
@@ -1012,53 +1000,6 @@ pub(crate) fn terminal_width() -> usize {
     } else {
         120
     }
-}
-
-/// Column descriptor for adaptive table layout.
-pub(crate) struct ColSpec {
-    /// Natural width: max(content_width, header_width).
-    pub(crate) natural: usize,
-    /// Minimum width the column can be shrunk to (header width).
-    pub(crate) min: usize,
-    /// Allocated width after fitting to terminal.
-    pub(crate) allocated: usize,
-}
-
-/// Fit columns into `avail` characters.
-///
-/// Each column starts at its natural (content-driven) width and is never
-/// expanded beyond that.  When the total exceeds `avail`, columns are shrunk
-/// starting from the **end** of the `cols` slice — so put the highest-priority
-/// (last-to-shrink) columns first.
-///
-/// Returns `true` if everything fit without any truncation.
-pub(crate) fn fit_columns(cols: &mut [ColSpec], gap: usize, avail: usize) -> bool {
-    let gaps_total = gap * cols.len().saturating_sub(1);
-
-    // Start with natural widths.
-    for c in cols.iter_mut() {
-        c.allocated = c.natural;
-    }
-
-    let total = |cols: &[ColSpec]| -> usize {
-        cols.iter().map(|c| c.allocated).sum::<usize>() + gaps_total
-    };
-
-    if total(cols) <= avail {
-        return true;
-    }
-
-    // Shrink from the end (lowest priority) towards the front.
-    for i in (0..cols.len()).rev() {
-        let over = total(cols).saturating_sub(avail);
-        if over == 0 {
-            break;
-        }
-        let can_shrink = cols[i].allocated.saturating_sub(cols[i].min);
-        let shrink = can_shrink.min(over);
-        cols[i].allocated -= shrink;
-    }
-    total(cols) <= avail
 }
 
 pub(crate) async fn provider_status_entries(
@@ -1096,8 +1037,8 @@ pub(crate) async fn provider_status_entries(
 /// Render the shared provider table used by `provider list` and `status`.
 ///
 /// Builds one row per live provider plus one per disabled config entry, sizes
-/// the columns to the terminal (minus `indent`), and prints the header,
-/// separator, and each row prefixed with `indent` (`""` for `provider list`,
+/// the columns to the terminal (minus `indent`), and prints the header
+/// and each row prefixed with `indent` (`""` for `provider list`,
 /// `"  "` for the indented `status` block). Returns whether any row is an
 /// experimental provider kind, so the caller can print the `*` footnote (and,
 /// for `provider list`, the CAPS legend) in its own order.
@@ -1172,116 +1113,28 @@ pub(crate) fn render_provider_table(
         });
     }
 
-    let id_w = rows.iter().map(|r| r.id.len()).max().unwrap_or(2).max(2);
-    let name_w = rows.iter().map(|r| r.name.len()).max().unwrap_or(4).max(4);
-    let kind_w = rows.iter().map(|r| r.kind.len()).max().unwrap_or(4).max(4);
-    let caps_w = rows
-        .iter()
-        .map(|r| r.caps.len())
-        .max()
-        .unwrap_or(0)
-        .max("CAPS".len());
-    let state_w = rows.iter().map(|r| r.state.len()).max().unwrap_or(5).max(5);
-    let sync_w = rows.iter().map(|r| r.sync.len()).max().unwrap_or(0).max(
-        if rows.iter().any(|r| !r.sync.is_empty()) {
-            "LAST SYNC".len()
-        } else {
-            0
-        },
+    let has_sync = rows.iter().any(|row| !row.sync.is_empty());
+    let mut headers = vec!["ID", "NAME", "KIND", "CAPS", "STATE"];
+    if has_sync {
+        headers.push("LAST SYNC");
+    }
+    table::print(
+        indent,
+        &headers,
+        rows.iter().map(|row| {
+            let mut cells = vec![&row.id, &row.name, &row.kind, &row.caps, &row.state];
+            if has_sync {
+                cells.push(&row.sync);
+            }
+            cells
+        }),
     );
-
-    let has_sync_col = sync_w > 0;
-
-    // Priority: ID > NAME > KIND > CAPS > STATE > SYNC (fit to terminal).
-    let mut cols = vec![
-        ColSpec {
-            natural: id_w,
-            min: 2,
-            allocated: 0,
-        },
-        ColSpec {
-            natural: name_w,
-            min: 4,
-            allocated: 0,
-        },
-        ColSpec {
-            natural: kind_w,
-            min: 4,
-            allocated: 0,
-        },
-        ColSpec {
-            natural: caps_w,
-            min: "CAPS".len(),
-            allocated: 0,
-        },
-        ColSpec {
-            natural: state_w,
-            min: 5,
-            allocated: 0,
-        },
-    ];
-    if has_sync_col {
-        cols.push(ColSpec {
-            natural: sync_w,
-            min: "SYNC".len(),
-            allocated: 0,
-        });
-    }
-
-    fit_columns(&mut cols, 2, terminal_width().saturating_sub(indent.len()));
-    let id_w = cols[0].allocated;
-    let name_w = cols[1].allocated;
-    let kind_w = cols[2].allocated;
-    let caps_w = cols[3].allocated;
-    let state_w = cols[4].allocated;
-    let sync_w = if has_sync_col { cols[5].allocated } else { 0 };
-
-    if has_sync_col {
-        println!(
-            "{indent}{:<id_w$}  {:<name_w$}  {:<kind_w$}  {:<caps_w$}  {:<state_w$}  LAST SYNC",
-            "ID", "NAME", "KIND", "CAPS", "STATE",
-        );
-    } else {
-        println!(
-            "{indent}{:<id_w$}  {:<name_w$}  {:<kind_w$}  {:<caps_w$}  STATE",
-            "ID", "NAME", "KIND", "CAPS",
-        );
-    }
-    let sep_w = id_w
-        + 2
-        + name_w
-        + 2
-        + kind_w
-        + 2
-        + caps_w
-        + 2
-        + state_w
-        + if has_sync_col { 2 + sync_w } else { 0 };
-    println!("{indent}{}", "\u{2500}".repeat(sep_w));
-
     for row in &rows {
-        if has_sync_col && !row.sync.is_empty() {
-            println!(
-                "{indent}{:<id_w$}  {:<name_w$}  {:<kind_w$}  {:<caps_w$}  {:<state_w$}  {}",
-                trunc(&row.id, id_w),
-                trunc(&row.name, name_w),
-                trunc(&row.kind, kind_w),
-                trunc(&row.caps, caps_w),
-                trunc(&row.state, state_w),
-                trunc(&row.sync, sync_w),
-            );
-        } else {
-            println!(
-                "{indent}{:<id_w$}  {:<name_w$}  {:<kind_w$}  {:<caps_w$}  {}",
-                trunc(&row.id, id_w),
-                trunc(&row.name, name_w),
-                trunc(&row.kind, kind_w),
-                trunc(&row.caps, caps_w),
-                row.state,
-            );
-        }
         if !row.sync_reason.is_empty() {
-            println!("{indent}  Last sync failed: {}", row.sync_reason);
+            println!(
+                "{indent}  {} — Last sync failed: {}",
+                row.id, row.sync_reason
+            );
         }
     }
 
@@ -1292,179 +1145,33 @@ pub(crate) fn render_provider_table(
 ///
 /// Columns: TYPE | PROVIDER | NAME | USERNAME | URI | ID [| PATH]
 ///
-/// Column widths adapt to the terminal width.  When the table is too wide,
-/// columns are shrunk in reverse priority order (URI first, then USERNAME,
-/// NAME, PROVIDER, ID, TYPE last).
 pub(crate) fn print_search_table(items: &[ItemSummary], show_path: bool) {
-    const H_TYPE: &str = "TYPE";
-    const H_PROV: &str = "PROVIDER";
-    const H_NAME: &str = "NAME";
-    const H_USER: &str = "USERNAME";
-    const H_URI: &str = "URI";
-    const H_ID: &str = "ID";
-    const GAP: usize = 2; // spaces between columns
-
-    // Natural widths: max(data_length, header_length) per column.
-    let nat_type = items
-        .iter()
-        .map(|i| {
-            i.attrs
-                .get(rosec_core::ATTR_TYPE)
-                .map(String::len)
-                .unwrap_or(0)
-        })
-        .max()
-        .unwrap_or(0)
-        .max(H_TYPE.len());
-    let nat_id = 16_usize.max(H_ID.len()); // always 16 hex chars
-    let nat_prov = items
-        .iter()
-        .map(|i| {
-            i.attrs
-                .get(rosec_core::ATTR_PROVIDER)
-                .map(String::len)
-                .unwrap_or(0)
-        })
-        .max()
-        .unwrap_or(0)
-        .max(H_PROV.len());
-    let nat_name = items
-        .iter()
-        .map(|i| i.label.len())
-        .max()
-        .unwrap_or(0)
-        .max(H_NAME.len());
-    let nat_user = items
-        .iter()
-        .map(|i| i.attrs.get("username").map(String::len).unwrap_or(0))
-        .max()
-        .unwrap_or(0)
-        .max(H_USER.len());
-    let nat_uri = items
-        .iter()
-        .map(|i| i.attrs.get("uri").map(String::len).unwrap_or(0))
-        .max()
-        .unwrap_or(0)
-        .max(H_URI.len());
-
-    // Priority order (highest first): TYPE, ID, PROVIDER, NAME, USERNAME, URI.
-    // Indices into this priority array:
-    const P_TYPE: usize = 0;
-    const P_ID: usize = 1;
-    const P_PROV: usize = 2;
-    const P_NAME: usize = 3;
-    const P_USER: usize = 4;
-    const P_URI: usize = 5;
-
-    let mut cols = [
-        ColSpec {
-            natural: nat_type,
-            min: H_TYPE.len(),
-            allocated: 0,
-        },
-        ColSpec {
-            natural: nat_id,
-            min: H_ID.len(),
-            allocated: 0,
-        },
-        ColSpec {
-            natural: nat_prov,
-            min: H_PROV.len(),
-            allocated: 0,
-        },
-        ColSpec {
-            natural: nat_name,
-            min: H_NAME.len(),
-            allocated: 0,
-        },
-        ColSpec {
-            natural: nat_user,
-            min: H_USER.len(),
-            allocated: 0,
-        },
-        ColSpec {
-            natural: nat_uri,
-            min: H_URI.len(),
-            allocated: 0,
-        },
-    ];
-
-    let mut term_w = terminal_width();
-    // PATH column (when shown) is not shrinkable — subtract it from budget.
+    let mut headers = vec!["TYPE", "PROVIDER", "NAME", "USERNAME", "URI", "ID"];
     if show_path {
-        // PATH has no max width; reserve header + gap.
-        term_w = term_w.saturating_sub(GAP + "PATH".len());
+        headers.push("PATH");
     }
-
-    fit_columns(&mut cols, GAP, term_w);
-
-    let w_type = cols[P_TYPE].allocated;
-    let w_id = cols[P_ID].allocated;
-    let w_prov = cols[P_PROV].allocated;
-    let w_name = cols[P_NAME].allocated;
-    let w_user = cols[P_USER].allocated;
-    let w_uri = cols[P_URI].allocated;
-
-    if show_path {
-        println!(
-            "{:<w_type$}  {:<w_prov$}  {:<w_name$}  {:<w_user$}  {:<w_uri$}  {:<w_id$}  PATH",
-            H_TYPE, H_PROV, H_NAME, H_USER, H_URI, H_ID,
-        );
-    } else {
-        println!(
-            "{:<w_type$}  {:<w_prov$}  {:<w_name$}  {:<w_user$}  {:<w_uri$}  {}",
-            H_TYPE, H_PROV, H_NAME, H_USER, H_URI, H_ID,
-        );
-    }
-
-    let sep_w = w_type
-        + GAP
-        + w_prov
-        + GAP
-        + w_name
-        + GAP
-        + w_user
-        + GAP
-        + w_uri
-        + GAP
-        + w_id
-        + if show_path { GAP + "PATH".len() } else { 0 };
-    println!("{}", "-".repeat(sep_w));
-
-    for item in items {
-        let item_type = item
-            .attrs
-            .get(rosec_core::ATTR_TYPE)
-            .map(String::as_str)
-            .unwrap_or("");
-        let provider = item
-            .attrs
-            .get(rosec_core::ATTR_PROVIDER)
-            .map(String::as_str)
-            .unwrap_or("");
-        let username = item.attrs.get("username").map(String::as_str).unwrap_or("");
-        let uri = item.attrs.get("uri").map(String::as_str).unwrap_or("");
-
-        let t = trunc(item_type, w_type);
-        let p = trunc(provider, w_prov);
-        let n = trunc(&item.label, w_name);
-        let u = trunc(username, w_user);
-        let r = trunc(uri, w_uri);
-        let id = trunc(item.display_id(), w_id);
-        let lock_indicator = if item.locked { " [locked]" } else { "" };
-
-        if show_path {
-            println!(
-                "{:<w_type$}  {:<w_prov$}  {:<w_name$}  {:<w_user$}  {:<w_uri$}  {:<w_id$}  {}{}",
-                t, p, n, u, r, id, item.path, lock_indicator,
-            );
-        } else {
-            println!(
-                "{:<w_type$}  {:<w_prov$}  {:<w_name$}  {:<w_user$}  {:<w_uri$}  {}{}",
-                t, p, n, u, r, id, lock_indicator,
-            );
-        }
-    }
+    table::print(
+        "",
+        &headers,
+        items.iter().map(|item| {
+            let attr = |key: &str| item.attrs.get(key).cloned().unwrap_or_default();
+            let mut cells = vec![
+                attr(rosec_core::ATTR_TYPE),
+                attr(rosec_core::ATTR_PROVIDER),
+                item.label.clone(),
+                attr("username"),
+                attr("uri"),
+                item.display_id().to_string(),
+            ];
+            if show_path {
+                cells.push(item.path.to_string());
+            }
+            if item.locked {
+                cells.last_mut().unwrap().push_str(" [locked]");
+            }
+            cells
+        }),
+    );
 }
 
 /// Print results as key=value pairs (one item block per result).

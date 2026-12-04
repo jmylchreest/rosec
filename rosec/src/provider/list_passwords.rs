@@ -34,13 +34,13 @@ pub async fn run(vault_id: &str) -> Result<()> {
         return Ok(());
     }
 
-    println!("Password entries for {scope}:\n");
-    println!("  {:<40} LABEL", "ENTRY ID");
-    println!("  {:<40} -----", "--------");
-    for (id, label) in &entries {
-        let display_label = if label.is_empty() { "(none)" } else { label };
-        println!("  {:<40} {}", id, display_label);
-    }
-
+    println!("Password entries for {scope}:");
+    crate::table::print(
+        "  ",
+        &["ENTRY ID", "LABEL"],
+        entries
+            .iter()
+            .map(|(id, label)| [id.as_str(), if label.is_empty() { "(none)" } else { label }]),
+    );
     Ok(())
 }

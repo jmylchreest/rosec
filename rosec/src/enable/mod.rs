@@ -301,9 +301,7 @@ pub fn cmd_enable(args: crate::cli::EnableArgs) -> Result<()> {
     let existing = detect_existing_providers();
     if !existing.is_empty() {
         println!("Detected existing Secret Service providers:");
-        for (name, path) in &existing {
-            println!("  {name:<20} {path}");
-        }
+        crate::table::print("  ", &[], existing.iter().map(|&(name, path)| [name, path]));
         println!();
         let has_gnome_keyring = existing.iter().any(|(n, _)| *n == "gnome-keyring");
         if has_gnome_keyring && !mask {
