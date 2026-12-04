@@ -449,6 +449,8 @@ mod tests {
                 prepare_daemon_cache_policy(&path, &disabled, &incomplete, true).unwrap(),
                 blocked
             );
+            // The failed retry keeps the startup restriction and the running provider.
+            assert!(prepare_daemon_cache_policy(&path, &disabled, &incomplete, false).is_err());
             original.current_guard().unwrap();
             let enabled = config_at(&path, &text(true));
             assert_eq!(
@@ -461,6 +463,22 @@ mod tests {
                     .unwrap()
                     .is_empty()
             );
+            original.current_guard().unwrap();
+            assert!(snapshot.is_file());
+
+            // The unknown account journal retains its acknowledgment. A new failed batch
+            // must not use it to publish the proposed disable for the running provider.
+            let proposed = config_at(
+                &path,
+                &format!(
+                    "{}[[provider]]\nid='other'\nkind='bitwarden-sm'\noptions.organization_id='new'\n",
+                    text(true).replace(
+                        "kind='protonpass'",
+                        "kind='protonpass'\noffline_cache=false"
+                    )
+                ),
+            );
+            assert!(prepare_daemon_cache_policy(&path, &proposed, &incomplete, false).is_err());
             original.current_guard().unwrap();
             assert!(snapshot.is_file());
         });

@@ -78,8 +78,8 @@ fn transfer(dir: &Path, pending: &Pending, binding: &[u8; 32]) -> Result<()> {
 }
 
 /// On first startup there is no running configuration to retain. Persist the
-/// affected accounts and let independent providers start. Hot reload keeps its
-/// usual reject-the-batch behavior unless it is recovering a startup failure.
+/// affected accounts and let independent providers start. Hot reload retains the
+/// running configuration until it can publish the whole batch, then retries recovery.
 pub fn prepare_daemon_cache_policy<'a>(
     root: &Path,
     config: &Config,
@@ -93,9 +93,12 @@ pub fn prepare_daemon_cache_policy<'a>(
     {
         return Ok(HashSet::new());
     }
-    let result = record_cache_revocations_with_policies(root, config, policy_for);
+    let result = match record_cache_revocations_with_policies(root, config, policy_for) {
+        Err(error) if !startup => return Err(error),
+        result => result,
+    };
     let recorded = result.is_ok();
-    match recover(root, config, policy_for, startup, result) {
+    match recover(root, config, policy_for, result) {
         Err(error) if recorded => {
             // The current policy is already durable. Until the older recovery
             // record can be read, keep its possible owners isolated.
@@ -115,14 +118,12 @@ fn recover<'a>(
     root: &Path,
     config: &Config,
     policy_for: &impl Fn(&str) -> Option<&'a PluginPolicy>,
-    startup: bool,
     result: Result<()>,
 ) -> Result<HashSet<String>> {
     let recorded = result.is_ok();
     let dir = directory(root)?;
     let path = journal(&dir)?;
-    if !path.try_exists()? && (result.is_ok() || !startup) {
-        result?;
+    if !path.try_exists()? && recorded {
         return Ok(HashSet::new());
     }
 
