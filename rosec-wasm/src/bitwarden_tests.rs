@@ -404,6 +404,41 @@ fn bitwarden_sync_online_auth_survives_unavailable_enrollment_storage() {
 
 #[test]
 #[ignore = "requires the compiled Bitwarden PM WASM guest; run in provider CI"]
+fn bitwarden_sync_disabled_remember_clears_legacy_record_on_unlock_and_detach() {
+    crate::cache::tests::with_tmp_home(|| {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let (login, sync) = fixture();
+            let server = Server::new(initial_steps(login, &sync));
+            let provider = fixture_provider(&server, true);
+            let auth_path =
+                |id| crate::cache::store_file_path(id, crate::cache::StoreKind::Auth).unwrap();
+            let legacy = auth_path(provider.id());
+            let scoped = auth_path(provider.storage_id());
+            let unrelated = auth_path("another-provider");
+            for file in [&legacy, &scoped, &unrelated] {
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(file, b"fixture").unwrap();
+            }
+            unlock(&provider).await;
+            assert!(!legacy.exists());
+            assert!(!scoped.exists());
+            assert!(unrelated.exists());
+            let config = std::path::PathBuf::from(std::env::var_os("XDG_DATA_HOME").unwrap())
+                .join("fixture.toml");
+            std::fs::write(&legacy, b"fixture").unwrap();
+            std::fs::write(&scoped, b"fixture").unwrap();
+            crate::enrollment::detach(&config, provider.id())
+                .unwrap()
+                .unwrap();
+            assert!(!legacy.exists());
+            assert!(!scoped.exists());
+            assert!(unrelated.exists());
+        });
+    });
+}
+
+#[test]
+#[ignore = "requires the compiled Bitwarden PM WASM guest; run in provider CI"]
 fn bitwarden_sync_enrollment_requires_fresh_primary_authentication() {
     use rosec_core::LoginPasswordSlotAction;
 

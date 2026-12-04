@@ -177,8 +177,8 @@ Your **master password is still required on every unlock**. rosec stores the
 server-issued token, never your TOTP seed or one-time code. The token is scoped to
 the account email, identity server URL and device ID. It is stored in a small,
 separate encrypted authentication record under
-`$XDG_DATA_HOME/rosec/auth-cache/<provider-id>.bin` (normally
-`~/.local/share/rosec/auth-cache/`). The encryption key is derived from your master
+`$XDG_DATA_HOME/rosec/scoped/auth-cache/` (normally
+`~/.local/share/rosec/scoped/auth-cache/`). The encryption key is derived from your master
 password and machine key, bound to the provider, and uses a distinct purpose from
 the offline vault-cache key. Files are written atomically with mode `0600`.
 
@@ -200,6 +200,13 @@ second factor; a wrong password cannot erase a valid saved record. Removing the
 provider deletes its auth record. Disabling the option
 does not revoke existing sessions or server-issued tokens; use Bitwarden's session
 revocation controls if you need to revoke access.
+
+When upgrading from v0.1.0, complete a fresh two-factor login to create the
+configuration-scoped record. Disabling remembered tokens and unlocking online,
+or explicitly removing or detaching the provider, also deletes the old
+`$XDG_DATA_HOME/rosec/auth-cache/<provider-id>.bin` file. Older installations
+sharing that data directory and provider ID will prompt for two-factor
+authentication again. Other configurations retain their scoped records.
 
 ### Example
 

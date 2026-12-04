@@ -115,6 +115,14 @@ pub fn clear(id: &str) -> Result<bool, ProviderError> {
     cache::delete_store_file(id, StoreKind::Auth)
 }
 
+/// Older hosts keyed remembered-device records by provider ID alone.
+pub(crate) fn clear_legacy(provider_id: &str) -> Result<(), ProviderError> {
+    if cache::fits_legacy_filename(provider_id, ".bin") {
+        clear(provider_id)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
