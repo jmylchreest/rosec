@@ -78,13 +78,14 @@ fn transfer(dir: &Path, pending: &Pending, binding: &[u8; 32]) -> Result<()> {
 }
 
 /// On first startup there is no running configuration to retain. Persist the
-/// affected accounts and let independent providers start. Hot reload retains the
-/// running configuration until it can publish the whole batch, then retries recovery.
+/// affected accounts and let independent providers start. During reload, pass
+/// the running configuration and its currently deferred providers. Only their
+/// unchanged, durably fenced disables can wait while other changes take effect.
 pub fn prepare_daemon_cache_policy<'a>(
     root: &Path,
     config: &Config,
     policy_for: &impl Fn(&str) -> Option<&'a PluginPolicy>,
-    startup: bool,
+    running: Option<(&Config, &HashSet<String>)>,
 ) -> Result<HashSet<String>> {
     if !config
         .provider
@@ -93,12 +94,9 @@ pub fn prepare_daemon_cache_policy<'a>(
     {
         return Ok(HashSet::new());
     }
-    let result = match record_cache_revocations_with_policies(root, config, policy_for) {
-        Err(error) if !startup => return Err(error),
-        result => result,
-    };
+    let result = record_cache_revocations_with_policies(root, config, policy_for);
     let recorded = result.is_ok();
-    match recover(root, config, policy_for, result) {
+    match recover(root, config, policy_for, running, result) {
         Err(error) if recorded => {
             // The current policy is already durable. Until the older recovery
             // record can be read, keep its possible owners isolated.
@@ -118,12 +116,14 @@ fn recover<'a>(
     root: &Path,
     config: &Config,
     policy_for: &impl Fn(&str) -> Option<&'a PluginPolicy>,
+    running: Option<(&Config, &HashSet<String>)>,
     result: Result<()>,
 ) -> Result<HashSet<String>> {
     let recorded = result.is_ok();
     let dir = directory(root)?;
     let path = journal(&dir)?;
-    if !path.try_exists()? && recorded {
+    if !path.try_exists()? && (recorded || running.is_some()) {
+        result?;
         return Ok(HashSet::new());
     }
 
@@ -135,7 +135,40 @@ fn recover<'a>(
         "configuration changed during revocation"
     );
 
-    if let Err(error) = result {
+    if let (Err(error), Some((active, blocked))) = (&result, running) {
+        // Only skip a disable already fenced for this running declaration and account.
+        // Validate and atomically publish every other obligation in the proposed config.
+        let mut deferred = HashSet::new();
+        for entry in config
+            .provider
+            .iter()
+            .filter(|entry| !entry.offline_cache_enabled() && blocked.contains(&entry.id))
+        {
+            if !active.provider.iter().any(|old| {
+                old.id == entry.id
+                    && old.kind == entry.kind
+                    && !old.offline_cache_enabled()
+                    && crate::policy::guest_options_for_entry(old)
+                        == crate::policy::guest_options_for_entry(entry)
+            }) {
+                continue;
+            }
+            let physical =
+                cache_policy::scoped_snapshot_binding(root, entry, policy_for(&entry.kind)).ok();
+            if pending.iter().any(|item| {
+                item.id == entry.id && item.binding == physical && item.acknowledged.is_empty()
+            }) {
+                deferred.insert(&entry.id);
+            }
+        }
+        if deferred.is_empty() {
+            anyhow::bail!("{error:#}");
+        }
+        cache_policy::record_selected(root, config, policy_for, |entry| {
+            !deferred.contains(&entry.id)
+        })?;
+        sync_record_directory(path.parent().context("missing pending policy directory")?)?;
+    } else if let Err(error) = result {
         tracing::warn!(%error, "deferring cache policies until their account and storage are available");
         let mut changed = false;
         for entry in config

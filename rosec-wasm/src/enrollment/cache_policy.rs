@@ -124,19 +124,12 @@ impl Revocations {
         &mut self,
         root: &Path,
         dir: &Path,
-        config: &Config,
+        entries: &[&ProviderEntry],
         policy_for: &impl Fn(&str) -> Option<&'a PluginPolicy>,
     ) -> Result<bool> {
         let mut changed = false;
         let mut snapshots_present = None;
-        for entry in config
-            .provider
-            .iter()
-            .filter(|entry| !entry.offline_cache_enabled())
-        {
-            if crate::login_slot_policy::configured_binding(entry).is_none() {
-                continue;
-            }
+        for &entry in entries {
             let policy = policy_for(&entry.kind);
             let record = record_name(&entry.id);
             let path = dir.join(format!("{record}.owner"));
@@ -292,10 +285,25 @@ pub fn record_cache_revocations_with_policies<'a>(
     config: &Config,
     policy_for: &impl Fn(&str) -> Option<&'a PluginPolicy>,
 ) -> Result<()> {
-    if !config.provider.iter().any(|entry| {
-        !entry.offline_cache_enabled()
-            && crate::login_slot_policy::configured_binding(entry).is_some()
-    }) {
+    record_selected(root, config, policy_for, |_| true)
+}
+
+pub(super) fn record_selected<'a>(
+    root: &Path,
+    config: &Config,
+    policy_for: &impl Fn(&str) -> Option<&'a PluginPolicy>,
+    include: impl Fn(&ProviderEntry) -> bool,
+) -> Result<()> {
+    let entries: Vec<_> = config
+        .provider
+        .iter()
+        .filter(|entry| {
+            !entry.offline_cache_enabled()
+                && crate::login_slot_policy::configured_binding(entry).is_some()
+                && include(entry)
+        })
+        .collect();
+    if entries.is_empty() {
         return Ok(());
     }
     let dir = directory(root)?;
@@ -307,7 +315,7 @@ pub fn record_cache_revocations_with_policies<'a>(
         Err(error) if error.kind() == ErrorKind::NotFound => {
             // Attach takes this lock before validating its config or creating an owner.
             // An unused provider should not require a writable data directory.
-            if !Revocations::default().inspect(root, &dir, config, policy_for)?
+            if !Revocations::default().inspect(root, &dir, &entries, policy_for)?
                 && !dir.join(".lock").try_exists()?
             {
                 return Ok(());
@@ -322,7 +330,7 @@ pub fn record_cache_revocations_with_policies<'a>(
         "configuration changed during revocation"
     );
     let mut journal = Revocations::load(&dir)?;
-    if journal.inspect(root, &dir, config, policy_for)? {
+    if journal.inspect(root, &dir, &entries, policy_for)? {
         journal.save(&dir)?;
     } else if !journal.0.is_empty() {
         // Retry durability if an earlier rename succeeded but directory sync failed.
@@ -336,6 +344,21 @@ pub fn record_cache_revocations_with_policies<'a>(
 mod tests {
     use super::*;
     use crate::enrollment::tests::{fixture_policy, reconcile, record_cache_revocations};
+
+    fn prepare_daemon_cache_policy<'a>(
+        path: &Path,
+        config: &Config,
+        policy: &impl Fn(&str) -> Option<&'a PluginPolicy>,
+        startup: bool,
+    ) -> Result<std::collections::HashSet<String>> {
+        let blocked = std::collections::HashSet::new();
+        super::prepare_daemon_cache_policy(
+            path,
+            config,
+            policy,
+            (!startup).then_some((config, &blocked)),
+        )
+    }
 
     fn config_at(path: &Path, text: &str) -> Config {
         fs::write(path, text).unwrap();
@@ -450,7 +473,45 @@ mod tests {
                 blocked
             );
             // The failed retry keeps the startup restriction and the running provider.
-            assert!(prepare_daemon_cache_policy(&path, &disabled, &incomplete, false).is_err());
+            assert_eq!(
+                super::prepare_daemon_cache_policy(
+                    &path,
+                    &disabled,
+                    &incomplete,
+                    Some((&disabled, &blocked))
+                )
+                .unwrap(),
+                blocked
+            );
+            let changed = config_at(
+                &path,
+                &text(false).replace("organization_id='org'", "organization_id='other'"),
+            );
+            assert!(
+                super::prepare_daemon_cache_policy(
+                    &path,
+                    &changed,
+                    &incomplete,
+                    Some((&disabled, &blocked))
+                )
+                .is_err()
+            );
+            let extra = config_at(
+                &path,
+                &format!(
+                    "{}[[provider]]\nid='new'\nkind='bitwarden-sm'\noptions.organization_id='new'\n",
+                    text(false)
+                ),
+            );
+            assert!(
+                super::prepare_daemon_cache_policy(
+                    &path,
+                    &extra,
+                    &incomplete,
+                    Some((&disabled, &blocked))
+                )
+                .is_err()
+            );
             original.current_guard().unwrap();
             let enabled = config_at(&path, &text(true));
             assert_eq!(
