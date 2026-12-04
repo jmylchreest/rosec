@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import pty
+import sys
 import termios
 import threading
 import time
@@ -70,19 +71,31 @@ def answer(terminal, prompt, password):
     os.write(terminal, password + b"\n")
 
 
-with HTTPServer(("127.0.0.1", 18743), Bitwarden) as server:
+def run_interactive(args, prompts):
     pid, terminal = pty.fork()
     if pid == 0:
-        os.execv("/opt/rosec/bin/rosec", [
-            "rosec", "provider", "cached", "password", "add", "--login-password",
-        ])
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+        os.execv("/opt/rosec/bin/rosec", ["rosec", *args])
     try:
-        answer(terminal, b"Master Password", master_password)
-        answer(terminal, b"Linux login password", b"fixture-login")
+        for prompt, password in prompts:
+            answer(terminal, prompt, password)
         _, status = os.waitpid(pid, 0)
         if os.waitstatus_to_exitcode(status) != 0:
-            raise RuntimeError(f"Enrollment failed: {os.read(terminal, 4096)!r}")
+            raise RuntimeError(f"CLI failed with status {status}: {args!r}")
     finally:
         os.close(terminal)
-        server.shutdown()
+
+
+if sys.argv[1:]:
+    # The fake upstream is offline and the enrolled password differs from the
+    # Bitwarden master password. Only a local key can unlock this fixture.
+    run_interactive(sys.argv[1:], [(b"Unlock password", b"fixture-login")])
+else:
+    with HTTPServer(("127.0.0.1", 18743), Bitwarden) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            run_interactive(
+                ["provider", "cached", "password", "add", "--login-password"],
+                [(b"Master Password", master_password), (b"Linux login password", b"fixture-login")],
+            )
+        finally:
+            server.shutdown()
