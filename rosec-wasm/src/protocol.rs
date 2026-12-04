@@ -127,10 +127,6 @@ impl fmt::Debug for UnlockRequest {
 /// Returned by `unlock`, `lock`, `sync`.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct SimpleResponse {
-    /// The sign-in endpoint rejected a registration credential, independently
-    /// of any subsequent item authorization or session refresh.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub registration_rejected: bool,
     pub ok: bool,
     #[serde(default)]
     pub error: Option<String>,

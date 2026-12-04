@@ -963,6 +963,14 @@ fn host_cache_probe(
                 Zeroizing::new(token.into()),
             )]),
         };
+        assert!(matches!(
+            provider
+                .unlock_with_login_password(login())
+                .await
+                .unwrap_err()
+                .kind(),
+            rosec_core::ProviderError::NotFound
+        ));
         // Simulate an upgrade from a host that stored the PAT under the provider ID.
         let legacy = WasmProvider::new(config.clone())?;
         legacy.unlock(register(pat)).await?;
@@ -1022,6 +1030,12 @@ fn host_cache_probe(
                 .as_slice(),
             b"synthetic-updated-password"
         );
+        let slot_path = std::fs::read_dir(snapshot.parent().unwrap())?
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "login-slots"))
+            .expect("fixture has an enrolled slot");
+        let retired_slot = std::fs::read(&slot_path)?;
         mode.store(19, Ordering::SeqCst);
         assert!(
             provider
@@ -1039,7 +1053,21 @@ fn host_cache_probe(
                 .is_err()
         );
         mode.store(0, Ordering::SeqCst);
-        assert!(provider.unlock_with_login_password(login()).await.is_err());
+        assert!(!slot_path.exists());
+        for restored in [false, true] {
+            if restored {
+                std::fs::write(&slot_path, &retired_slot)?;
+            }
+            let error = open()?
+                .unlock_with_login_password(login())
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error.kind(), rosec_core::ProviderError::Unavailable(_)),
+                "{error}"
+            );
+            assert!(error.to_string().contains("Authenticate online"));
+        }
         let mut offline_config = config.clone();
         offline_config.allowed_hosts.clear();
         let offline = WasmProvider::new_for_config(offline_config, &root, entry)?;
@@ -1092,7 +1120,7 @@ fn host_cache_probe(
         assert!(
             rejected_pat
                 .to_string()
-                .contains("rejected the saved personal access token")
+                .contains("rejected the personal access token")
         );
         assert!(
             rejected_pat

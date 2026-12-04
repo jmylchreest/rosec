@@ -16,6 +16,7 @@ use zeroize::Zeroizing;
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 struct State {
     api: String,
+    provider_id: String,
     session: Option<Session>,
     items: BTreeMap<String, Entry>,
     offline: bool,
@@ -487,6 +488,7 @@ pub fn init(Json(v): Json<Value>) -> FnResult<Json<Value>> {
     }
     *STATE.lock().map_err(|_| Error::msg("State unavailable"))? = Some(State {
         api,
+        provider_id: v["provider_id"].as_str().unwrap_or_default().to_owned(),
         session: None,
         items: BTreeMap::new(),
         offline: false,
@@ -610,11 +612,27 @@ pub fn unlock(Json(input): Json<Value>) -> FnResult<Json<Value>> {
         Ok(()) => Ok(Json(json!({"ok":true}))),
         Err(e) => {
             clear_session(s);
-            let mut response = fail(error_kind(e), e);
             if e == PAT_REJECTED {
-                response.0["registration_rejected"] = true.into();
+                // IDs come from the configuration. Only embed a literal shell argument
+                // when it is safe to paste into the suggested command.
+                let id = &s.provider_id;
+                let action = if !id.is_empty()
+                    && !id.starts_with('-')
+                    && id
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || b".-_".contains(&c))
+                {
+                    format!("run `rosec provider auth {id} --force`")
+                } else {
+                    "run `rosec provider auth` with your provider ID and the `--force` option"
+                        .into()
+                };
+                return Ok(fail(
+                    error_kind(e),
+                    &format!("{e}. If this is a saved token, {action} to register a replacement."),
+                ));
             }
-            Ok(response)
+            Ok(fail(error_kind(e), e))
         }
     }
 }
@@ -625,6 +643,7 @@ fn clear_session(s: &mut State) {
     if let Some(session) = s.session.take() {
         let retired = State {
             api: s.api.clone(),
+            provider_id: s.provider_id.clone(),
             session: Some(session),
             items: BTreeMap::new(),
             offline: false,

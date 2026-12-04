@@ -965,6 +965,7 @@ impl WasmProvider {
     fn load_active_login_slot(
         &self,
     ) -> Result<(crate::cache::login_slot::LoginSlot, u128), ProviderError> {
+        self.slot_owner()?.require_snapshot_access()?;
         let slot = self.read_login_slot()?.ok_or(ProviderError::NotFound)?;
         let epoch = self.require_active_login_slot(slot.tag)?;
         Ok((slot, epoch))
@@ -1355,16 +1356,6 @@ impl WasmProvider {
         };
         if !response.ok {
             let error = self.guest_error(response.error, response.error_kind);
-            if self.config.kind == "protonpass"
-                && response.registration_rejected
-                && matches!(error.kind(), ProviderError::AuthFailed)
-                && supplied.is_none()
-            {
-                let provider = &self.config.id;
-                return Err(error.with_detail(format!(
-                    "Proton rejected the saved personal access token. Run `rosec provider auth {provider} --force` to register a replacement."
-                )));
-            }
             if let Some(salt) = existing_salt
                 && matches!(error.kind(), ProviderError::Unavailable(_))
             {
@@ -1490,7 +1481,6 @@ impl WasmProvider {
                 // A mistyped password must not discard stored registration.
                 warn!(provider = %self.config.id, "failed to decrypt stored credentials: {error}");
                 return Ok(Some(SimpleResponse {
-                    registration_rejected: false,
                     ok: false,
                     error: Some("wrong password".into()),
                     error_kind: Some(ErrorKind::AuthFailed),

@@ -19,6 +19,9 @@ use cache_policy::{Revocations, preserve_orphan_revocation};
 pub use cache_policy::{record_cache_revocations, record_cache_revocations_with_policies};
 pub use startup_policy::prepare_daemon_cache_policy;
 
+const LOCAL_UNLOCK_SUSPENDED: &str =
+    "Local unlock is suspended. Authenticate online and enroll the login password again.";
+
 #[derive(Debug, thiserror::Error)]
 #[error("cannot identify the provider enrollment: {cause}")]
 pub struct EnrollmentUnavailable {
@@ -605,10 +608,7 @@ impl Enrollment {
         {
             return Ok(epoch);
         }
-        Err(ProviderError::Unavailable(
-            "Local unlock is suspended. Authenticate online and enroll the login password again."
-                .into(),
-        ))
+        Err(ProviderError::Unavailable(LOCAL_UNLOCK_SUSPENDED.into()))
     }
 
     pub(crate) fn publish_snapshot<T>(
@@ -934,7 +934,7 @@ impl Enrollment {
             return Err(ProviderError::NotSupported);
         }
         if owner.snapshot_suspended {
-            return Err(ProviderError::Locked);
+            return Err(ProviderError::Unavailable(LOCAL_UNLOCK_SUSPENDED.into()));
         }
         Ok(())
     }
