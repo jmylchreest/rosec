@@ -480,18 +480,16 @@ pub async fn unlock_available<'a>(
 }
 
 #[cfg(test)]
+#[path = "../../tests/support/private_bus.rs"]
+mod private_bus;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[tokio::test]
     async fn no_device_skips_provider_entry_queries() {
-        mod fixture {
-            include!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../tests/support/private_bus.rs"
-            ));
-        }
-        let bus = fixture::PrivateBus::new();
+        let bus = private_bus::PrivateBus::new();
         let conn = zbus::connection::Builder::address(bus.address.as_str())
             .build()
             .await
