@@ -9,7 +9,19 @@ use std::collections::HashSet;
 use super::{PasswordManagement, password_management};
 
 pub async fn run(vault_id: &str) -> Result<()> {
-    let (proxy, management) = password_management(vault_id).await?;
+    let (proxy, management) = match password_management(vault_id).await {
+        Ok(status) => status,
+        Err(error) => {
+            if let Ok((_, keys)) = super::independent_cache_entries(vault_id).await
+                && !keys.is_empty()
+            {
+                let ids = keys.iter().map(|(id, _)| id.clone()).collect();
+                let scope = format!("'{}' on this installation", vault_id.escape_debug());
+                print_entries(&scope, &keys, Some(&ids), false);
+            }
+            return Err(error);
+        }
+    };
 
     let native = matches!(management, PasswordManagement::Native);
     let mut cache_keys = HashSet::new();

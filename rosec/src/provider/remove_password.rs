@@ -30,14 +30,9 @@ pub async fn run(args: &ProviderRemovePasswordArgs) -> Result<()> {
             (proxy, entries, true)
         }
         Err(password_error) => {
-            // Hardware entries live in the cache owner and remain removable
-            // when the separate login-password file cannot be read.
-            let Ok(proxy) =
-                super::password_proxy(vault_id, rosec_core::Capability::LoginPassword).await
-            else {
+            let Ok((proxy, entries)) = super::independent_cache_entries(vault_id).await else {
                 return Err(password_error);
             };
-            let entries = super::cache_hardware_labels(&proxy, vault_id).await?;
             if !entries.iter().any(|(id, _)| id == entry_id) {
                 return Err(password_error);
             }

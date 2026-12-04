@@ -951,6 +951,8 @@ mod tests {
         wat.push_str(&reply("no", r#"{"ok":false,"error":"sync failed"}"#));
         wat.push_str(&reply("blob", r#"{"ok":true,"blob_b64":"dmF1bHQ="}"#));
         wat.push_str(&reply("caps", r#"{"capabilities":["offline_cache"]}"#));
+        wat.push_str(&reply("locked", r#"{"locked":true}"#));
+        wat.push_str(&reply("unlocked", r#"{"locked":false}"#));
         if offline {
             // This host is outside the empty allowlist. No network I/O occurs.
             wat.push_str(&reply(
@@ -964,8 +966,13 @@ mod tests {
         wat.push_str(
             r#"
             (func (export "capabilities") (result i32) call $caps i32.const 0)
-            (func (export "unlock") (result i32) call $yes i32.const 0)
-            (func (export "restore_cache") (result i32) call $yes i32.const 0)
+            (global $open (mut i32) (i32.const 0))
+            (func (export "status") (result i32)
+                global.get $open if call $unlocked else call $locked end i32.const 0)
+            (func (export "unlock") (result i32) call $yes i32.const 0
+                i32.const 1 global.set $open)
+            (func (export "restore_cache") (result i32)
+                i32.const 1 global.set $open call $yes i32.const 0)
             (func (export "export_cache") (result i32) call $blob i32.const 0)
             (func (export "sync") (result i32)
                 global.get $secret if call $no
@@ -1548,6 +1555,16 @@ mod tests {
                         .enroll_login_password(grant, "login".to_owned().into(), "PAM".into())
                         .await
                         .unwrap();
+                    provider
+                        .unlock_hardware_entry(&ids[0], &[1; 32])
+                        .await
+                        .unwrap();
+                    let status = provider.status().await.unwrap();
+                    assert!(
+                        !status.locked && !status.cached,
+                        "lost the live {kind} session"
+                    );
+                    provider.sync().await.unwrap();
                     drop(provider);
                     let provider = open();
                     assert_eq!(provider.hardware_entries().await.unwrap().len(), 2);
@@ -1614,6 +1631,7 @@ mod tests {
                             old,
                         )
                         .unwrap();
+                        let provider = open(); // A locked instance must enforce snapshot expiry.
                         let error = provider
                             .unlock_hardware_entry(&ids[1], &[2; 32])
                             .await

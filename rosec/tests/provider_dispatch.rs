@@ -531,7 +531,20 @@ async fn hardware_removal_preflight_is_independent_of_an_unreadable_login_passwo
         .build()
         .await
         .unwrap();
-    let hardware = run(&bus, &["provider", "work", "password", "remove", "key"]).await;
+    let listing = run(&bus, &["provider", "work", "password", "list"]).await;
+    assert!(
+        !listing.status.success(),
+        "partial listing must report the password error"
+    );
+    assert!(String::from_utf8_lossy(&listing.stderr).contains("Malformed login-password wrapper"));
+    let stdout = String::from_utf8(listing.stdout).unwrap();
+    let row = stdout
+        .lines()
+        .find(|line| line.contains("Daily key"))
+        .expect("readable hardware entry");
+    assert!(row.contains("Security key"));
+    let id = row.split_whitespace().next().unwrap();
+    let hardware = run(&bus, &["provider", "work", "password", "remove", id]).await;
     assert!(String::from_utf8_lossy(&hardware.stdout).contains("Daily key"));
     assert!(String::from_utf8_lossy(&hardware.stderr).contains("verify rosecd"));
     let unknown = run(&bus, &["provider", "work", "password", "remove", "other"]).await;

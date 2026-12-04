@@ -428,3 +428,12 @@ async fn cache_hardware_labels(proxy: &zbus::Proxy<'_>, id: &str) -> Result<Vec<
         Err(error) => Err(error.into()),
     }
 }
+
+/// Hardware entries belong to the cache owner and can survive a damaged login slot.
+async fn independent_cache_entries(
+    id: &str,
+) -> Result<(zbus::Proxy<'static>, Vec<(String, String)>)> {
+    let proxy = password_proxy(id, rosec_core::Capability::LoginPassword).await?;
+    let entries = cache_hardware_labels(&proxy, id).await?;
+    Ok((proxy, entries))
+}

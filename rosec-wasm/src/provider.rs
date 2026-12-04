@@ -1827,6 +1827,18 @@ impl Provider for WasmProvider {
         })
         .await
         .map_err(login_task_error)??;
+        // A named unlock may race an online unlock or target an already-open
+        // provider. Verify the key, then preserve the authenticated session.
+        let status: StatusResponse = self
+            .worker
+            .call_for_generation(generation, |plugin| {
+                call_guest_json_no_input(plugin, "status")
+            })
+            .await?;
+        if !status.locked {
+            let _owner = self.restore_owner_guard(Some(revision), Some(tag))?;
+            return self.worker.check_generation(generation);
+        }
         self.unlock_from_cache(generation, Some((key, SlotVersion { revision, tag })))
             .await
     }
