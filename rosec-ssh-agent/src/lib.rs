@@ -29,6 +29,7 @@
 
 pub mod keystore;
 pub mod pem;
+pub mod protocol;
 pub mod sandbox;
 pub mod session;
 

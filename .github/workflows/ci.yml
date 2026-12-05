@@ -8,7 +8,7 @@ on:
   workflow_call:
     inputs:
       fuzz_policy:
-        description: Run the WASM policy fuzzer before building a tagged release.
+        description: Run the security fuzz targets before building a tagged release.
         type: boolean
         default: false
 
