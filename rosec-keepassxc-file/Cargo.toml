@@ -48,7 +48,7 @@ uuid = { version = "1", default-features = false }
 # SSH private key parsing — used to detect encrypted keys, decrypt with the
 # entry password, and re-emit an unencrypted OpenSSH PEM that the host
 # rosec-ssh-agent can ingest without further passphrase handling.
-ssh-key = { version = "0.6", default-features = false, features = ["alloc", "ed25519", "rsa", "p256", "encryption"] }
+ssh-key = { version = "0.7.0", default-features = false, features = ["alloc", "ed25519", "rsa", "p256", "encryption"] }
 
 # UTF-16 → UTF-8 conversion for KeePassXC's KeeAgent.settings XML payloads.
 encoding_rs = "0.8"

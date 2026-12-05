@@ -63,22 +63,12 @@ jobs:
       - name: Audit workspace
         run: ./contrib/audit-ssh-lockfile.sh workspace
 
-      # Excluded WASM provider crates carry their own lockfiles. cargo-audit
-      # only reads a cwd-local .cargo/audit.toml, so the accepted advisories
-      # are passed explicitly (see .cargo/audit.toml for the rationale):
-      #   RUSTSEC-2023-0071  rsa "Marvin" in the KeePassXC SSH stack
+      # Excluded WASM provider crates carry their own lockfiles.
       - name: Audit WASM provider crates
         run: |
           for crate in rosec-bitwarden-pm rosec-bitwarden-sm rosec-gnome-keyring rosec-keepassxc-file rosec-protonpass; do
             echo "::group::${crate}"
-            # Only KeePassXC retains crypto-bigint 0.5 through ssh-key 0.6.
-            # Temporary maintainer-approved exception; rationale and removal
-            # criteria are recorded in .cargo/audit.toml and PR #69.
-            if [[ "$crate" == rosec-keepassxc-file ]]; then
-              ./contrib/audit-ssh-lockfile.sh keepassxc --ignore RUSTSEC-2026-0387 --ignore RUSTSEC-2023-0071
-            else
-              (cd "${crate}" && cargo audit)
-            fi
+            (cd "${crate}" && cargo audit)
             echo "::endgroup::"
           done
 

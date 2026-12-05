@@ -6,8 +6,7 @@ set -euo pipefail
 root=$(git rev-parse --show-toplevel)
 case "$1" in
   workspace) cd "$root" ;;
-  keepassxc) cd "$root/rosec-keepassxc-file" ;;
-  *) echo "Expected workspace or keepassxc" >&2; exit 2 ;;
+  *) echo "Expected workspace" >&2; exit 2 ;;
 esac
 shift
 
@@ -18,7 +17,7 @@ if (( status > 1 )); then
   exit "$status"
 fi
 
-# The stable daemon and WASM guest cannot select the affected nightly x86-64
+# The stable daemon cannot select the affected nightly x86-64
 # AVX-512 backend in 4.1.3. Remove this exception when ssh-key moves off it.
 # https://github.com/dalek-cryptography/curve25519-dalek/issues/934
 packages=$(jq -ce --arg id "$id" '
