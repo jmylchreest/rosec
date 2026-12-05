@@ -3,6 +3,7 @@ mod bus;
 mod deferred_provider;
 mod fido2;
 mod fido2_ceremony;
+mod prompt;
 mod ssh;
 mod totp;
 

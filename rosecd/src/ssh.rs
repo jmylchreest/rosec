@@ -374,27 +374,6 @@ impl SshManager {
 
 use std::time::SystemTime;
 
-/// Find the `rosec-prompt` binary next to the current executable.
-///
-/// Returns `None` if no sibling exists. The daemon must not fall back to
-/// a `$PATH` lookup — `$PATH` is attacker-influenceable in some launch
-/// contexts (sysadmin-set environment, broken systemd unit, etc.) and a
-/// silent fallback would let an attacker substitute their own `rosec-prompt`.
-fn resolve_prompt_binary() -> Option<String> {
-    rosec_core::prompt::resolve_sibling_binary("rosec-prompt")
-        .map(|p| p.to_string_lossy().into_owned())
-}
-
-/// Resolve the prompt binary for a config: the sibling `rosec-prompt` for the
-/// builtin backend, or the configured custom command. Shared with the FIDO2
-/// gesture path.
-pub fn resolve_prompt_binary_for(cfg: &PromptConfig) -> Option<String> {
-    match cfg.backend.as_str() {
-        "builtin" | "" => resolve_prompt_binary(),
-        custom => Some(custom.to_string()),
-    }
-}
-
 /// Build a [`ConfirmCallback`] that spawns `rosec-prompt` in confirmation mode.
 ///
 /// `get_config` is called at prompt time (not at construction) so it picks up
@@ -409,155 +388,31 @@ pub fn build_confirm_callback(
     Arc::new(move |fingerprint: String, item_name: String| {
         let (cfg, sandbox_cfg) = get_config();
         Box::pin(async move {
-            // Resolve prompt binary and theme from the live config.
-            let program = match cfg.backend.as_str() {
-                "builtin" | "" => match resolve_prompt_binary() {
-                    Some(p) => p,
-                    None => {
-                        warn!(
-                            fingerprint = %fingerprint,
-                            item = %item_name,
-                            "rosec-prompt not found alongside daemon binary; \
-                             denying sign request — refusing PATH fallback as \
-                             a defence against $PATH-controlled substitution"
-                        );
-                        return false;
-                    }
-                },
-                custom => custom.to_string(),
-            };
-            let theme_json = serde_json::to_value(&cfg.theme).unwrap_or_default();
-
-            let has_display = std::env::var_os("WAYLAND_DISPLAY").is_some()
-                || std::env::var_os("DISPLAY").is_some();
-            let has_tty = std::path::Path::new("/dev/tty").exists();
-
-            if !has_display && !has_tty {
-                warn!(
-                    fingerprint = %fingerprint,
-                    item = %item_name,
-                    "no display or TTY available for sign confirmation, denying"
-                );
+            let Some(prompt) = crate::prompt::DaemonPrompt::from_config(&cfg, sandbox_cfg) else {
+                warn!("rosec-prompt not found alongside daemon binary, denying sign request");
                 return false;
-            }
-
-            let request_json = serde_json::json!({
-                "title": "SSH sign request",
-                "message": format!("Allow key \u{201c}{item_name}\u{201d} ({fingerprint}) to sign?"),
-                "hint": "",
-                "provider": "",
-                "confirm_label": "Allow",
-                "cancel_label": "Deny",
-                "fields": [],
-                "confirm_mode": true,
-                "theme": theme_json,
-            });
-
-            let builtin_prompt = matches!(cfg.backend.as_str(), "builtin" | "");
-            let mut response_channel = if builtin_prompt {
-                match rosec_core::prompt::response_socket_pair() {
-                    Ok(channel) => Some(channel),
-                    Err(e) => {
-                        warn!(error = %e, "private prompt response channel failed, denying sign");
-                        return false;
-                    }
-                }
-            } else {
-                None
             };
-            let mut cmd = tokio::process::Command::new(&program);
-            if let Some((_, child_response)) = &response_channel {
-                use std::os::fd::AsRawFd as _;
-                rosec_core::prompt::attach_response_fd(
-                    cmd.as_std_mut(),
-                    child_response.as_raw_fd(),
-                );
-            }
-            // SAFETY: pre_exec runs after fork() in the child process.
-            // setsid() is async-signal-safe and has no preconditions.
-            unsafe {
-                cmd.pre_exec(|| {
-                    libc::setsid();
-                    Ok(())
-                });
-            }
-            cmd.stdin(std::process::Stdio::piped())
-                .stdout(if builtin_prompt {
-                    std::process::Stdio::null()
-                } else {
-                    std::process::Stdio::piped()
-                })
-                .stderr(std::process::Stdio::inherit())
-                .kill_on_drop(true);
-
-            // Propagate sandbox decisions to the prompt subprocess so
-            // its per-binary Landlock matches the operator's config.
-            for (k, v) in rosec_core::sandbox::spawn::sandbox_env_for_subprocess(&sandbox_cfg) {
-                cmd.env(k, v);
-            }
-
-            if !has_display {
-                cmd.arg("--tty");
-            }
-
-            let mut child = match cmd.spawn() {
-                Ok(c) => c,
-                Err(e) => {
-                    warn!(
-                        program = %program,
-                        error = %e,
-                        "failed to spawn rosec-prompt for sign confirmation, denying"
-                    );
-                    return false;
-                }
-            };
-            let _response_reader = response_channel.take().map(|(reader, child_response)| {
-                drop(child_response);
-                reader
-            });
-
-            if let Some(mut stdin) = child.stdin.take() {
-                use tokio::io::AsyncWriteExt as _;
-                if let Err(e) = stdin.write_all(request_json.to_string().as_bytes()).await {
-                    warn!("rosec-prompt stdin write error: {e}, denying sign");
-                    let _ = child.kill().await;
-                    return false;
-                }
-                // stdin dropped here → EOF sent to child
-            }
-
-            // Bound the wait so a hung prompt cannot pin the SSH agent
-            // forever. 120 s is well past any human interaction window.
-            const CONFIRM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
-            match tokio::time::timeout(CONFIRM_TIMEOUT, child.wait()).await {
-                Ok(Ok(status)) => {
-                    if status.success() {
-                        true
-                    } else {
-                        info!(
-                            fingerprint = %fingerprint,
-                            item = %item_name,
-                            "sign confirmation denied (prompt cancelled)"
-                        );
-                        false
-                    }
-                }
-                Ok(Err(e)) => {
-                    warn!("rosec-prompt wait error: {e}, denying sign");
-                    false
-                }
-                Err(_) => {
-                    warn!(
-                        fingerprint = %fingerprint,
-                        item = %item_name,
-                        "rosec-prompt did not exit within {CONFIRM_TIMEOUT:?}, denying sign"
-                    );
-                    let _ = child.kill().await;
-                    false
-                }
-            }
+            confirm_sign(&prompt, &fingerprint, &item_name).await
         })
     })
+}
+
+pub(super) async fn confirm_sign(
+    prompt: &crate::prompt::DaemonPrompt,
+    fingerprint: &str,
+    item_name: &str,
+) -> bool {
+    let request_json = serde_json::json!({
+        "title": "SSH sign request",
+        "message": format!("Allow key \u{201c}{item_name}\u{201d} ({fingerprint}) to sign?"),
+        "hint": "",
+        "provider": "",
+        "confirm_label": "Allow",
+        "cancel_label": "Deny",
+        "fields": [],
+        "confirm_mode": true,
+    });
+    prompt.confirm_request(request_json).await
 }
 
 #[cfg(test)]

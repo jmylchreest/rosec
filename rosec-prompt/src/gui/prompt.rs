@@ -117,7 +117,8 @@ pub(super) fn run(request: PromptRequest) -> Result<()> {
         ..Default::default()
     })
     .run()?;
-    Ok(())
+    // Explicit confirmation emits a reply and exits in confirm_and_exit.
+    std::process::exit(1)
 }
 
 fn derive_window_height(request: &PromptRequest, fields: &[FieldSpec]) -> f32 {
