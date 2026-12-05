@@ -18,15 +18,15 @@ The `bitwarden-sm` provider connects rosec to a [Bitwarden Secrets Manager](http
 
 ## Install
 
-On Arch Linux, install `rosec-provider-bitwarden-sm-bin`. For a manual user installation, run these commands from the directory containing the three signed-release bundle files.
+On Arch Linux, install `rosec-provider-bitwarden-sm-bin`. For a manual user installation, run these commands from the extracted provider release archive.
 
 ```sh
 provider_dir="${XDG_DATA_HOME:-$HOME/.local/share}/rosec/providers"
 mkdir -p "$provider_dir"
-cp rosec_bitwarden_sm.wasm rosec_bitwarden_sm.wasm.policy.toml rosec_bitwarden_sm.wasm.minisig "$provider_dir/"
+cp rosec_bitwarden_sm.wasm rosec_bitwarden_sm.wasm.policy.toml rosec_bitwarden_sm.wasm.minisig LICENSE-Bitwarden-SDK "$provider_dir/"
 ```
 
-For a system-wide installation, place those three files in `/usr/lib/rosec/providers/`.
+For a system-wide installation, place the same four files in `/usr/lib/rosec/providers/`.
 
 Verify it is discovered:
 
