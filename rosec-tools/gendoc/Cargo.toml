@@ -15,6 +15,6 @@ rosec-core = { path = "../../rosec-core" }
 rosec-vault = { path = "../../rosec-vault" }
 serde_json.workspace = true
 toml.workspace = true
-syn = { version = "2", features = ["full"] }
+syn = { version = "3", features = ["full"] }
 quote = "1"
 tempfile.workspace = true
