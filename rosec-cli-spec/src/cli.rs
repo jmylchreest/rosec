@@ -9,8 +9,8 @@ use std::ffi::OsString;
 #[derive(Parser)]
 #[command(
     name = "rosec",
-    about = "read-only secret service CLI",
-    long_about = "read-only secret service CLI\n\n\
+    about = "Manage secrets, vaults and providers through Secret Service",
+    long_about = "Manage secrets, vaults and providers through Secret Service\n\n\
         rosec provides a unified interface to multiple secret providers\n\
         (local encrypted vaults, Bitwarden, WASM plugins) via the\n\
         freedesktop.org Secret Service D-Bus API.",
