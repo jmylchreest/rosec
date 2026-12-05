@@ -97,7 +97,7 @@ Controls vault caching and deduplication behaviour.
 |-----|------|---------|-------------|
 | `dedup_strategy` | string | `"newest"` | How to resolve duplicate items across providers. See [Deduplication](#deduplication). |
 | `dedup_time_fallback` | string | `"created"` | Timestamp field used when `dedup_strategy = "newest"`. `"created"` or `"none"`. |
-| `refresh_interval_secs` | integer | `60` | How often (seconds) to re-sync each provider. Set to `0` to disable periodic refresh. |
+| `refresh_interval_secs` | integer | `60` | Seconds between periodic sync attempts for unlocked providers with the Sync capability. Values below five, including zero, use a five-second interval. |
 | `ssh_fuse` | bool | `true` | Mount the SSH FUSE filesystem at `$XDG_RUNTIME_DIR/rosec/ssh/`. Set to `false` to disable. See [ssh-agent.md](../ssh-agent/). |
 | `totp_fuse` | bool | `true` | Mount the TOTP FUSE filesystem at `$XDG_RUNTIME_DIR/rosec/totp/`. Set to `false` to disable. |
 | `fido2` | bool | `false` | Serve stored passkeys to browsers as a virtual security key. Requires the `rosec-uhid` broker; off by default. See [FIDO2 passkeys](../fido2-passkeys/). |
@@ -113,11 +113,7 @@ itself request a remote vault sync. Remote sync scheduling continues to use
 
 ### Trusted plugin signing keys
 
-By default a WASM plugin only loads when its bundle is signed by a rosec
-release key embedded in the binary. To run a plugin signed by a third party
-(e.g. a partner shipping their own provider) *without* the global off-switch of
-`wasm_verify = "disabled"`, add the author's minisign public key as a trust
-anchor:
+The default verification policy accepts a bundle signed by an embedded Rosec release key, or a packaged WASM module and policy that match hashes and paths embedded in the daemon build. To trust another signer, add its minisign public key and optionally restrict the provider kinds it can sign.
 
 ```toml
 [[service.wasm_trusted_key]]
@@ -134,14 +130,14 @@ user-trusted key rather than a release key, and
 
 ### Deduplication
 
-When multiple providers return an item with the same label or attributes, rosec
-picks one winner according to `dedup_strategy`:
+Rosec groups items across providers when their labels and public attributes match. It ignores attributes with the `rosec:` and `xdg:` prefixes for this comparison. The strategy selects one item from each group.
 
 | Value | Behaviour |
 |-------|-----------|
 | `"newest"` | Keep the item with the most recent modification time. Falls back to `dedup_time_fallback` if modification time is unavailable. |
 | `"priority"` | Keep the item from the provider listed first in `config.toml`. |
-| `"none"` | Expose all copies; clients see duplicates. |
+
+To inspect the underlying copies, run `rosec search --no-dedup --provider <id> key=value` for each provider. This command includes the secret in its output.
 
 ---
 
@@ -277,6 +273,9 @@ authenticated write time. Failed syncs and offline reads leave that time intact.
 id = "work"
 kind = "bitwarden-pm"
 
+[provider.options]
+email = "user@example.com"
+
 [provider.cache]
 max_age_days = 3
 ```
@@ -332,13 +331,9 @@ idle_timeout_minutes = 5
 on_session_lock      = true
 ```
 
-### `[provider.options]` — Local vault (`kind = "local"`)
+### Local vault (`kind = "local"`)
 
-| Key | Required | Description |
-|-----|----------|-------------|
-| `path` | no | Vault file path. Defaults to `~/.local/share/rosec/providers/<id>.vault`. May also be set as the top-level `path` field on `[[provider]]`. |
-
-See [providers/local.md](../providers/local/).
+Set `path` directly in the `[[provider]]` table when writing a local vault configuration by hand. The command `rosec provider add local --id local` fills in `$XDG_DATA_HOME/rosec/vaults/local.vault` (by default `~/.local/share/rosec/vaults/local.vault`). See [Local vault](../providers/local/).
 
 ### `[provider.options]` — Bitwarden Personal Vault (`kind = "bitwarden-pm"`)
 
@@ -349,13 +344,14 @@ See [providers/local.md](../providers/local/).
 
 ### `[provider.options]` — Bitwarden Secrets Manager (`kind = "bitwarden-sm"`)
 
-Available when the `bitwarden-sm` feature is compiled in.
+Install the Bitwarden Secrets Manager provider plugin. Enter the machine account access token when Rosec prompts during initial registration. Keep the token out of `config.toml`.
 
 | Key | Required | Description |
 |-----|----------|-------------|
-| `access_token` | yes | Machine account access token from the SM web vault. |
 | `organization_id` | yes | Organization UUID. |
-| `server_url` | no | SM API base URL. Omit for official cloud. |
+| `region` | no | Bitwarden cloud region (`us` or `eu`). |
+| `server_url` | no | Self-hosted server URL. |
+| `device_id` | no | Override the device identifier. |
 
 ### `[provider.options]` — Proton Pass (`kind = "protonpass"`) *— experimental*
 
@@ -436,7 +432,7 @@ kind = "bitwarden-pm"
 email    = "user@example.com"
 # base_url = "https://your-vaultwarden.example.com"
 
-# Work Secrets Manager org (bitwarden-sm feature required).
+# Work Secrets Manager organization (requires the bitwarden-sm plugin).
 # Stricter autolock: 5-minute idle, lock on screen lock.
 [[provider]]
 id         = "work-sm"
@@ -444,7 +440,6 @@ kind       = "bitwarden-sm"
 collection = "work"
 
 [provider.options]
-access_token    = "0.xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx.secret:key"
 organization_id = "00000000-0000-0000-0000-000000000000"
 
 [provider.autolock]

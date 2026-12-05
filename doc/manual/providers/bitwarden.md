@@ -125,7 +125,7 @@ Custom fields are prefixed with `custom.` to avoid collision with built-in names
 
 ## SSH keys
 
-SSH keys stored as Bitwarden items (type: SSH key, or login items with SSH key fields) are loaded automatically into the built-in agent. Tag items with a `custom.ssh_host` field to generate `~/.ssh/config` snippets. See [docs/ssh-agent.md](../../ssh-agent/).
+SSH keys stored as Bitwarden items (type: SSH key, or login items with SSH key fields) are loaded automatically into the built-in agent. In Bitwarden, add a custom field named `ssh_host` or `ssh-host` with one host pattern per line to generate SSH config snippets. See [SSH agent](../../ssh-agent/).
 
 ## Two-factor authentication
 

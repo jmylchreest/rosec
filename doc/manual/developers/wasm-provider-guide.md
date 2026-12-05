@@ -9,7 +9,7 @@ title: "WASM Provider Guide"
 
 This guide is for **plugin authors** writing a new WASM-based rosec provider, or anyone curious about the boundary between the daemon and its sandboxed plugins. End-users setting up an existing provider should look in [Providers](../../providers/capabilities/) instead.
 
-The contract below is what `rosec-wasm` (the host) expects of your `*.wasm` guest. Three reference implementations exist in the rosec repo (`rosec-bitwarden-pm`, `rosec-gnome-keyring`, `rosec-keepassxc-file`); skim them alongside this doc.
+The contract below is what `rosec-wasm` (the host) expects of your `*.wasm` guest. The repository includes five guest implementations: `rosec-bitwarden-pm`, `rosec-bitwarden-sm`, `rosec-gnome-keyring`, `rosec-keepassxc-file` and `rosec-protonpass`.
 
 ## Architecture overview
 
@@ -34,11 +34,10 @@ input and return JSON output through Extism byte buffers.  The guest runs on
 - [ ] No `.unwrap()` or `.expect()` on fallible operations in production paths
 - [ ] All file I/O errors handled with `match`/`?`, never `.unwrap()`
 - [ ] `init` is idempotent and can be called on a fresh instance at any time
-- [ ] External I/O (network *and* file reads) confined to gated functions
-      (`unlock`, `sync`, `check_remote_changed`)
+- [ ] During unlock and sync, perform network and file reads in the readiness-gated functions (`unlock`, `sync`, `check_remote_changed`)
 - [ ] `readiness_probes` declared for all external endpoints the plugin contacts
       (HTTP for API servers, TCP for file servers on network mounts)
-- [ ] `lock` drops all decrypted data, does not perform external I/O
+- [ ] `lock` clears local secrets even when offline. Any remote session revocation is bounded and best-effort
 - [ ] `status` reads only in-memory state, never performs external I/O
 - [ ] Data-access functions (`list_items`, `search`, `get_item_attributes`,
       `get_secret_attr`, etc.) read from in-memory cache only -- no file

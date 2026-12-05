@@ -1,8 +1,8 @@
 use super::{Pages, page, prose};
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use quote::ToTokens;
 use std::{fs, path::Path};
-use syn::{Attribute, Expr, Lit, Meta};
+use syn::{Attribute, Expr, Item, Lit, Meta, Token, punctuated::Punctuated};
 
 pub fn description(attrs: &[Attribute]) -> String {
     let mut lines = Vec::new();
@@ -48,43 +48,101 @@ fn variant_fields(fields: &syn::Fields) -> String {
         .join(", ")
 }
 
-fn declarations(src: &str) -> Result<String> {
+fn serde_metadata(attrs: &[Attribute]) -> Result<Vec<Meta>> {
+    let mut metadata = Vec::new();
+    for attr in attrs.iter().filter(|attr| attr.path().is_ident("serde")) {
+        metadata.extend(attr.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)?);
+    }
+    Ok(metadata)
+}
+
+fn string_values<'a>(metadata: &'a [Meta], key: &'a str) -> impl Iterator<Item = String> + 'a {
+    metadata.iter().filter_map(move |meta| match meta {
+        Meta::NameValue(pair) if pair.path.is_ident(key) => match &pair.value {
+            Expr::Lit(expr) => match &expr.lit {
+                Lit::Str(value) => Some(value.value()),
+                _ => None,
+            },
+            _ => None,
+        },
+        _ => None,
+    })
+}
+
+fn variant_name(name: &str, rule: Option<&str>) -> Result<String> {
+    match rule {
+        None => Ok(name.into()),
+        Some("lowercase") => Ok(name.to_ascii_lowercase()),
+        Some("snake_case" | "kebab-case") => {
+            let separator = if rule == Some("snake_case") { '_' } else { '-' };
+            let mut value = String::new();
+            for (i, ch) in name.char_indices() {
+                if i > 0 && ch.is_ascii_uppercase() {
+                    value.push(separator);
+                }
+                value.push(ch.to_ascii_lowercase());
+            }
+            Ok(value)
+        }
+        Some(other) => bail!("unsupported serde variant rename rule {other}"),
+    }
+}
+
+fn row(out: &mut String, name: &str, ty: &str, attrs: &[Attribute], metadata: &[Meta]) {
+    let ty = if ty.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "`{}`",
+            ty.replace(" :: ", "::")
+                .replace(" < ", "<")
+                .replace(" >", ">")
+                .replace(" ,", ",")
+        )
+    };
+    let mut docs = description(attrs);
+    for alias in string_values(metadata, "alias") {
+        docs = format!("{} Also accepts `{alias}`.", docs.trim_end());
+    }
+    out.push_str(&format!("| `{name}` | {ty} | {} |\n", docs.trim()));
+}
+
+fn struct_fields(out: &mut String, fields: &syn::Fields, items: &[Item]) -> Result<()> {
+    for field in fields {
+        let metadata = serde_metadata(&field.attrs)?;
+        let ty = field.ty.to_token_stream().to_string();
+        if metadata.iter().any(|m| m.path().is_ident("flatten")) {
+            let nested = items
+                .iter()
+                .find_map(|item| match item {
+                    Item::Struct(s) if s.ident == ty => Some(&s.fields),
+                    _ => None,
+                })
+                .with_context(|| format!("missing flattened type {ty}"))?;
+            struct_fields(out, nested, items)?;
+        } else {
+            let name = string_values(&metadata, "rename")
+                .next()
+                .or_else(|| field.ident.as_ref().map(ToString::to_string))
+                .unwrap_or_else(|| "(value)".into());
+            row(out, &name, &ty, &field.attrs, &metadata);
+        }
+    }
+    Ok(())
+}
+
+fn declarations(src: &str, selected: Option<&[&str]>) -> Result<String> {
     let mut out = String::new();
-    for item in syn::parse_file(src)?.items {
-        let (name, attrs, members) = match item {
-            syn::Item::Struct(s) if matches!(s.vis, syn::Visibility::Public(_)) => {
-                let members = s
-                    .fields
-                    .iter()
-                    .map(|f| {
-                        (
-                            f.ident
-                                .as_ref()
-                                .map(ToString::to_string)
-                                .unwrap_or_else(|| "0".into()),
-                            f.ty.to_token_stream().to_string(),
-                            description(&f.attrs),
-                        )
-                    })
-                    .collect::<Vec<_>>();
-                (s.ident, s.attrs, members)
-            }
-            syn::Item::Enum(e) if matches!(e.vis, syn::Visibility::Public(_)) => {
-                let members = e
-                    .variants
-                    .iter()
-                    .map(|v| {
-                        (
-                            v.ident.to_string(),
-                            variant_fields(&v.fields),
-                            description(&v.attrs),
-                        )
-                    })
-                    .collect();
-                (e.ident, e.attrs, members)
-            }
+    let items = syn::parse_file(src)?.items;
+    for item in &items {
+        let (name, attrs) = match item {
+            Item::Struct(s) if matches!(s.vis, syn::Visibility::Public(_)) => (&s.ident, &s.attrs),
+            Item::Enum(e) if matches!(e.vis, syn::Visibility::Public(_)) => (&e.ident, &e.attrs),
             _ => continue,
         };
+        if selected.is_some_and(|names| !names.iter().any(|s| name == s)) {
+            continue;
+        }
         let derives = attrs
             .iter()
             .filter(|a| a.path().is_ident("derive"))
@@ -93,22 +151,34 @@ fn declarations(src: &str) -> Result<String> {
         if !derives.contains("Serialize") && !derives.contains("Deserialize") {
             continue;
         }
-        out.push_str(&format!(
-            "## {name}\n\n{}\n\n| Rust member | Declaration | Description |\n| --- | --- | --- |\n",
-            description(&attrs)
-        ));
-        for (member, ty, docs) in members {
-            let ty = if ty.is_empty() {
-                String::new()
-            } else {
-                format!(
-                    "`{}`",
-                    ty.replace(" :: ", "::")
-                        .replace(" < ", "<")
-                        .replace(" >", ">")
-                )
-            };
-            out.push_str(&format!("| `{member}` | {ty} | {docs} |\n"));
+        let metadata = serde_metadata(attrs)?;
+        out.push_str(&format!("## {name}\n\n{}\n\n", description(attrs)));
+        if let Some(tag) = string_values(&metadata, "tag").next() {
+            out.push_str(&format!(
+                "Set `{tag}` to the variant name and place its fields alongside it.\n\n"
+            ));
+        }
+        out.push_str("| Serialized field or variant | Rust type or fields | Description |\n| --- | --- | --- |\n");
+        match item {
+            Item::Struct(s) => struct_fields(&mut out, &s.fields, &items)?,
+            Item::Enum(e) => {
+                let rename = string_values(&metadata, "rename_all").next();
+                for variant in &e.variants {
+                    let attrs = serde_metadata(&variant.attrs)?;
+                    let name = match string_values(&attrs, "rename").next() {
+                        Some(name) => name,
+                        None => variant_name(&variant.ident.to_string(), rename.as_deref())?,
+                    };
+                    row(
+                        &mut out,
+                        &name,
+                        &variant_fields(&variant.fields),
+                        &variant.attrs,
+                        &attrs,
+                    );
+                }
+            }
+            _ => unreachable!(),
         }
         out.push('\n');
     }
@@ -136,8 +206,23 @@ pub fn generate(root: &Path, pages: &mut Pages) -> Result<()> {
         let mut body = page(title);
         body.push_str(&declarations(
             &fs::read_to_string(root.join(path)).with_context(|| path)?,
+            None,
         )?);
         if slug == "config" {
+            let shared = fs::read_to_string(root.join("rosec-core/src/lib.rs"))?;
+            body.push_str(&declarations(
+                &shared,
+                Some(&[
+                    "AutoLockOverride",
+                    "AutoLockPolicy",
+                    "DedupStrategy",
+                    "DedupTimeFallback",
+                    "WasmPreference",
+                    "WasmTrustedKey",
+                    "WasmVerify",
+                ]),
+            )?);
+            body.push_str("## Configuration includes\n\nUse the top-level `include = [\"file.toml\"]` directive to load configuration fragments before the current file. Relative paths start at the directory of the including file.\n\n");
             let sample: rosec_core::config::Config = toml::from_str("")?;
             body.push_str(&format!("## Empty configuration\n\nRosec serializes an empty configuration as follows.\n\n```toml\n{}\n```\n",toml::to_string_pretty(&sample)?));
         }
