@@ -616,3 +616,91 @@ async fn unsupported_password_operations_report_the_provider_and_capability() {
         );
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hardware_wrapping_management_roundtrip() {
+    use rosec_core::UnlockInput;
+    use std::io::Write;
+    fn pipe(bytes: &[u8]) -> zbus::OwnedFd {
+        let (read, mut write) = std::io::pipe().unwrap();
+        write.write_all(bytes).unwrap();
+        std::os::fd::OwnedFd::from(read).into()
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let vault = Arc::new(rosec_vault::LocalVault::new(
+        "test",
+        dir.path().join("vault"),
+    ));
+    vault
+        .unlock(UnlockInput::Password(zeroize::Zeroizing::new(
+            "master".into(),
+        )))
+        .await
+        .unwrap();
+    let (server, _state) = support::setup(vec![vault.clone()]).await;
+    let client = zbus::Connection::session().await.unwrap();
+    let management = zbus::Proxy::new(
+        &client,
+        server.unique_name().unwrap().as_str(),
+        "/org/rosec/Daemon",
+        "org.rosec.Daemon",
+    )
+    .await
+    .unwrap();
+    let mut material = [255; 32];
+    material[30..].copy_from_slice(b"\n\0");
+    let entry: String = management
+        .call(
+            "AddHardwareEntry",
+            &(
+                "test",
+                pipe(b"master"),
+                pipe(&material),
+                "test key",
+                vec![5u8; 64],
+                vec![7u8; 32],
+            ),
+        )
+        .await
+        .unwrap();
+    vault.lock().await.unwrap();
+    let entries: Vec<(String, String, Vec<u8>, Vec<u8>)> = management
+        .call("HardwareEntriesWithLabels", &("test",))
+        .await
+        .unwrap();
+    assert_eq!(
+        entries,
+        vec![(entry.clone(), "test key".into(), vec![5; 64], vec![7; 32])]
+    );
+    assert!(
+        management
+            .call_method("UnlockHardwareEntry", &("test", &entry, pipe(&[1; 31])))
+            .await
+            .is_err()
+    );
+    assert!(vault.status().await.unwrap().locked);
+    let _: () = management
+        .call("UnlockHardwareEntry", &("test", &entry, pipe(&material)))
+        .await
+        .unwrap();
+    assert!(!vault.status().await.unwrap().locked);
+    vault.lock().await.unwrap();
+    let restored: bool = management
+        .call("UnlockLocalFromPipe", &("test", pipe(b"master")))
+        .await
+        .unwrap();
+    assert!(restored);
+    assert!(!vault.status().await.unwrap().locked);
+    assert!(
+        management
+            .call_method("RemovePasswordFromPipe", &("test", pipe(b"wrong"), &entry))
+            .await
+            .is_err()
+    );
+    let _: () = management
+        .call("RemovePasswordFromPipe", &("test", pipe(b"master"), &entry))
+        .await
+        .unwrap();
+    assert!(vault.hardware_entries().await.unwrap().is_empty());
+}

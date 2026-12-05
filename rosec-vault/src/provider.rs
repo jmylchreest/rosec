@@ -43,6 +43,9 @@ fn validate_wrapping_work(entries: &[WrappingEntry]) -> Result<(), ProviderError
     }
     let mut total = 0;
     for entry in entries {
+        if let Some(credential) = &entry.hardware {
+            credential.validate()?;
+        }
         let iterations = entry.kdf.iterations;
         if !(1..=MAX_ENTRY_KDF_ITERATIONS).contains(&iterations) {
             return Err(ProviderError::InvalidInput(
@@ -171,9 +174,76 @@ impl LocalVault {
         }
     }
 
-    async fn open_with_password(
+    /// Authorize a new wrapping entry with an existing recovery password.
+    async fn add_entry(
         &self,
-        password: &str,
+        current_password: &[u8],
+        password: &[u8],
+        label: String,
+        hardware: Option<rosec_core::HardwareCredential>,
+    ) -> Result<String, ProviderError> {
+        if password.is_empty() {
+            return Err(ProviderError::InvalidInput(
+                "password cannot be empty".into(),
+            ));
+        }
+        if label.is_empty() {
+            return Err(ProviderError::InvalidInput(
+                "password label cannot be empty".into(),
+            ));
+        }
+
+        let mut guard = self.state.write().await;
+        let state = guard.as_mut().ok_or(ProviderError::Locked)?;
+
+        if !state
+            .wrapping_entries
+            .iter()
+            .filter(|entry| entry.hardware.is_none())
+            .any(|entry| {
+                crypto::unwrap_vault_key(entry, current_password)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|key| *key == *state.vault_key)
+            })
+        {
+            return Err(ProviderError::AuthFailed);
+        }
+
+        if state
+            .wrapping_entries
+            .iter()
+            .any(|e| e.label.as_deref() == Some(label.as_str()))
+        {
+            return Err(ProviderError::InvalidInput(
+                format!("a password with label '{label}' already exists").into(),
+            ));
+        }
+
+        if state.wrapping_entries.len() >= MAX_WRAPPING_ENTRIES {
+            return Err(ProviderError::InvalidInput(
+                "vault already has the maximum number of wrapping entries".into(),
+            ));
+        }
+
+        let mut entry = crypto::wrap_vault_key(&state.vault_key, password, Some(label))
+            .map_err(|e| ProviderError::Other(e.into()))?;
+        entry.hardware = hardware;
+        let id = entry.id.clone();
+        state.wrapping_entries.push(entry);
+        state.dirty = true;
+
+        self.save(state)?;
+        drop(guard);
+
+        info!(entry_id = %id, "added wrapping entry");
+        Ok(id)
+    }
+
+    async fn unlock_entry(
+        &self,
+        password: &[u8],
+        hardware_entry: Option<&str>,
         create_if_missing: bool,
     ) -> Result<(), ProviderError> {
         if password.is_empty() {
@@ -184,19 +254,32 @@ impl LocalVault {
 
         let mut guard = self.state.write().await;
 
-        if guard.is_some() {
+        if let Some(state) = guard.as_ref() {
+            if let Some(id) = hardware_entry {
+                let entry = state
+                    .wrapping_entries
+                    .iter()
+                    .find(|e| e.id == id && e.hardware.is_some())
+                    .ok_or(ProviderError::AuthFailed)?;
+                if !crypto::unwrap_vault_key(entry, password)
+                    .map_err(|e| ProviderError::Other(e.into()))?
+                    .is_some_and(|key| *key == *state.vault_key)
+                {
+                    return Err(ProviderError::AuthFailed);
+                }
+            }
             debug!("provider already unlocked");
             return Ok(());
         }
 
         let lease = storage::acquire(&self.path).map_err(ProviderError::Other)?;
-        let password_bytes = password.as_bytes();
+
         let (data, vault_key, wrapping_entries, disk_revision) =
-            match self.load_vault(password_bytes).await {
+            match Self::load_from(&self.path, password, hardware_entry).await {
                 Ok(result) => result,
                 Err(ProviderError::Unavailable(_)) if create_if_missing => {
                     info!("vault not found, creating new vault");
-                    self.create_vault(password_bytes, &lease).await?
+                    self.create_vault(password, &lease).await?
                 }
                 Err(e) => return Err(e),
             };
@@ -249,16 +332,13 @@ impl LocalVault {
         Ok(())
     }
 
-    /// Load and decrypt a vault file using the given password.
-    ///
-    /// Tries each wrapping entry to unwrap the vault key. The first entry whose
-    /// HMAC verifies is used to recover the vault key, which then decrypts the
-    /// vault data.
-    async fn load_vault(&self, password: &[u8]) -> Result<LoadedVault, ProviderError> {
-        Self::load_from(&self.path, password).await
-    }
-
-    async fn load_from(path: &Path, password: &[u8]) -> Result<LoadedVault, ProviderError> {
+    /// Try the selected hardware entry or the ordinary password entries.
+    async fn load_from(
+        path: &Path,
+        password: &[u8],
+        hardware_entry: Option<&str>,
+    ) -> Result<LoadedVault, ProviderError> {
+        let hardware_entry = hardware_entry.map(str::to_owned);
         let permit = VAULT_LOADS
             .acquire()
             .await
@@ -267,13 +347,15 @@ impl LocalVault {
         let password = Zeroizing::new(password.to_vec());
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            Self::load_blocking(&path, &password)
+            Self::load_blocking(&path, &password, hardware_entry.as_deref())
         })
         .await
         .map_err(|error| ProviderError::Other(error.into()))?
     }
 
-    fn load_blocking(path: &Path, password: &[u8]) -> Result<LoadedVault, ProviderError> {
+    fn read_header(
+        path: &Path,
+    ) -> Result<(VaultFile, format::VaultVersion, [u8; 32]), ProviderError> {
         let content = storage::read_vault(path).map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
                 ProviderError::Unavailable("vault file not found".into())
@@ -288,10 +370,43 @@ impl LocalVault {
         let version =
             format::VaultVersion::try_from(vault_file.version).map_err(ProviderError::Other)?;
 
+        let hardware_format = matches!(
+            version,
+            format::VaultVersion::ProvisionalHardwareV4 | format::VaultVersion::V5
+        );
+        if hardware_format
+            != vault_file
+                .wrapping_entries
+                .iter()
+                .any(|entry| entry.hardware.is_some())
+            || (hardware_format
+                && !vault_file
+                    .wrapping_entries
+                    .iter()
+                    .any(|entry| entry.hardware.is_none()))
+            || (version == format::VaultVersion::ProvisionalHardwareV4
+                && vault_file.hmac_bytes().len() != 32)
+        {
+            return Err(ProviderError::InvalidInput(
+                "wrapping entries do not match the vault format".into(),
+            ));
+        }
         validate_wrapping_work(&vault_file.wrapping_entries)?;
 
+        Ok((vault_file, version, storage::revision(&content)))
+    }
+
+    fn load_blocking(
+        path: &Path,
+        password: &[u8],
+        hardware_entry: Option<&str>,
+    ) -> Result<LoadedVault, ProviderError> {
+        let (vault_file, version, disk_revision) = Self::read_header(path)?;
         let mut vault_key = None;
         for entry in &vault_file.wrapping_entries {
+            if entry.hardware.as_ref().map(|_| entry.id.as_str()) != hardware_entry {
+                continue;
+            }
             match crypto::unwrap_vault_key(entry, password) {
                 Ok(Some(key)) => {
                     vault_key = Some(key);
@@ -309,7 +424,8 @@ impl LocalVault {
         let encrypted_data = vault_file.encrypted_data_bytes();
         let hmac_valid = crypto::verify_hmac(
             &*mac_key,
-            &format::mac_input(version, &encrypted_data),
+            &format::mac_input(version, &vault_file.wrapping_entries, &encrypted_data)
+                .map_err(ProviderError::Other)?,
             &vault_file.hmac_bytes(),
         )
         .map_err(|e| ProviderError::Other(e.into()))?;
@@ -322,12 +438,7 @@ impl LocalVault {
 
         let data = format::decode(&decrypted, version).map_err(ProviderError::Other)?;
 
-        Ok((
-            data,
-            vault_key,
-            vault_file.wrapping_entries,
-            storage::revision(&content),
-        ))
+        Ok((data, vault_key, vault_file.wrapping_entries, disk_revision))
     }
 
     /// Create a new vault file with a random vault key wrapped by the password.
@@ -400,11 +511,23 @@ impl LocalVault {
 
         // Zeroizing: the serialized plaintext holds every secret in the vault;
         // scrub the buffer on drop rather than leaving it in freed heap.
-        let version = format::required_version(&state.data);
+        let version = if state
+            .wrapping_entries
+            .iter()
+            .any(|entry| entry.hardware.is_some())
+        {
+            format::VaultVersion::V5
+        } else {
+            format::required_version(&state.data)
+        };
         let plaintext = format::encode(&state.data, version).map_err(ProviderError::Other)?;
         let encrypted = crypto::encrypt(&plaintext, &state.vault_key);
-        let hmac = crypto::compute_hmac(&*state.mac_key, &format::mac_input(version, &encrypted))
-            .map_err(|e| ProviderError::Other(e.into()))?;
+        let hmac = crypto::compute_hmac(
+            &*state.mac_key,
+            &format::mac_input(version, &state.wrapping_entries, &encrypted)
+                .map_err(ProviderError::Other)?,
+        )
+        .map_err(|e| ProviderError::Other(e.into()))?;
 
         validate_wrapping_work(&state.wrapping_entries)?;
         let mut vault_file = VaultFile::new(state.wrapping_entries.clone(), &encrypted, &hmac);
@@ -446,7 +569,7 @@ impl LocalVault {
             ));
         }
         let lease = storage::acquire(&self.path).map_err(ProviderError::Other)?;
-        let (data, _, _, verified_revision) = Self::load_from(snapshot, password).await?;
+        let (data, _, _, verified_revision) = Self::load_from(snapshot, password, None).await?;
         let bytes = read_vault_file(snapshot)
             .await
             .map_err(|e| ProviderError::Other(e.into()))?;
@@ -682,14 +805,14 @@ impl Provider for LocalVault {
             | UnlockInput::WithAuth { password, .. } => password,
         };
 
-        self.open_with_password(&password, true).await
+        self.unlock_entry(password.as_bytes(), None, true).await
     }
 
     async fn unlock_with_login_password(
         &self,
         password: Zeroizing<String>,
     ) -> Result<(), ProviderError> {
-        self.open_with_password(&password, false).await
+        self.unlock_entry(password.as_bytes(), None, false).await
     }
 
     async fn lock(&self) -> Result<(), ProviderError> {
@@ -735,6 +858,9 @@ impl Provider for LocalVault {
             .wrapping_entries
             .iter()
             .position(|entry| {
+                if entry.hardware.is_some() {
+                    return false;
+                }
                 crypto::unwrap_vault_key(entry, old_password.as_bytes())
                     .ok()
                     .flatten()
@@ -1127,56 +1253,51 @@ impl Provider for LocalVault {
         password: &[u8],
         label: String,
     ) -> Result<String, ProviderError> {
-        if password.is_empty() {
-            return Err(ProviderError::InvalidInput(
-                "password cannot be empty".into(),
-            ));
-        }
-        if label.is_empty() {
-            return Err(ProviderError::InvalidInput(
-                "password label cannot be empty".into(),
-            ));
-        }
+        self.add_entry(current_password, password, label, None)
+            .await
+    }
 
-        let mut guard = self.state.write().await;
-        let state = guard.as_mut().ok_or(ProviderError::Locked)?;
+    async fn add_hardware_entry(
+        &self,
+        current: &[u8],
+        secret: &[u8; 32],
+        label: String,
+        credential: rosec_core::HardwareCredential,
+    ) -> Result<String, ProviderError> {
+        credential.validate()?;
+        self.add_entry(current, secret, label, Some(credential))
+            .await
+    }
 
-        if !state.wrapping_entries.iter().any(|entry| {
-            crypto::unwrap_vault_key(entry, current_password)
-                .ok()
-                .flatten()
-                .is_some_and(|key| *key == *state.vault_key)
-        }) {
-            return Err(ProviderError::AuthFailed);
-        }
+    async fn hardware_entries(
+        &self,
+    ) -> Result<Vec<(String, String, rosec_core::HardwareCredential)>, ProviderError> {
+        let permit = VAULT_LOADS
+            .acquire()
+            .await
+            .map_err(|err| ProviderError::Other(err.into()))?;
+        let path = self.path.clone();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let (file, _, _) = Self::read_header(&path)?;
+            Ok(file
+                .wrapping_entries
+                .into_iter()
+                .filter_map(|entry| {
+                    Some((entry.id, entry.label.unwrap_or_default(), entry.hardware?))
+                })
+                .collect())
+        })
+        .await
+        .map_err(|err| ProviderError::Other(err.into()))?
+    }
 
-        if state
-            .wrapping_entries
-            .iter()
-            .any(|e| e.label.as_deref() == Some(label.as_str()))
-        {
-            return Err(ProviderError::InvalidInput(
-                format!("a password with label '{label}' already exists").into(),
-            ));
-        }
-
-        if state.wrapping_entries.len() >= MAX_WRAPPING_ENTRIES {
-            return Err(ProviderError::InvalidInput(
-                "vault already has the maximum number of wrapping entries".into(),
-            ));
-        }
-
-        let entry = crypto::wrap_vault_key(&state.vault_key, password, Some(label))
-            .map_err(|e| ProviderError::Other(e.into()))?;
-        let id = entry.id.clone();
-        state.wrapping_entries.push(entry);
-        state.dirty = true;
-
-        self.save(state)?;
-        drop(guard);
-
-        info!(entry_id = %id, "added wrapping entry");
-        Ok(id)
+    async fn unlock_hardware_entry(
+        &self,
+        entry: &str,
+        secret: &[u8; 32],
+    ) -> Result<(), ProviderError> {
+        self.unlock_entry(secret, Some(entry), false).await
     }
 
     async fn remove_password(
@@ -1187,18 +1308,33 @@ impl Provider for LocalVault {
         let mut guard = self.state.write().await;
         let state = guard.as_mut().ok_or(ProviderError::Locked)?;
 
-        if !state.wrapping_entries.iter().any(|entry| {
-            crypto::unwrap_vault_key(entry, current_password)
-                .ok()
-                .flatten()
-                .is_some_and(|key| *key == *state.vault_key)
-        }) {
+        if !state
+            .wrapping_entries
+            .iter()
+            .filter(|entry| entry.hardware.is_none())
+            .any(|entry| {
+                crypto::unwrap_vault_key(entry, current_password)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|key| *key == *state.vault_key)
+            })
+        {
             return Err(ProviderError::AuthFailed);
         }
 
         if state.wrapping_entries.len() <= 1 {
             return Err(ProviderError::InvalidInput(
                 "cannot remove the last wrapping entry".into(),
+            ));
+        }
+
+        if !state
+            .wrapping_entries
+            .iter()
+            .any(|e| e.id != entry_id && e.hardware.is_none())
+        {
+            return Err(ProviderError::InvalidInput(
+                "keep at least one recovery password".into(),
             ));
         }
 

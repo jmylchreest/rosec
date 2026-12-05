@@ -14,11 +14,13 @@ pub async fn run(request: ProviderRequest) -> Result<()> {
             PasswordOperation::Add {
                 label,
                 login_password,
+                fido2,
             } => {
                 super::add_password::run(ProviderAddPasswordArgs {
                     id,
                     label,
                     login_password,
+                    fido2,
                 })
                 .await
             }

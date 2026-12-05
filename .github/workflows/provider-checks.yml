@@ -84,8 +84,14 @@ jobs:
           ROSEC_PAM_VERIFY_LOGIN_PATH: /opt/rosec/lib/rosec/rosec-verify-login
         run: |
           sudo apt-get update && sudo apt-get install -y libpam0g-dev pamtester bubblewrap iproute2
-          cargo build --locked --bin rosecd --bin rosec --bin rosec-pam-unlock
-          sudo bash tests/pam_handoff.sh target/debug . /opt/rosec
+          command -v just >/dev/null || cargo install --locked just --version 1.40.0
+          bash tests/test_source_install_recipes.sh
+          python3 tests/test_source_install.py
+          stage="$RUNNER_TEMP/rosec-source-providers"
+          provider_dir=$(bash contrib/stage-source-providers.sh "$stage" /opt/rosec/lib/rosec/providers rosec-bitwarden-pm)
+          export ROSEC_PACKAGED_PROVIDERS="$stage/manifest.json"
+          cargo build --locked --bin rosecd --bin rosec --bin rosec-prompt --bin rosec-pam-unlock
+          sudo bash tests/pam_handoff.sh target/debug . /opt/rosec "$stage/providers" "$provider_dir"
       - name: Verify Proton Pass production isolation
         if: matrix.provider == 'rosec-protonpass'
         run: PROTONPASS_WASM="$PWD/target/wasm32-wasip1/release/rosec_protonpass.wasm" cargo run --locked --example probe -- --check-production

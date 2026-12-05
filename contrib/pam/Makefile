@@ -64,6 +64,22 @@ test: pam_rosec_test.so pam_mock_auth.so mock_unlock_helper test_pam_rosec
 
 # ── Install ─────────────────────────────────────────────────────────
 
+# Source installs build without privileges, then install these artifacts as root.
+CLI_BINDIR ?= /usr/local/bin
+CLI_BUILD_DIR ?= ../../target/release
+CLI_PROVIDER_DIR ?= /usr/local/lib/rosec/providers
+CLI_STATE_DIR ?= /var/lib/rosec-source-install
+CLI_BUNDLE_DIR ?=
+
+.PHONY: install-cli uninstall-cli
+install-cli:
+	@set -eu; stage=$$(mktemp -d); trap 'rm -rf -- "$$stage"' EXIT; \
+	$(MAKE) install-identity DESTDIR="$$stage" ROSEC_PAM_UNLOCK_PATH="$(CLI_BINDIR)/rosec-pam-unlock"; \
+	python3 source-install.py "$(DESTDIR)" "$(CLI_STATE_DIR)" install "$(CLI_BUILD_DIR)" "$(CLI_BINDIR)" "$$stage" "$(CLI_BUNDLE_DIR)" "$(CLI_PROVIDER_DIR)"
+
+uninstall-cli:
+	python3 source-install.py "$(DESTDIR)" "$(CLI_STATE_DIR)" uninstall
+
 install-identity:
 	install -Dm644 org.rosec.PamIdentity1.conf "$(DESTDIR)$(PREFIX)/share/dbus-1/system.d/org.rosec.PamIdentity1.conf"
 	install -Dm644 org.rosec.PamIdentity1.service "$(DESTDIR)$(PREFIX)/share/dbus-1/system-services/org.rosec.PamIdentity1.service"

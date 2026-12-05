@@ -41,10 +41,10 @@ For the latest source build, `rosec-git` bundles all WASM providers, including P
 ```bash
 git clone https://github.com/jmylchreest/rosec
 cd rosec
-just install        # builds + installs to ~/.local/bin and ~/.local/share/rosec/providers
+just install        # builds as your user, then uses sudo to install the CLI and identity verifier
 ```
 
-The local vault is built in. For external providers, install a verified module and its matching policy. The source recipe copies only the module. See the [source installation guide](https://jmylchreest.github.io/rosec/docs/branches/dev/installation/from-source/) for bundle and PAM requirements.
+The source installer puts the native binaries in `/usr/local/bin` and installs their verified provider bundles under `/usr/local/lib/rosec/providers`. Reload the system bus configuration after installation. If you previously installed under `~/.local/bin`, update the activation paths before restarting the daemon. [Source installation and upgrade steps](https://jmylchreest.github.io/rosec/docs/branches/dev/installation/from-source/)
 
 The optional [FIDO2 passkey](https://jmylchreest.github.io/rosec/fido2-passkeys) broker (`rosec-uhid`) is a privileged system service and is not covered by `just install`. Install it from `contrib/uhid/` following the [installation guide](https://jmylchreest.github.io/rosec/docs/branches/dev/installation/passkeys/).
 

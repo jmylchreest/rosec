@@ -42,6 +42,15 @@ impl Fixture {
         };
         (route.into(), vec![("entry".into(), "laptop".into())], false)
     }
+    fn hardware_entries_with_labels(&self, id: &str) -> Vec<(String, String, Vec<u8>, Vec<u8>)> {
+        assert_eq!(id, "work");
+        vec![(
+            "key-entry".into(),
+            "Daily key\nstatus\u{1b}".into(),
+            vec![1],
+            vec![0; 32],
+        )]
+    }
     fn list_passwords(&self, id: &str) -> Vec<(String, String)> {
         self.calls.lock().unwrap().push(format!("passwords:{id}"));
         vec![("entry".into(), "laptop".into())]
@@ -96,11 +105,12 @@ async fn run(bus: &PrivateBus, args: &[&str]) -> std::process::Output {
     .unwrap()
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn local_only_never_falls_back_to_an_older_daemons_unlock_method() {
-    struct Legacy(Arc<std::sync::atomic::AtomicBool>);
+async fn unlock_rejects_unverified_owner_before_provider_discovery_or_prompt() {
+    struct Unverified(Arc<Mutex<Vec<String>>>);
     #[zbus::interface(name = "org.rosec.Daemon")]
-    impl Legacy {
+    impl Unverified {
         fn provider_list(&self) -> Vec<ProviderEntry> {
+            self.0.lock().unwrap().push("list".into());
             vec![(
                 "work".into(),
                 "Work".into(),
@@ -114,22 +124,30 @@ async fn local_only_never_falls_back_to_an_older_daemons_unlock_method() {
             )]
         }
         fn unlock_with_prompt(&self) -> Vec<(String, bool, String)> {
-            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
-            Vec::new()
+            self.0.lock().unwrap().push("unlock".into());
+            vec![("work".into(), true, "unlocked".into())]
         }
     }
     let bus = PrivateBus::new();
-    let online = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let calls = Arc::new(Mutex::new(vec![]));
     let _server = zbus::connection::Builder::address(bus.address.as_str())
         .name("org.freedesktop.secrets")
-        .serve_at("/org/rosec/Daemon", Legacy(Arc::clone(&online)))
+        .serve_at("/org/rosec/Daemon", Unverified(Arc::clone(&calls)))
         .build()
         .await
         .unwrap();
-    let output = run(&bus, &["unlock", "--gui", "--local-only"]).await;
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("Upgrade rosecd"));
-    assert!(!online.load(std::sync::atomic::Ordering::SeqCst));
+    for args in [
+        vec!["unlock"],
+        vec!["unlock", "--gui"],
+        vec!["unlock", "--gui", "--fido2"],
+        vec!["unlock", "--gui", "--password-only"],
+        vec!["unlock", "--gui", "--local-only"],
+    ] {
+        let output = run(&bus, &args).await;
+        assert!(!output.status.success(), "{args:?}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("verify rosecd"));
+        assert!(calls.lock().unwrap().is_empty());
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -158,10 +176,44 @@ async fn both_spellings_dispatch_identically_and_scope_instance_operations() {
     assert_eq!(lines.len(), 3, "{listing}");
     assert_eq!(
         lines[1].split_whitespace().collect::<Vec<_>>(),
-        ["ENTRY", "ID", "LABEL"]
+        ["ENTRY", "ID", "TYPE", "LABEL"]
     );
     assert!(!listing.contains('\x1b'));
     assert_eq!(old.stderr, new.stderr);
+    let cache = run(&bus, &["provider", "work", "password", "list"]).await;
+    assert!(cache.status.success());
+    let listing = std::str::from_utf8(&cache.stdout).unwrap();
+    assert!(
+        listing
+            .lines()
+            .any(|line| line.contains("Linux login") && line.contains("laptop"))
+    );
+    assert!(
+        listing
+            .lines()
+            .any(|line| line.contains("Security key") && line.contains(r"Daily key\nstatus\u{1b}"))
+    );
+
+    let native_remove = run(
+        &bus,
+        &["provider", "personal", "password", "remove", "entry"],
+    )
+    .await;
+    assert!(!native_remove.status.success());
+    assert!(String::from_utf8_lossy(&native_remove.stderr).contains("verify rosecd"));
+    assert!(!String::from_utf8_lossy(&native_remove.stderr).contains("Current vault password"));
+
+    let remove = run(
+        &bus,
+        &["provider", "work", "password", "remove", "key-entry"],
+    )
+    .await;
+    let notice = std::str::from_utf8(&remove.stdout).unwrap();
+    assert_eq!(
+        notice.trim_end(),
+        r"Removing password entry: key-entry Daily key\nstatus\u{1b}"
+    );
+
     for args in [
         &["provider", "work", "password", "add"][..],
         &["provider", "add-password", "work"][..],
@@ -411,4 +463,56 @@ async fn native_password_commands_work_with_a_daemon_without_login_password_slot
             "provider 'readonly' does not support key wrapping (multiple unlock passwords)"
         )
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hardware_removal_preflight_is_independent_of_an_unreadable_login_password_slot() {
+    struct Damaged;
+    #[zbus::interface(name = "org.rosec.Daemon")]
+    impl Damaged {
+        fn password_management(
+            &self,
+            _id: &str,
+        ) -> zbus::fdo::Result<rosec_core::PasswordManagementStatus> {
+            Err(zbus::fdo::Error::Failed(
+                "Malformed login-password wrapper".into(),
+            ))
+        }
+        fn cache_hardware_enrollments(&self, _id: &str) -> Vec<(String, String, bool)> {
+            vec![("key".into(), "Daily key".into(), true)]
+        }
+    }
+    struct Caps;
+    #[zbus::interface(name = "org.rosec.Items")]
+    impl Caps {
+        fn get_capabilities(&self, _id: &str) -> Vec<String> {
+            vec!["LoginPassword".into()]
+        }
+    }
+    let bus = PrivateBus::new();
+    let _server = zbus::connection::Builder::address(bus.address.as_str())
+        .name("org.freedesktop.secrets")
+        .serve_at("/org/rosec/Daemon", Damaged)
+        .serve_at("/org/rosec/Items", Caps)
+        .build()
+        .await
+        .unwrap();
+    let listing = run(&bus, &["provider", "work", "password", "list"]).await;
+    assert!(
+        !listing.status.success(),
+        "partial listing must report the password error"
+    );
+    assert!(String::from_utf8_lossy(&listing.stderr).contains("Malformed login-password wrapper"));
+    let stdout = String::from_utf8(listing.stdout).unwrap();
+    let row = stdout
+        .lines()
+        .find(|line| line.contains("Daily key"))
+        .expect("readable hardware entry");
+    assert!(row.contains("Security key") && row.contains("[suspended]"));
+    let id = row.split_whitespace().next().unwrap();
+    let hardware = run(&bus, &["provider", "work", "password", "remove", id]).await;
+    assert!(String::from_utf8_lossy(&hardware.stdout).contains("Daily key"));
+    assert!(String::from_utf8_lossy(&hardware.stderr).contains("verify rosecd"));
+    let unknown = run(&bus, &["provider", "work", "password", "remove", "other"]).await;
+    assert!(String::from_utf8_lossy(&unknown.stderr).contains("Malformed login-password wrapper"));
 }

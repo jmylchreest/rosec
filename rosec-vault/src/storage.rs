@@ -134,7 +134,16 @@ pub(crate) fn replace(
     if let Some(old) = old {
         let previous: VaultFile = serde_json::from_slice(&old)?;
         let next: VaultFile = serde_json::from_slice(bytes)?;
-        if force_snapshot || previous.version != next.version {
+        // A format transition during credential removal must not create another
+        // local copy of a retired wrapper. Explicit snapshot recovery still
+        // preserves the file the operator is replacing.
+        let safe_transition = previous.version != next.version
+            && previous.wrapping_entries.iter().all(|old_entry| {
+                next.wrapping_entries
+                    .iter()
+                    .any(|entry| entry.id == old_entry.id)
+            });
+        if force_snapshot || safe_transition {
             snapshot(path, &old)?;
         }
     }

@@ -135,6 +135,7 @@ fn prepare(mut cli: Cli) -> Result<Prepared, clap::Error> {
                                 action: PasswordOperation::Add {
                                     label: a.label,
                                     login_password: a.login_password,
+                                    fido2: a.fido2,
                                 },
                             },
                         },

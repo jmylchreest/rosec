@@ -410,3 +410,52 @@ pub(super) async fn password_management(
     };
     Ok((proxy, management))
 }
+
+/// Additional interactive credentials are enumerated separately from PAM login slots.
+async fn cache_hardware_labels(proxy: &zbus::Proxy<'_>, id: &str) -> Result<Vec<(String, String)>> {
+    match proxy
+        .call::<_, _, Vec<(String, String, bool)>>("CacheHardwareEnrollments", &(id,))
+        .await
+        .map_err(zbus::fdo::Error::from)
+    {
+        Ok(rows) => {
+            return Ok(rows
+                .into_iter()
+                .map(|(id, label, suspended)| {
+                    let label = if suspended {
+                        format!("{label} [suspended]")
+                    } else {
+                        label
+                    };
+                    (id, label)
+                })
+                .collect());
+        }
+        Err(zbus::fdo::Error::UnknownMethod(_)) => {}
+        Err(error) => return Err(error.into()),
+    }
+    // Older daemons expose only keys that are eligible for unlock.
+    match proxy
+        .call::<_, _, Vec<(String, String, Vec<u8>, Vec<u8>)>>("HardwareEntriesWithLabels", &(id,))
+        .await
+        .map_err(zbus::fdo::Error::from)
+    {
+        Ok(rows) => Ok(rows
+            .into_iter()
+            .map(|(id, label, _, _)| (id, label))
+            .collect()),
+        Err(zbus::fdo::Error::UnknownMethod(_) | zbus::fdo::Error::NotSupported(_)) => {
+            Ok(Vec::new())
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Hardware entries belong to the cache owner and can survive a damaged login slot.
+async fn independent_cache_entries(
+    id: &str,
+) -> Result<(zbus::Proxy<'static>, Vec<(String, String)>)> {
+    let proxy = password_proxy(id, rosec_core::Capability::LoginPassword).await?;
+    let entries = cache_hardware_labels(&proxy, id).await?;
+    Ok((proxy, entries))
+}

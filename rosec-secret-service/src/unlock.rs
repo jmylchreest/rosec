@@ -590,13 +590,19 @@ pub(crate) async fn verify_linux_password(password: &str) -> Result<()> {
     }
 }
 
-pub(crate) async fn configure_login_password_with_tty(
+pub(crate) enum CacheSlotChange {
+    LoginPassword,
+    Remove(String),
+    Hardware(zeroize::Zeroizing<[u8; 32]>, rosec_core::HardwareCredential),
+}
+
+pub(crate) async fn configure_cache_slot_with_tty(
     state: Arc<ServiceState>,
     tty_fd: RawFd,
     cancel_fd: RawFd,
     provider_id: &str,
     label: String,
-    remove: Option<String>,
+    change: CacheSlotChange,
 ) -> Result<String> {
     let provider = state
         .provider_by_id(provider_id)
@@ -610,7 +616,7 @@ pub(crate) async fn configure_login_password_with_tty(
         ));
     }
     let sink = CredentialSink::tty(tty_fd, Some(cancel_fd));
-    let action = if remove.is_some() {
+    let action = if matches!(change, CacheSlotChange::Remove(_)) {
         LoginPasswordSlotAction::Remove
     } else {
         LoginPasswordSlotAction::Enroll
@@ -618,10 +624,15 @@ pub(crate) async fn configure_login_password_with_tty(
     let (_, authorization) =
         auth_provider_with_tty_inner(&state, &sink, &provider, None, false, Some(action)).await?;
     let authorization = authorization.ok_or_else(|| anyhow!("missing online authentication"))?;
-    if let Some(entry_id) = remove {
-        if !state.provider_is_current(provider_id, &provider) {
-            return Err(anyhow!("provider was replaced during authentication"));
-        }
+    if !state.provider_is_current(provider_id, &provider) {
+        return Err(anyhow!("provider was replaced during authentication"));
+    }
+    if let CacheSlotChange::Hardware(secret, credential) = change {
+        return Ok(provider
+            .enroll_cache_hardware(authorization, secret, label, credential)
+            .await?);
+    }
+    if let CacheSlotChange::Remove(entry_id) = change {
         provider
             .remove_login_password(authorization, &entry_id)
             .await?;

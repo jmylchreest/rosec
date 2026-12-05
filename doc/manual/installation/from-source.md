@@ -13,13 +13,37 @@ rustup target add wasm32-wasip1
 
 ## Build and install
 
-Use the bundled Justfile to build the native binaries and WASM providers, then install them for your user:
+Build and install the native binaries and WASM providers.
 
 ```bash
 just install
 ```
 
-The native binaries are installed under `~/.local/bin`. The built-in local vault is ready to use. This recipe copies raw WASM modules without their policy sidecars or signatures. To use a WASM provider with the default verification policy, install a complete signed provider bundle, or use a distribution that packages the daemon and its trusted providers together. Check which providers the daemon can load with `rosec provider kinds`. See [provider packaging and signing](../../developers/wasm-provider-guide/signing/).
+Run `just install` as your ordinary user. It builds the project, uses `sudo` to install the four native binaries in `/usr/local/bin` and registers the identity verifier on the system bus. Bundled providers and their policies go into a directory under `/usr/local/lib/rosec/providers` identified by the content of the bundle set. An upgrade installs its complete bundle set before replacing the daemon. Older bundle sets stay available to earlier daemon binaries until `just uninstall`. The host verifies both files against hashes embedded during the same build. The `just install-bin` and `just install-wasm` recipes both run the full install so the daemon and providers stay in sync. Use one native installation method per machine. Distribution packages and source installations register the same D-Bus service.
+
+On a running systemd host, reload the service definitions and D-Bus configuration:
+
+```bash
+sudo systemctl daemon-reload
+sudo busctl --system call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus ReloadConfig
+```
+
+Interactive `rosec unlock` needs a trusted, root-owned daemon. With the standard hardened daemon it also needs a running system bus, an activated identity verifier, and a session or embedded bus that supplies the process file descriptor. This applies to password-only unlock too. On a host without systemd, reload the system D-Bus configuration using the host's service manager. The verifier supports direct D-Bus activation.
+
+`just uninstall` removes system files recorded by the source installer. It preserves modified and replaced files. If installation reports an unmanaged file, check which package or earlier installation owns it and move it aside or uninstall that package before retrying.
+
+### Upgrade from a user-local installation
+
+After `just install`, put `/usr/local/bin` ahead of the old rosec binaries in your shell's PATH. Run these commands as the desktop user to rewrite the existing activation files and start the newly installed daemon:
+
+```bash
+/usr/local/bin/rosec enable --force
+systemctl --user daemon-reload
+systemctl --user restart rosecd
+/usr/local/bin/rosec unlock
+```
+
+If you launch the daemon yourself, update the launch command to `/usr/local/bin/rosecd` and restart it. The new daemon uses the existing user configuration and vault files.
 
 [Enable Rosec as your Secret Service](../#enable-as-the-secret-service-daemon).
 
@@ -58,22 +82,13 @@ sudo systemctl enable --now rosec-uhid.socket
 
 ## Install PAM support
 
-PAM verifies the running daemon against a trusted, root-owned executable. A daemon installed under your home directory will fail that check. For a manual system installation, build and install the matching daemon, CLI, prompter, helper, PAM module and identity service from the repository root. Use the distribution package instead if it already manages these paths.
+After completing the [source installation](#build-and-install), build the optional PAM module with the helper path used by that installation.
 
 ```bash
-cargo build --release --locked --bin rosec --bin rosecd --bin rosec-prompt --bin rosec-pam-unlock
-sudo install -m755 target/release/{rosec,rosecd,rosec-prompt} /usr/bin/
-sudo install -Dm755 target/release/rosec-pam-unlock /usr/lib/rosec/rosec-pam-unlock
-make -C contrib/pam
-sudo make -C contrib/pam install install-identity
+make -C contrib/pam ROSEC_PAM_UNLOCK_PATH=/usr/local/bin/rosec-pam-unlock
+sudo make -C contrib/pam install ROSEC_PAM_UNLOCK_PATH=/usr/local/bin/rosec-pam-unlock
 ```
 
-Then run the system CLI as your desktop user. It selects the daemon beside it and updates the session activation files.
-
-```bash
-/usr/bin/rosec enable --force
-systemctl --user daemon-reload
-systemctl --user restart rosecd
-```
+If you previously built the PAM module for another helper path, run `make -C contrib/pam clean` before rebuilding it. When using the `pam_exec` example, use `/usr/local/bin/rosec-pam-unlock` for a source install.
 
 [Continue with password enrollment and PAM configuration](../../pam/#setup).

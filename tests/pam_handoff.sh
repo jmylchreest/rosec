@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Run as root (or namespace root with a second mapped UID). Arguments are
-# the host binary directory, repository root, and verifier installation prefix. Build the release Bitwarden
-# guest for wasm32-wasip1 in rosec-bitwarden-pm/target first.
+# the host binary directory, repository root, verifier prefix, staged provider
+# directory, and the install directory recorded in the host’s provider manifest.
 set -euo pipefail
 if [[ ${1:-} != --inside ]]; then
     binaries=$(realpath "${1:?directory containing rosecd, rosec and rosec-pam-unlock}")
@@ -16,7 +16,8 @@ if [[ ${1:-} != --inside ]]; then
         [[ ${path##*/} == rosec ]] || libraries+=(".system/${path##*/}")
     done
     ln -st "$libdir" -- "${libraries[@]}"
-    guest=rosec_bitwarden_pm.wasm
+    bundles=$(realpath "${4:?staged providers used to build the host}")
+    provider_dir=${5:?provider install directory recorded in the host manifest}
     # Expose read-only system tools and test inputs. The fixture gets its own
     # root, passwd database, /run, PAM configuration, buses and process tree.
     bwrap --die-with-parent --unshare-pid --unshare-net --unshare-ipc \
@@ -27,12 +28,12 @@ if [[ ${1:-} != --inside ]]; then
         --ro-bind-try /etc/alternatives /etc/alternatives \
         --ro-bind "$repo/contrib/pam" /src/pam \
         --ro-bind "$repo/tests/support" /src/support \
-        --ro-bind "$repo/rosec-bitwarden-pm/target/wasm32-wasip1/release/$guest" "/src/providers/$guest" \
-        --ro-bind "$repo/rosec-bitwarden-pm/$guest.policy.toml" "/src/providers/$guest.policy.toml" \
+        --ro-bind "$bundles" /src/providers \
         --ro-bind "$repo/tests/pam_handoff.sh" /src/test.sh \
         --ro-bind "$binaries/rosecd" /build/rosecd --ro-bind "$binaries/rosec" /build/rosec \
+        --ro-bind "$binaries/rosec-prompt" /build/rosec-prompt \
         --ro-bind "$binaries/rosec-pam-unlock" /build/rosec-pam-unlock \
-        --chdir /tmp bash /src/test.sh --inside "${3:-/usr}"
+        --chdir /tmp bash /src/test.sh --inside "${3:-/usr}" "$provider_dir"
     exit
 fi
 
@@ -44,10 +45,11 @@ printf 'passwd: files\ngroup: files\n' > /etc/nsswitch.conf
 dbus-uuidgen --ensure=/etc/machine-id
 install -d /etc/pam.d /run/dbus /opt/rosec/{bin,lib/rosec}
 install -d -m700 -o1000 -g1000 /run/user/1000 /home/pamtest
-install -m755 /build/rosecd /build/rosec /opt/rosec/bin/
-helper=/opt/rosec/lib/rosec/rosec-pam-unlock
-install -m755 /build/rosec-pam-unlock "$helper"
 cp -r /src/pam /tmp/pam
+make -C /tmp/pam PREFIX=/opt/rosec CLI_BINDIR=/opt/rosec/bin CLI_BUILD_DIR=/build \
+    CLI_BUNDLE_DIR=/src/providers CLI_PROVIDER_DIR="$3" \
+    CLI_STATE_DIR=/opt/rosec/var/lib/source-install install-cli
+helper=/opt/rosec/bin/rosec-pam-unlock
 make -B -C /tmp/pam ROSEC_PAM_UNLOCK_PATH="$helper" pam_rosec.so pam_mock_auth.so rosec-verify-login
 make -C /tmp/pam PREFIX="$2" install-enrollment
 cat > /etc/pam.d/rosec-test <<'PAM'
@@ -120,7 +122,8 @@ wait_locked() {
     echo "Timed out waiting for provider locked=$1" >&2
     return 1
 }
-wait_locked true
+# Startup discovers the installed WASM even for a local-only configuration.
+wait_locked true pam-test 120
 [[ $(stat -c %u "/proc/$daemon") == 1000 ]]
 if as_user stat -L "/proc/$daemon/exe" >/dev/null 2>&1; then
     echo 'The fixture requires a non-dumpable daemon' >&2
@@ -153,7 +156,7 @@ assert sorted(codes) == sorted([0, int(expected)] * len(steps)), (operation, cod
 PYTHON
 }
 
-# The PAM module must work before the system bus or verifier is installed.
+# The PAM module must work before the system bus is running.
 [[ ! -S /run/dbus/system_bus_socket ]]
 pam_transaction 0 login fixture-password
 wait_locked false
@@ -166,11 +169,10 @@ wait_locked false
 pam_transaction 0 rotate fixture-password rotated-password
 echo 'PASS: PAM session and password change as the vault owner without a system bus'
 
-# Standalone user helpers have no privileged PAM parent. Install and
-# activate the optional service and verify the password changed by PAM.
+# Standalone user helpers have no privileged PAM parent. Activate
+# the installed service and verify the password changed by PAM.
 as_user /opt/rosec/bin/rosec lock
 wait_locked true
-make -C /tmp/pam PREFIX=/opt/rosec ROSEC_PAM_UNLOCK_PATH="$helper" install-identity
 dbus-daemon --config-file=/tmp/system.conf --fork
 if printf 'fixture-password\n' | as_user "$helper"; then
     echo 'Unexpected unlock with the old password' >&2
@@ -180,6 +182,14 @@ wait_locked true
 printf 'rotated-password\n' | as_user "$helper"
 wait_locked false
 echo 'PASS: standalone user helper unlocked via the system verifier'
+
+# Verify plain CLI unlock of a native vault as the ordinary user.
+as_user /opt/rosec/bin/rosec lock
+wait_locked true
+install -m644 /src/support/{cli_enrollment.py,bitwarden-enrollment.json} /tmp/
+as_user timeout 45 python3 /tmp/cli_enrollment.py native-unlock
+wait_locked false
+echo 'PASS: ordinary user unlocked a native vault through the source-installed CLI'
 
 # Eight overlapping standalone invocations exercise activation and retries.
 as_user /opt/rosec/bin/rosec lock
@@ -217,12 +227,8 @@ echo 'PASS: changed installed executable leaves the vault locked'
 kill "$daemon"
 wait "$daemon" || true
 ip link set lo up
-as_user mkdir -p "$XDG_DATA_HOME/rosec/providers"
-install -m644 -o1000 /src/providers/* "$XDG_DATA_HOME/rosec/providers/"
-install -m644 /src/support/{cli_enrollment.py,bitwarden-enrollment.json} /tmp/
 cat > /tmp/cached.toml <<'TOML'
 [service]
-wasm_verify = "disabled"
 ssh_fuse = false
 totp_fuse = false
 fido2 = false

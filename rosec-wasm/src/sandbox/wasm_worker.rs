@@ -951,6 +951,8 @@ mod tests {
         wat.push_str(&reply("no", r#"{"ok":false,"error":"sync failed"}"#));
         wat.push_str(&reply("blob", r#"{"ok":true,"blob_b64":"dmF1bHQ="}"#));
         wat.push_str(&reply("caps", r#"{"capabilities":["offline_cache"]}"#));
+        wat.push_str(&reply("locked", r#"{"locked":true}"#));
+        wat.push_str(&reply("unlocked", r#"{"locked":false}"#));
         if offline {
             // This host is outside the empty allowlist. No network I/O occurs.
             wat.push_str(&reply(
@@ -964,8 +966,13 @@ mod tests {
         wat.push_str(
             r#"
             (func (export "capabilities") (result i32) call $caps i32.const 0)
-            (func (export "unlock") (result i32) call $yes i32.const 0)
-            (func (export "restore_cache") (result i32) call $yes i32.const 0)
+            (global $open (mut i32) (i32.const 0))
+            (func (export "status") (result i32)
+                global.get $open if call $unlocked else call $locked end i32.const 0)
+            (func (export "unlock") (result i32) call $yes i32.const 0
+                i32.const 1 global.set $open)
+            (func (export "restore_cache") (result i32)
+                i32.const 1 global.set $open call $yes i32.const 0)
             (func (export "export_cache") (result i32) call $blob i32.const 0)
             (func (export "sync") (result i32)
                 global.get $secret if call $no
@@ -1467,6 +1474,198 @@ mod tests {
                         .await,
                     Err(ProviderError::Locked)
                 ));
+            });
+        });
+    }
+
+    #[test]
+    fn security_keys_and_login_password_share_cache_policy() {
+        use rosec_core::{HardwareCredential, LoginPasswordSlotAction, Provider, UnlockInput};
+
+        crate::cache::tests::with_tmp_home(|| {
+            tokio::runtime::Runtime::new().unwrap().block_on(async {
+                for kind in ["bitwarden-pm", "protonpass"] {
+                    let temp = tempfile::tempdir().unwrap();
+                    let path = temp.path().join("config.toml");
+                    let mut cfg = cache_fixture_config(false);
+                    cfg.kind = kind.into();
+                    cfg.id = format!("test-{kind}");
+                    if kind == "bitwarden-pm" {
+                        cfg.options
+                            .insert("email".into(), "user@example.test".into());
+                        cfg.options.insert("device_id".into(), "test-device".into());
+                    }
+                    let text = format!(
+                        "[[provider]]\nid='{}'\nkind='{kind}'\noffline_cache=true\n",
+                        cfg.id
+                    );
+                    std::fs::write(&path, &text).unwrap();
+                    let config: rosec_core::config::Config = toml::from_str(&text).unwrap();
+                    let open = || {
+                        crate::WasmProvider::new_for_config(cfg.clone(), &path, &config.provider[0])
+                            .unwrap()
+                    };
+                    let provider = open();
+                    let primary = || UnlockInput::Password("primary".to_owned().into());
+                    if kind == "protonpass" {
+                        provider
+                            .unlock(UnlockInput::WithRegistration {
+                                password: "primary".to_owned().into(),
+                                registration_fields: std::collections::HashMap::from([(
+                                    "personal_access_token".into(),
+                                    "fixture-token".to_owned().into(),
+                                )]),
+                            })
+                            .await
+                            .unwrap();
+                    }
+                    let mut ids = Vec::new();
+                    for idx in [1u8, 2] {
+                        let grant = provider
+                            .authenticate_login_password_slot(
+                                primary(),
+                                LoginPasswordSlotAction::Enroll,
+                            )
+                            .await
+                            .unwrap();
+                        ids.push(
+                            provider
+                                .enroll_cache_hardware(
+                                    grant,
+                                    [idx; 32].into(),
+                                    format!("key {idx}"),
+                                    HardwareCredential {
+                                        credential_id: vec![idx],
+                                        salt: [idx; 32],
+                                    },
+                                )
+                                .await
+                                .unwrap(),
+                        );
+                    }
+                    assert!(provider.login_password_slot().unwrap().is_none());
+                    let grant = provider
+                        .authenticate_login_password_slot(
+                            primary(),
+                            LoginPasswordSlotAction::Enroll,
+                        )
+                        .await
+                        .unwrap();
+                    let login = provider
+                        .enroll_login_password(grant, "login".to_owned().into(), "PAM".into())
+                        .await
+                        .unwrap();
+                    provider
+                        .unlock_hardware_entry(&ids[0], &[1; 32])
+                        .await
+                        .unwrap();
+                    let status = provider.status().await.unwrap();
+                    assert!(
+                        !status.locked && !status.cached,
+                        "lost the live {kind} session"
+                    );
+                    provider.sync().await.unwrap();
+                    drop(provider);
+                    let provider = open();
+                    assert_eq!(provider.hardware_entries().await.unwrap().len(), 2);
+                    assert!(matches!(
+                        provider.unlock_hardware_entry(&ids[0], &[2; 32]).await,
+                        Err(ProviderError::AuthFailed)
+                    ));
+                    provider
+                        .unlock_hardware_entry(&ids[0], &[1; 32])
+                        .await
+                        .unwrap();
+                    provider
+                        .unlock_with_login_password("login".to_owned().into())
+                        .await
+                        .unwrap();
+                    let cache_path = crate::cache::store_file_path(
+                        provider.cache_id(),
+                        crate::cache::StoreKind::Vault,
+                    )
+                    .unwrap();
+                    let slot_path = std::fs::read_dir(cache_path.parent().unwrap())
+                        .unwrap()
+                        .map(|entry| entry.unwrap().path())
+                        .find(|path| path.extension().is_some_and(|ext| ext == "login-slots"))
+                        .expect("enrolled login wrapper");
+                    let password_slot = std::fs::read(&slot_path).unwrap();
+                    std::fs::write(&slot_path, b"invalid password wrapper").unwrap();
+                    let remove = async |id: &str| {
+                        let grant = provider
+                            .authenticate_login_password_slot(
+                                primary(),
+                                LoginPasswordSlotAction::Remove,
+                            )
+                            .await
+                            .unwrap();
+                        provider.remove_login_password(grant, id).await.unwrap();
+                    };
+                    assert!(provider.login_password_slot().is_err());
+                    let marker = slot_path.with_extension("login-slots.pending");
+                    std::fs::write(&marker, b"").unwrap();
+                    assert!(provider.hardware_entries().await.unwrap().is_empty());
+                    let stored = provider.cache_hardware_enrollments().await.unwrap();
+                    assert_eq!(stored.len(), 2);
+                    assert!(stored.iter().all(|(_, _, suspended)| *suspended));
+                    let removed = &stored
+                        .iter()
+                        .find(|(_, label, _)| label == "key 1")
+                        .unwrap()
+                        .0;
+                    remove(removed).await;
+                    let remaining = provider.cache_hardware_enrollments().await.unwrap();
+                    assert_eq!(remaining, vec![(ids[1].clone(), "key 2".into(), true)]);
+                    assert!(provider.hardware_entries().await.unwrap().is_empty());
+                    std::fs::remove_file(&marker).unwrap();
+                    std::fs::write(&slot_path, &password_slot).unwrap();
+                    remove(&login).await;
+                    assert!(provider.login_password_slot().unwrap().is_none());
+                    assert!(
+                        provider
+                            .unlock_hardware_entry(&ids[0], &[1; 32])
+                            .await
+                            .is_err()
+                    );
+                    provider
+                        .unlock_hardware_entry(&ids[1], &[2; 32])
+                        .await
+                        .unwrap();
+                    if kind == "bitwarden-pm" {
+                        use crate::cache::{StoreKind, derive_cache_key, write_store_file_at};
+                        let machine = rosec_core::machine_key::load_or_create().unwrap();
+                        let key =
+                            derive_cache_key(&machine, "primary", provider.cache_id()).unwrap();
+                        let old = std::time::SystemTime::now() - Duration::from_secs(20 * 86_400);
+                        write_store_file_at(
+                            provider.cache_id(),
+                            &key,
+                            b"dmF1bHQ=",
+                            StoreKind::Vault,
+                            old,
+                        )
+                        .unwrap();
+                        let provider = open(); // A locked instance must enforce snapshot expiry.
+                        let error = provider
+                            .unlock_hardware_entry(&ids[1], &[2; 32])
+                            .await
+                            .unwrap_err();
+                        assert!(
+                            error.to_string().contains("offline cache expired"),
+                            "{error}"
+                        );
+                    }
+                    provider.lock_after_remote_logout().await.unwrap();
+                    let reopened = open();
+                    assert!(reopened.hardware_entries().await.unwrap().is_empty());
+                    assert!(
+                        reopened
+                            .unlock_hardware_entry(&ids[1], &[2; 32])
+                            .await
+                            .is_err()
+                    );
+                }
             });
         });
     }

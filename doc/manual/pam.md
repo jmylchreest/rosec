@@ -48,11 +48,11 @@ auth optional pam_exec.so expose_authtok quiet /usr/lib/rosec/rosec-pam-unlock
 
 ## Daemon identity
 
-The helper verifies the user and executable behind the daemon’s D-Bus connection before passing a password through a pipe. A root-started PAM login can verify a hardened daemon through a private worker. A user-run locker needs the system-bus identity service for that check.
+The helper verifies the user and executable behind the daemon’s D-Bus connection before passing a password through a pipe. A root-started PAM login can verify a hardened daemon through a private worker. A user-run locker and interactive CLI unlock need the system-bus identity service to verify a hardened daemon.
 
 ### On-demand activation of the system verifier
 
-The AUR packages ship the activation files. D-Bus starts the verifier on demand. For a manual install, follow the [source guide](../installation/from-source/#install-pam-support) and reload the system bus configuration and systemd manager if they are already running.
+The AUR packages and `just install` ship the activation files and system-bus policy. D-Bus starts the verifier on demand. [Source installation and system-bus reload](../installation/from-source/#build-and-install) · [Packager instructions](../developers/packagers/)
 
 ### Trusted daemon paths
 

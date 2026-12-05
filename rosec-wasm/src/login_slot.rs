@@ -69,14 +69,16 @@ fn clear_marker(path: &Path) -> Result<(), ProviderError> {
     Ok(())
 }
 
-pub(crate) fn require_confirmed_slot(provider_id: &str) -> Result<(), ProviderError> {
-    if marker_present(&session_check_path(provider_id)?)?
+pub(crate) fn has_suspension_marker(provider_id: &str) -> Result<bool, ProviderError> {
+    Ok(marker_present(&session_check_path(provider_id)?)?
         || marker_present(&cached_revocation_path(provider_id)?)?
-        || marker_present(&revocation_path(provider_id)?)?
-    {
+        || marker_present(&revocation_path(provider_id)?)?)
+}
+
+pub(crate) fn require_confirmed_slot(provider_id: &str) -> Result<(), ProviderError> {
+    if has_suspension_marker(provider_id)? {
         return Err(ProviderError::Unavailable(
-            "Local unlock is suspended. Authenticate online and enroll the login password again."
-                .into(),
+            crate::enrollment::LOCAL_UNLOCK_SUSPENDED.into(),
         ));
     }
     Ok(())

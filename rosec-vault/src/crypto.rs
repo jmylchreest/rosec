@@ -83,6 +83,7 @@ pub fn wrap_vault_key(
     Ok(WrappingEntry {
         id: Uuid::new_v4().to_string(),
         label,
+        hardware: None,
         kdf,
         wrapped_vault_key: BASE64_STANDARD.encode(&wrapped),
         wrapped_key_hmac: BASE64_STANDARD.encode(hmac),

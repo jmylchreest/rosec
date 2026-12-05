@@ -16,9 +16,13 @@ mod collection;
 mod config;
 mod enable;
 mod get;
+mod hardware;
 mod inspect;
 mod item;
 mod lock;
+#[cfg(test)]
+#[path = "../../tests/support/private_bus.rs"]
+mod private_bus;
 mod provider;
 mod search;
 mod status;
@@ -115,7 +119,30 @@ async fn run() -> Result<()> {
         Commands::Totp(cmd) => totp::dispatch(cmd).await,
         Commands::Inspect(args) => inspect::run(args).await,
         Commands::Lock => lock::run().await,
-        Commands::Unlock { gui, local_only } => unlock::run(gui, local_only).await,
+        Commands::Unlock {
+            gui,
+            local_only,
+            fido2,
+            password_only,
+            device,
+            entry,
+        } => match fido2 {
+            Some(Some(id)) => hardware::unlock(&id, device.as_deref(), entry.as_deref(), gui).await,
+            mode => {
+                anyhow::ensure!(
+                    entry.is_none(),
+                    "--entry requires a provider ID after --fido2"
+                );
+                unlock::run(
+                    gui,
+                    local_only,
+                    password_only,
+                    mode.is_some(),
+                    device.as_deref(),
+                )
+                .await
+            }
+        },
         Commands::Enable(args) => enable::cmd_enable(args),
         Commands::Disable(args) => enable::cmd_disable(args),
     }
