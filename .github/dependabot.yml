@@ -76,13 +76,3 @@ updates:
       shared-dependencies:
         patterns: ["*"]
         group-by: dependency-name
-  - package-ecosystem: "npm"
-    directory: "/docs"
-    schedule:
-      interval: "weekly"
-    open-pull-requests-limit: 5
-    groups:
-      docusaurus:
-        patterns: ["@docusaurus/*"]
-      react:
-        patterns: ["react", "react-dom"]

@@ -54,7 +54,7 @@ Adapted protocol handling in src/guest.rs:
   HTTP-buffer wiping, fail-closed authentication and test-only loopback HTTP,
   no native/browser runtime or muon dependency, no debug
   logging of API bodies. Unreadable items are logged and skipped. See
-  docs/docs/providers/protonpass.md in the repository.
+  doc/manual/providers/protonpass.md in the repository.
 
 Adapted into src/passkey.rs:
   proton-pass-common/src/passkey/passkey_handling.rs (versioned envelope)

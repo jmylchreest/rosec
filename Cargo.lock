@@ -4585,6 +4585,7 @@ dependencies = [
  "comfy-table",
  "futures-util",
  "libc",
+ "rosec-cli-spec",
  "rosec-core",
  "rosec-pam",
  "rosec-vault",
@@ -4599,6 +4600,13 @@ dependencies = [
  "wildmatch",
  "zbus",
  "zeroize",
+]
+
+[[package]]
+name = "rosec-cli-spec"
+version = "0.1.0"
+dependencies = [
+ "clap",
 ]
 
 [[package]]
@@ -4652,6 +4660,22 @@ dependencies = [
  "rosec-ssh-agent",
  "tracing",
  "zeroize",
+]
+
+[[package]]
+name = "rosec-gendoc"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "quote",
+ "rosec-cli-spec",
+ "rosec-core",
+ "rosec-vault",
+ "serde_json",
+ "syn 2.0.119",
+ "tempfile",
+ "toml 1.2.3+spec-1.1.0",
 ]
 
 [[package]]

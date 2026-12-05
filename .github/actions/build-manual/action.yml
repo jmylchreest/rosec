@@ -1,0 +1,16 @@
+name: Build the Rosec manual
+description: Render and check the production GitHub Pages site with Colophon.
+runs:
+  using: composite
+  steps:
+    - uses: dtolnay/rust-toolchain@stable
+    - uses: jmylchreest/colophon@73aacee7922aaf37dfb7a04c7973d7939562e6d0
+      with:
+        version: v0.0.37
+    - name: Render and verify Pages
+      shell: bash
+      env:
+        ROSEC_DOCS_BASE_URL: https://jmylchreest.github.io/rosec
+      run: |
+        doc/build.sh "$RUNNER_TEMP/rosec-pages"
+        python3 doc/check-links.py "$RUNNER_TEMP/rosec-pages"

@@ -137,30 +137,11 @@ jobs:
           done
 
   docs:
-    name: Docusaurus
+    name: Colophon
     runs-on: ${{ github.event_name != 'pull_request' && 'rosec-linux' || 'ubuntu-24.04' }}
-    defaults:
-      run:
-        working-directory: docs
     steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v7
-        with:
-          node-version: 20
-          cache: npm
-          cache-dependency-path: docs/package-lock.json
-
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Typecheck
-        run: npm run typecheck
-
-      - name: Build (strict — broken links + bad MDX fail the build)
-        run: npm run build
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/build-manual
     needs:
       - scope
     if: needs.scope.outputs.docs == 'true'
@@ -186,12 +167,12 @@ jobs:
           fi
           git diff --name-only "$BASE" HEAD > "$RUNNER_TEMP/changed-files"
           # Documentation-only changes cannot affect provider compilation or integration.
-          if grep -Ev '(^docs/|\.md$|^LICENSE$|^\.github/ISSUE_TEMPLATE/)' "$RUNNER_TEMP/changed-files" >/dev/null; then
+          if grep -Ev '(^doc/|\.md$|^LICENSE$|^\.github/ISSUE_TEMPLATE/)' "$RUNNER_TEMP/changed-files" >/dev/null; then
             echo 'providers=true' >> "$GITHUB_OUTPUT"
           else
             echo 'providers=false' >> "$GITHUB_OUTPUT"
           fi
-          if grep -Eq '^(docs/|\.github/workflows/)' "$RUNNER_TEMP/changed-files"; then
+          if grep -Eq '^(doc/|\.github/actions/build-manual/|contrib/|rosec[^/]*/|Cargo\.|build_info\.rs$|\.github/workflows/)' "$RUNNER_TEMP/changed-files"; then
             echo 'docs=true' >> "$GITHUB_OUTPUT"
           else
             echo 'docs=false' >> "$GITHUB_OUTPUT"
