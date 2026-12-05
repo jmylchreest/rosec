@@ -241,7 +241,7 @@ sign-wasm:
 
 # ---------------------------------------------------------------------------
 # Source installation. Build as the login user; elevate only the native install.
-# Provider plugins stay under the user's XDG data directory.
+# The host and its bundled providers share a system installation.
 # ---------------------------------------------------------------------------
 
 _data_dir := env_var_or_default("XDG_DATA_HOME", env_var_or_default("HOME", "") + "/.local/share")
@@ -251,43 +251,28 @@ _plugin_dir := _data_dir + "/rosec/providers"
 # with build-wasm.
 _wasm_crates := "rosec-bitwarden-pm rosec-bitwarden-sm rosec-gnome-keyring rosec-keepassxc-file rosec-protonpass"
 
-# Full install: binaries + plugins.  Builds first if artifacts are stale.
-install: build-release build-wasm install-bin install-wasm
-  @echo "Native binaries installed in /usr/local/bin; plugins in {{ _plugin_dir }}."
-  @echo "For upgrades from ~/.local/bin follow the migration in docs/docs/installation.md."
+# Bind the native host to the exact source-built providers before installation.
+install: build-wasm
+  #!/usr/bin/env bash
+  set -euo pipefail
+  stage=$(mktemp -d)
+  trap 'rm -rf -- "$stage"' EXIT
+  bash contrib/stage-source-providers.sh "$stage" /usr/local/lib/rosec/providers {{ _wasm_crates }}
+  ROSEC_PACKAGED_PROVIDERS="$stage/manifest.json" just build-release
+  sudo make -C contrib/pam install-cli CLI_BUNDLE_DIR="$stage/providers"
+  echo "Installed the native binaries, verified providers and system-bus identity verifier."
+  echo "Reload the system bus configuration and systemd units as described in docs/docs/installation.md."
 
-# Install trusted binaries and the system-bus identity verifier.
+# Install prebuilt native binaries only.
 install-bin:
   sudo make -C contrib/pam install-cli
-  @echo "Reload the system D-Bus configuration and systemd units before unlocking."
 
-# Install just the WASM plugin .wasm files.
-install-wasm:
-  #!/usr/bin/env bash
-  set -euo pipefail
-  install -d -m 755 "{{ _plugin_dir }}"
-  for crate in {{ _wasm_crates }}; do
-    stem="${crate//-/_}"
-    src="${crate}/target/wasm32-wasip1/release/${stem}.wasm"
-    if [[ ! -f "$src" ]]; then
-      echo "error: ${src} not found — run 'just build-wasm' first" >&2
-      exit 1
-    fi
-    install -m 644 "$src" "{{ _plugin_dir }}/${stem}.wasm"
-    echo "installed: {{ _plugin_dir }}/${stem}.wasm"
-  done
+# The host and its verified providers must be upgraded together.
+install-wasm: install
 
-# Remove everything install would have placed.
+# Only remove files recorded by this system installation.
 uninstall:
-  #!/usr/bin/env bash
-  set -euo pipefail
   sudo make -C contrib/pam uninstall-cli
-  for crate in {{ _wasm_crates }}; do
-    stem="${crate//-/_}"
-    f="{{ _plugin_dir }}/${stem}.wasm"
-    if [[ -e "$f" ]]; then rm -v -- "$f"; fi
-  done
-  echo "done — config in \$XDG_CONFIG_HOME/rosec/ left untouched"
 
 # Run clippy (warnings as errors) + fmt check
 lint:

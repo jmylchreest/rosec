@@ -44,7 +44,7 @@ cd rosec
 just install        # builds as your user, then uses sudo to install the CLI and identity verifier
 ```
 
-The native binaries install under `/usr/local/bin`. Provider plugins stay in your XDG data directory. Reload the system bus configuration after installation. If you previously installed under `~/.local/bin`, update the activation paths before restarting the daemon. [Source installation and upgrade steps](docs/docs/installation.md#build-from-source)
+The native binaries install under `/usr/local/bin`. Bundled providers install under `/usr/local/lib/rosec/providers`. Reload the system bus configuration after installation. If you previously installed under `~/.local/bin`, update the activation paths before restarting the daemon. [Source installation and upgrade steps](docs/docs/installation.md#build-from-source)
 
 The optional [FIDO2 passkey](https://jmylchreest.github.io/rosec/fido2-passkeys) broker (`rosec-uhid`) is a privileged system service and is not covered by `just install`. Install it from `contrib/uhid/` following the [installation guide](https://jmylchreest.github.io/rosec/installation#fido2).
 

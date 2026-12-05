@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Run as root (or namespace root with a second mapped UID). Arguments are
-# the host binary directory, repository root, and verifier installation prefix. Build the release Bitwarden
-# guest for wasm32-wasip1 in rosec-bitwarden-pm/target first.
+# the host binary directory, repository root, verifier prefix, and staged provider directory.
+# Build the host with the packaged-provider manifest generated for /opt/rosec/lib/rosec/providers.
 set -euo pipefail
 if [[ ${1:-} != --inside ]]; then
     binaries=$(realpath "${1:?directory containing rosecd, rosec and rosec-pam-unlock}")
@@ -16,7 +16,7 @@ if [[ ${1:-} != --inside ]]; then
         [[ ${path##*/} == rosec ]] || libraries+=(".system/${path##*/}")
     done
     ln -st "$libdir" -- "${libraries[@]}"
-    guest=rosec_bitwarden_pm.wasm
+    bundles=$(realpath "${4:?staged providers used to build the host}")
     # Expose read-only system tools and test inputs. The fixture gets its own
     # root, passwd database, /run, PAM configuration, buses and process tree.
     bwrap --die-with-parent --unshare-pid --unshare-net --unshare-ipc \
@@ -27,8 +27,7 @@ if [[ ${1:-} != --inside ]]; then
         --ro-bind-try /etc/alternatives /etc/alternatives \
         --ro-bind "$repo/contrib/pam" /src/pam \
         --ro-bind "$repo/tests/support" /src/support \
-        --ro-bind "$repo/rosec-bitwarden-pm/target/wasm32-wasip1/release/$guest" "/src/providers/$guest" \
-        --ro-bind "$repo/rosec-bitwarden-pm/$guest.policy.toml" "/src/providers/$guest.policy.toml" \
+        --ro-bind "$bundles" /src/providers \
         --ro-bind "$repo/tests/pam_handoff.sh" /src/test.sh \
         --ro-bind "$binaries/rosecd" /build/rosecd --ro-bind "$binaries/rosec" /build/rosec \
         --ro-bind "$binaries/rosec-prompt" /build/rosec-prompt \
@@ -46,7 +45,9 @@ dbus-uuidgen --ensure=/etc/machine-id
 install -d /etc/pam.d /run/dbus /opt/rosec/{bin,lib/rosec}
 install -d -m700 -o1000 -g1000 /run/user/1000 /home/pamtest
 cp -r /src/pam /tmp/pam
-make -C /tmp/pam PREFIX=/opt/rosec CLI_BINDIR=/opt/rosec/bin CLI_BUILD_DIR=/build install-cli
+make -C /tmp/pam PREFIX=/opt/rosec CLI_BINDIR=/opt/rosec/bin CLI_BUILD_DIR=/build \
+    CLI_BUNDLE_DIR=/src/providers CLI_PROVIDER_DIR=/opt/rosec/lib/rosec/providers \
+    CLI_STATE_DIR=/opt/rosec/var/lib/source-install install-cli
 helper=/opt/rosec/bin/rosec-pam-unlock
 make -B -C /tmp/pam ROSEC_PAM_UNLOCK_PATH="$helper" pam_rosec.so pam_mock_auth.so rosec-verify-login
 make -C /tmp/pam PREFIX="$2" install-enrollment
@@ -224,11 +225,8 @@ echo 'PASS: changed installed executable leaves the vault locked'
 kill "$daemon"
 wait "$daemon" || true
 ip link set lo up
-as_user mkdir -p "$XDG_DATA_HOME/rosec/providers"
-install -m644 -o1000 /src/providers/* "$XDG_DATA_HOME/rosec/providers/"
 cat > /tmp/cached.toml <<'TOML'
 [service]
-wasm_verify = "disabled"
 ssh_fuse = false
 totp_fuse = false
 fido2 = false

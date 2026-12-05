@@ -32,7 +32,7 @@ rustup target add wasm32-wasip1
 just install
 ```
 
-Run `just install` as your ordinary user. It builds the project, uses `sudo` to install the four native binaries in `/usr/local/bin` and registers the identity verifier on the system bus. Provider plugins go in `$XDG_DATA_HOME/rosec/providers` (normally `~/.local/share/rosec/providers`). Use one native installation method per machine. Distribution packages and source installations register the same D-Bus service.
+Run `just install` as your ordinary user. It builds the project, uses `sudo` to install the four native binaries in `/usr/local/bin` and registers the identity verifier on the system bus. Bundled providers and their policies go in `/usr/local/lib/rosec/providers`. The host verifies both files against hashes embedded during the same build. Run `just install` when rebuilding providers. Use one native installation method per machine. Distribution packages and source installations register the same D-Bus service.
 
 On a running systemd host, reload the service definitions and D-Bus configuration:
 
@@ -42,6 +42,8 @@ sudo busctl --system call org.freedesktop.DBus /org/freedesktop/DBus org.freedes
 ```
 
 Interactive `rosec unlock` needs a trusted, root-owned daemon. With the standard hardened daemon it also needs a running system bus, an activated identity verifier, and a session or embedded bus that supplies the process file descriptor. This applies to password-only unlock too. On a host without systemd, reload the system D-Bus configuration using the host's service manager. The verifier supports direct D-Bus activation.
+
+`just uninstall` removes system files recorded by the source installer. It preserves modified and replaced files. If installation reports an unmanaged file, check which package or earlier installation owns it and move it aside or uninstall that package before retrying.
 
 ### Upgrade from a user-local installation
 
@@ -158,4 +160,4 @@ there is just no reason to install the broker on a headless server.
 | `pam_rosec.so` | `/usr/lib/security/pam_rosec.so` | The PAM module that captures the login password and forks `rosec-pam-unlock`. |
 | Provider WASM | `/usr/lib/rosec/providers/*.wasm` | Sandboxed guest plugins. Each `.wasm` carries a `.wasm.minisig` signature checked by the host on load. |
 
-Source installs put native binaries under `/usr/local/bin/` and provider WASM under `~/.local/share/rosec/providers/` by default.
+Source installs put native binaries under `/usr/local/bin/` and bundled providers under `/usr/local/lib/rosec/providers/`.
