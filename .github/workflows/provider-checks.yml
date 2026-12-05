@@ -63,6 +63,16 @@ jobs:
         if: matrix.provider == 'rosec-keepassxc-file'
         working-directory: .
         run: cargo test -p rosec-wasm --locked keepassxc_totp -- --ignored
+      - name: Verify KeePassXC encrypted attachments through the SSH agent
+        if: matrix.provider == 'rosec-keepassxc-file'
+        working-directory: .
+        run: |
+          fixture=$(mktemp -d)
+          trap 'rm -rf "$fixture"' EXIT
+          cargo run --locked --manifest-path rosec-keepassxc-file/Cargo.toml \
+            --features fixture-generation --example ssh_fixture -- "$fixture"
+          ROSEC_KEEPASSXC_SSH_FIXTURE="$fixture" \
+            cargo test -p rosecd --locked keepassxc_encrypted_ssh_roundtrip -- --ignored
       - name: Verify Bitwarden sync recovery through the WASM host
         if: matrix.provider == 'rosec-bitwarden-pm'
         working-directory: .

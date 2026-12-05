@@ -19,6 +19,10 @@ fixture-generation = ["keepass/save_kdbx4"]
 name = "totp_fixture"
 required-features = ["fixture-generation"]
 
+[[example]]
+name = "ssh_fixture"
+required-features = ["fixture-generation"]
+
 [dependencies]
 # Extism guest SDK
 extism-pdk = "1.4.1"
