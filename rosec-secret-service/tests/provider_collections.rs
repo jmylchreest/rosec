@@ -638,7 +638,10 @@ async fn hardware_wrapping_management_roundtrip() {
         )))
         .await
         .unwrap();
-    let (server, _state) = support::setup(vec![vault.clone()]).await;
+    let (server, state) = support::setup(vec![vault.clone()]).await;
+    let mut config = state.live_config();
+    config.service.pam_allowed_providers = rosec_core::config::PamAllowedProviders::Local;
+    state.update_live_config(config);
     let client = zbus::Connection::session().await.unwrap();
     let management = zbus::Proxy::new(
         &client,

@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use futures_util::StreamExt as _;
+use rosec_core::config::PamAllowedProviders;
 use rosec_core::{Capability, Provider, ProviderError};
 use zbus::OwnedFd;
 use zbus::fdo::Error as FdoError;
@@ -22,6 +23,60 @@ pub struct RosecManagement {
 impl RosecManagement {
     pub fn new(state: Arc<ServiceState>) -> Self {
         Self { state }
+    }
+
+    async fn unlock_pam_provider(
+        &self,
+        provider_id: String,
+        pipe_fd: OwnedFd,
+        allow_remote: bool,
+    ) -> Result<bool, FdoError> {
+        let permit = credential_pipe_permit()?;
+        let state = Arc::clone(&self.state);
+        self.state
+            .run_on_tokio(async move {
+                let _permit = permit;
+                // Resolve the current policy and provider after the credential arrives.
+                let password = read_pipe_password(pipe_fd, "PAM unlock", PIPE_READ_TIMEOUT).await?;
+                let provider = state.provider_by_id(&provider_id).ok_or_else(|| {
+                    FdoError::Failed(format!("provider '{provider_id}' not found"))
+                })?;
+                let policy = state.live_config().service.pam_allowed_providers;
+                if policy == PamAllowedProviders::None {
+                    return Ok(false);
+                }
+                let enrolled = provider.capabilities().contains(&Capability::LoginPassword)
+                    && provider
+                        .login_password_slot()
+                        .map_err(local_password_error)?
+                        .is_some();
+                if !enrolled {
+                    let native = supports_native_local_password(provider.as_ref());
+                    let local = native || provider.primary_unlock_is_local();
+                    let allowed = match policy {
+                        PamAllowedProviders::Local => local,
+                        PamAllowedProviders::Remote => allow_remote && !local,
+                        PamAllowedProviders::All => local || allow_remote,
+                        _ => false,
+                    };
+                    if !allowed || (!native && provider.needs_new_password_confirmation()) {
+                        return Ok(false);
+                    }
+                }
+                if enrolled {
+                    provider.unlock_with_login_password(password).await
+                } else {
+                    provider
+                        .unlock(rosec_core::UnlockInput::Password(password))
+                        .await
+                }
+                .map_err(|error| FdoError::Failed(error.kind().status_reason().to_owned()))?;
+                state
+                    .finish_local_unlock(&provider_id, &provider, enrolled)
+                    .await?;
+                Ok(true)
+            })
+            .await?
     }
 
     async fn tty_unlock(
@@ -514,7 +569,7 @@ impl RosecManagement {
     /// and calls `auth_provider`.
     ///
     /// Use this for deliberate authentication with the provider's own password.
-    /// PAM uses `UnlockLocalFromPipe` for the Linux login password.
+    /// PAM uses `UnlockPamFromPipe` for the Linux login password.
     ///
     /// **Security model**: The D-Bus session bus is per-user (kernel-enforced
     /// UID check on socket connect), so only processes running as the same
@@ -690,43 +745,18 @@ impl RosecManagement {
         #[zbus(header)] header: Header<'_>,
     ) -> Result<bool, FdoError> {
         log_dbus_caller("management", "UnlockLocalFromPipe", &header);
-        let permit = credential_pipe_permit()?;
-        let state = Arc::clone(&self.state);
-        self.state
-            .run_on_tokio(async move {
-                let _permit = permit;
-                let provider = state.provider_by_id(&provider_id).ok_or_else(|| {
-                    FdoError::Failed(format!("provider '{provider_id}' not found"))
-                })?;
-                let enrolled_only = state.live_config().service.pam_enrolled_only;
-                let enrolled = provider.capabilities().contains(&Capability::LoginPassword)
-                    && provider
-                        .login_password_slot()
-                        .map_err(local_password_error)?
-                        .is_some();
-                let primary = !enrolled_only
-                    && (supports_native_local_password(provider.as_ref())
-                        || (provider.primary_unlock_is_local()
-                            && !provider.needs_new_password_confirmation()));
-                if !enrolled && !primary {
-                    return Ok(false);
-                }
-                let password =
-                    read_pipe_password(pipe_fd, "local unlock", PIPE_READ_TIMEOUT).await?;
-                if enrolled {
-                    provider.unlock_with_login_password(password).await
-                } else {
-                    provider
-                        .unlock(rosec_core::UnlockInput::Password(password))
-                        .await
-                }
-                .map_err(local_password_error)?;
-                state
-                    .finish_local_unlock(&provider_id, &provider, true)
-                    .await?;
-                Ok(true)
-            })
-            .await?
+        self.unlock_pam_provider(provider_id, pipe_fd, false).await
+    }
+
+    /// Consume a PAM credential under the configured provider policy.
+    async fn unlock_pam_from_pipe(
+        &self,
+        provider_id: String,
+        pipe_fd: OwnedFd,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<bool, FdoError> {
+        log_dbus_caller("management", "UnlockPamFromPipe", &header);
+        self.unlock_pam_provider(provider_id, pipe_fd, true).await
     }
 
     /// Rewrap an enrolled login password through PAM, including while locked.

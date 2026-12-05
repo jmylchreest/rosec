@@ -14,6 +14,10 @@ rosec config get autolock.on_session_lock
 
 The second command should print `true`. The daemon watches the configuration file. Set `autolock.idle_timeout_minutes` for an inactivity limit. An individual provider can override these defaults.
 
+## Choose PAM providers
+
+`service.pam_allowed_providers` defaults to `"enrolled-only"`. Choose `"local"` for matching native vault and GNOME Keyring passwords, `"remote"` for enrolled and unenrolled remote providers, or `"all"` for both groups. Remote authentication can use your Linux login password online. Choose `"none"` to disable PAM auto-unlock. The [PAM guide](../pam/#choose-which-providers-pam-may-unlock) explains provider classification and the accepted aliases.
+
 ## Use two providers
 
 Keep the local vault from the quickstart and add another source. Choose a [provider](../providers/) for its setup instructions, then run `rosec status` to check both IDs. Use each provider's cache settings to choose how long an offline snapshot is usable. The [full example](#full-example) shows global settings alongside individual providers.
@@ -359,7 +363,7 @@ dedup_strategy        = "newest"
 dedup_time_fallback   = "created"
 refresh_interval_secs = 60
 ssh_fuse              = true
-pam_enrolled_only     = false # true limits PAM unlock to explicit login-password enrollments
+pam_allowed_providers = "enrolled-only" # none, enrolled-only, local, remote, all
 totp_fuse             = true
 fido2                 = false
 

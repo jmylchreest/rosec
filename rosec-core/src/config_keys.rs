@@ -13,8 +13,8 @@ pub static CONFIG_KEYS: &[(&str, &str)] = &[
         "Vault re-sync interval in seconds (minimum effective interval is 5 seconds)",
     ),
     (
-        "service.pam_enrolled_only",
-        "Restrict PAM auto-unlock to providers with an explicit login-password enrollment",
+        "service.pam_allowed_providers",
+        "Providers eligible for PAM unlock (none, enrolled-only, local, remote, all)",
     ),
     (
         "service.dedup_strategy",
@@ -54,7 +54,9 @@ pub fn config_get_value(cfg: &Config, key: &str) -> Result<String> {
         "service.dedup_time_fallback" => {
             format!("{:?}", cfg.service.dedup_time_fallback).to_lowercase()
         }
-        "service.pam_enrolled_only" => cfg.service.pam_enrolled_only.to_string(),
+        "service.pam_allowed_providers" => {
+            toml::Value::try_from(cfg.service.pam_allowed_providers)?.try_into::<String>()?
+        }
         "autolock.on_logout" => cfg.autolock.on_logout.to_string(),
         "autolock.on_session_lock" => cfg.autolock.on_session_lock.to_string(),
         "autolock.idle_timeout_minutes" => cfg
