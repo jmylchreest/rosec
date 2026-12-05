@@ -31,11 +31,7 @@ def save(path, records):
 
 def install_files(build, bindir, services, bundles, plugindir):
     files = {}
-    for name in ("rosec", "rosecd", "rosec-prompt", "rosec-pam-unlock"):
-        files[Path(bindir) / name] = (Path(build) / name, 0o755)
-    for source in Path(services).rglob("*"):
-        if source.is_file():
-            files[Path("/") / source.relative_to(services)] = (source, 0o644)
+    # Publish the complete provider set before switching the daemon that trusts it.
     if bundles:
         modules = sorted(Path(bundles).glob("*.wasm"))
         if not modules:
@@ -43,6 +39,11 @@ def install_files(build, bindir, services, bundles, plugindir):
         for module in modules:
             for source in (module, module.with_suffix(".wasm.policy.toml")):
                 files[Path(plugindir) / source.name] = (source, 0o644)
+    for name in ("rosec", "rosecd", "rosec-prompt", "rosec-pam-unlock"):
+        files[Path(bindir) / name] = (Path(build) / name, 0o755)
+    for source in Path(services).rglob("*"):
+        if source.is_file():
+            files[Path("/") / source.relative_to(services)] = (source, 0o644)
     return files
 
 
@@ -91,11 +92,20 @@ def main(root, statedir, operation, *args):
                 shutil.copyfile(source, staged)
                 staged.chmod(mode)
                 new = identity(staged)
-                # Persist both valid identities across an interrupted replacement.
                 previous = identity(target) if target.exists() else None
+                if previous and previous[2:] == new[2:]:
+                    continue
+                with staged.open("rb") as file:
+                    os.fsync(file.fileno())
+                # Persist both valid identities across an interrupted replacement.
                 records[str(path)] = [previous, new] if previous else [new]
                 save(receipt, records)
                 os.replace(staged, target)
+                directory = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    os.fsync(directory)
+                finally:
+                    os.close(directory)
                 records[str(path)] = [new]
             finally:
                 staged.unlink(missing_ok=True)

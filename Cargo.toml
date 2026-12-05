@@ -13,6 +13,8 @@ members = [
     "rosec-pam",
     "rosec-wasm",
     "rosec-tools",
+    "rosec-tools/gendoc",
+    "rosec-cli-spec",
     "rosec-uhid",
 ]
 exclude = [

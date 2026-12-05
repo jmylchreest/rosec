@@ -1,0 +1,14 @@
+<script>
+(function () {
+  var root = document.documentElement;
+  var key = {% include "layouts/appearance-key.html" %};
+  root.classList.add('js');
+  root.dataset.appearanceKey = key;
+  var mode;
+  try { mode = localStorage.getItem(key); } catch (_) {}
+  root.dataset.theme = mode === 'light' || mode === 'dark' ? mode :
+    (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+})();
+</script>
+<link rel="stylesheet" href="{{ base_path }}appearance.css">
+<script defer src="{{ base_path }}appearance.js"></script>

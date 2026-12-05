@@ -1,4 +1,4 @@
-mod cli_compat;
+use rosec_cli_spec::cli_compat;
 mod vault;
 use std::collections::HashMap;
 use std::io::{self, BufRead};
@@ -11,7 +11,7 @@ use zeroize::Zeroizing;
 
 use rosec_core::config::Config;
 
-mod cli;
+use rosec_cli_spec::cli;
 mod collection;
 mod config;
 mod enable;
@@ -999,16 +999,7 @@ pub(crate) fn format_relative_time(epoch_secs: u64, now_epoch: u64) -> String {
 ///   P = PasswordChange, C = OfflineCache, N = Notifications
 pub(crate) fn capability_codes(caps: &[String]) -> String {
     let mut out = String::new();
-    for (name, code) in [
-        ("Sync", 'S'),
-        ("Write", 'W'),
-        ("Ssh", 's'),
-        ("KeyWrapping", 'K'),
-        ("PasswordChange", 'P'),
-        ("OfflineCache", 'C'),
-        ("Notifications", 'N'),
-        ("Fido2", 'F'),
-    ] {
+    for &(name, code) in rosec_cli_spec::CAPABILITY_CODES {
         if caps.iter().any(|c| c == name) {
             out.push(code);
         }

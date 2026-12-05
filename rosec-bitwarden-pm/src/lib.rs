@@ -2014,14 +2014,7 @@ pub fn get_fido2_key(Json(req): Json<Fido2KeyRequest>) -> FnResult<Json<Fido2Key
 #[cfg_attr(target_family = "wasm", plugin_fn)]
 pub fn capabilities(_input: ()) -> FnResult<Json<CapabilitiesResponse>> {
     Ok(Json(CapabilitiesResponse {
-        capabilities: vec![
-            "sync".to_string(),
-            "ssh".to_string(),
-            "fido2".to_string(),
-            "offline_cache".to_string(),
-            "notifications".to_string(),
-            "totp".to_string(),
-        ],
+        capabilities: serde_json::from_str(include_str!("../capabilities.json"))?,
     }))
 }
 

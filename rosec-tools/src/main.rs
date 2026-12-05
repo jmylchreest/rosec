@@ -15,7 +15,7 @@
 //! never rebuilds the `.wasm`, so pointing `sign` at an existing bundle
 //! directory with a new key is the key-rotation flow.
 //!
-//! See `docs/docs/developers/wasm-policy-sidecar.md` for the trust model.
+//! See `doc/manual/developers/wasm-policy-sidecar.md` for the trust model.
 
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};

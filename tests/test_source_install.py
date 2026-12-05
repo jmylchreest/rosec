@@ -1,11 +1,66 @@
 """Check source installer ownership in a disposable installation root."""
+import os
 from pathlib import Path
+import runpy
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 class SourceInstallTest(unittest.TestCase):
+    def test_interrupted_upgrade_preserves_running_daemon_bundle(self):
+        script = Path(__file__).resolve().parents[1] / "contrib/pam/source-install.py"
+        install = runpy.run_path(str(script))["main"]
+        replace = os.replace
+
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            root = base / "root"
+            build = base / "build"
+            services = base / "services"
+            bundles = base / "bundles"
+            for directory in (build, services, bundles):
+                directory.mkdir()
+
+            provider_dir = "/usr/local/lib/rosec/providers"
+            daemon = root / "usr/local/bin/rosecd"
+
+            def installed_bundle(generation):
+                return root / provider_dir.lstrip("/") / generation / "sample.wasm"
+
+            def install_generation(generation):
+                for name in ("rosec", "rosecd", "rosec-prompt", "rosec-pam-unlock"):
+                    (build / name).write_text(generation)
+                (bundles / "sample.wasm").write_text(generation)
+                (bundles / "sample.wasm.policy.toml").write_text(generation)
+                install(root, "/var/lib/rosec", "install", build, "/usr/local/bin",
+                        services, bundles, f"{provider_dir}/{generation}")
+
+            def fail_during_bundle_install(source, destination):
+                if destination.name == "sample.wasm.policy.toml":
+                    raise InterruptedError("stopped before the complete new bundle reached disk")
+                return replace(source, destination)
+
+            install_generation("old")
+            with patch("os.replace", side_effect=fail_during_bundle_install):
+                with self.assertRaises(InterruptedError):
+                    install_generation("new")
+
+            self.assertEqual(daemon.read_text(), "old")
+            self.assertEqual(installed_bundle("old").read_text(), "old")
+            self.assertEqual(installed_bundle("old").with_suffix(".wasm.policy.toml").read_text(), "old")
+
+            install_generation("new")
+            self.assertEqual(daemon.read_text(), "new")
+            self.assertEqual(installed_bundle("new").read_text(), "new")
+            self.assertEqual(installed_bundle("new").with_suffix(".wasm.policy.toml").read_text(), "new")
+            self.assertEqual(installed_bundle("old").read_text(), "old")
+
+            install(root, "/var/lib/rosec", "uninstall")
+            self.assertFalse(installed_bundle("old").exists())
+            self.assertFalse(installed_bundle("new").exists())
+
     def test_collisions_upgrades_and_uninstall(self):
         with tempfile.TemporaryDirectory() as temp:
             base = Path(temp)

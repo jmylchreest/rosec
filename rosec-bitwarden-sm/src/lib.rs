@@ -694,13 +694,15 @@ pub fn get_secret_attr(Json(req): Json<SecretAttrRequest>) -> FnResult<Json<Secr
 /// Advertise snapshots only when the host has enabled scoped storage.
 #[cfg_attr(target_family = "wasm", plugin_fn)]
 pub fn capabilities(_input: ()) -> FnResult<Json<CapabilitiesResponse>> {
-    let mut capabilities = vec!["sync".to_string()];
+    let mut capabilities: Vec<String> = serde_json::from_str(include_str!("../capabilities.json"))?;
     if STATE
         .lock()
         .as_ref()
         .is_some_and(|state| state.config.scoped_sm_cache)
     {
-        capabilities.push("offline_cache".to_string());
+        capabilities.extend(serde_json::from_str::<Vec<String>>(include_str!(
+            "../scoped-cache-capabilities.json"
+        ))?);
     }
     Ok(Json(CapabilitiesResponse { capabilities }))
 }

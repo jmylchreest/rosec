@@ -1,0 +1,11 @@
+[package]
+name = "rosec-cli-spec"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Shared Rosec command definitions and compatibility rules"
+
+[dependencies]
+clap.workspace = true

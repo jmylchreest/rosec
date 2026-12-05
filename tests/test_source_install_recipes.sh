@@ -52,5 +52,5 @@ for name in rosec rosecd rosec-prompt rosec-pam-unlock; do
 done
 for crate in "${crates[@]}"; do
     wasm="${crate//-/_}.wasm"
-    cmp "$CARGO_TARGET_DIR/wasm32-wasip1/release/$wasm" "$DESTDIR/usr/local/lib/rosec/providers/$wasm"
+    cmp "$CARGO_TARGET_DIR/wasm32-wasip1/release/$wasm" "$DESTDIR/usr/local/lib/rosec/providers/"*/"$wasm"
 done

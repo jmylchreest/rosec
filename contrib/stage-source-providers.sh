@@ -14,4 +14,12 @@ for crate in "$@"; do
     install -m644 "$crate/$name.policy.toml" "$module.policy.toml"
     bundles+=(--bundle "$module" "$module.policy.toml" "$destination/$name")
 done
+# Hash the canonical manifest before adding the generation to its paths.
+python3 contrib/packaged-providers.py "${bundles[@]}" > "$stage/bundles.json"
+digest=$(sha256sum "$stage/bundles.json")
+generation="$destination/${digest%% *}"
+for ((i=3; i<${#bundles[@]}; i+=4)); do
+    bundles[i]="$generation/${bundles[i]##*/}"
+done
 python3 contrib/packaged-providers.py "${bundles[@]}" > "$stage/manifest.json"
+printf '%s\n' "$generation"

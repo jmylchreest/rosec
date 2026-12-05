@@ -14,7 +14,7 @@ Management commands (list, add, attach, detach, remove, enable, disable, kinds,
 validate) keep their current syntax. Top-level unlock, lock, status and sync
 are NOT deprecated and retain their service-wide behavior.
 
-The registry in src/cli_compat.rs owns deprecated spellings and replacement hints.
+The registry in rosec-cli-spec/src/cli_compat.rs owns deprecated spellings and replacement hints.
 Old/new instance spellings normalize into one ProviderRequest and run one handler.
 Warnings go to stderr only when stderr is a terminal; captured output is unchanged.
 --deny-deprecated rejects legacy invocation with exit status 2 before any operation,

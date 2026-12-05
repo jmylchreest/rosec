@@ -259,12 +259,12 @@ install: build-wasm
   set -euo pipefail
   stage=$(mktemp -d)
   trap 'rm -rf -- "$stage"' EXIT
-  bash contrib/stage-source-providers.sh "$stage" /usr/local/lib/rosec/providers {{ _wasm_crates }}
+  provider_dir=$(bash contrib/stage-source-providers.sh "$stage" /usr/local/lib/rosec/providers {{ _wasm_crates }})
   ROSEC_PACKAGED_PROVIDERS="$stage/manifest.json" just build-release json-render-diagnostics > "$stage/artifacts.jsonl"
   python3 contrib/stage-source-binaries.py "$stage/bin" {{ _native_bins }} < "$stage/artifacts.jsonl"
-  sudo make -C contrib/pam install-cli CLI_BUILD_DIR="$stage/bin" CLI_BUNDLE_DIR="$stage/providers"
+  sudo make -C contrib/pam install-cli CLI_BUILD_DIR="$stage/bin" CLI_BUNDLE_DIR="$stage/providers" CLI_PROVIDER_DIR="$provider_dir"
   echo "Installed the native binaries, verified providers and system-bus identity verifier."
-  echo "Reload the system bus configuration and systemd units as described in docs/docs/installation.md."
+  echo "Reload the system bus configuration and systemd units as described in doc/manual/installation/from-source.md."
 
 # Keep the installed daemon and its build-time provider hashes in sync.
 install-bin: install

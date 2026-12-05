@@ -498,9 +498,8 @@ pub fn init(Json(v): Json<Value>) -> FnResult<Json<Value>> {
 }
 #[plugin_fn]
 pub fn capabilities(_: ()) -> FnResult<Json<Value>> {
-    Ok(Json(
-        json!({"capabilities":["Sync","Totp","Ssh","Fido2","OfflineCache"]}),
-    ))
+    let capabilities: Vec<String> = serde_json::from_str(include_str!("../capabilities.json"))?;
+    Ok(Json(json!({"capabilities": capabilities})))
 }
 // Every operation which can reveal an item or key passes through this check.
 // Expiry is local even if the service is unreachable.
