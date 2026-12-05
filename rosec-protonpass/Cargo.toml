@@ -40,7 +40,7 @@ ed25519-dalek = { version = "3", features = ["pkcs8", "pem", "zeroize"] }
 extism-pdk = "1.4.1"
 
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
-extism = "=1.41.0"
+extism = { git = "https://github.com/extism/extism", rev = "d5da29759bba88645f886d9e12d3f4e4376df7b3" }
 rosec-core = { path = "../rosec-core" }
 
 rosec-wasm = { path = "../rosec-wasm" }

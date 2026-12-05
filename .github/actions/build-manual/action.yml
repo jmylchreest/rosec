@@ -1,0 +1,23 @@
+name: Build the Rosec manual
+description: Render and check the production GitHub Pages site with Colophon.
+runs:
+  using: composite
+  steps:
+    - uses: dtolnay/rust-toolchain@stable
+    - name: Resolve the latest stable Colophon release
+      id: colophon
+      shell: bash
+      run: |
+        url=$(curl --fail --silent --show-error --head --location --retry 3 --output /dev/null --write-out '%{url_effective}' https://github.com/jmylchreest/colophon/releases/latest)
+        [[ "$url" =~ ^https://github\.com/jmylchreest/colophon/releases/tag/(v[0-9]+\.[0-9]+\.[0-9]+)$ ]]
+        echo "tag=${BASH_REMATCH[1]}" >> "$GITHUB_OUTPUT"
+    - uses: jmylchreest/colophon@b58cf99d7c2330eb8d7cbc8c502f56a297aeb319
+      with:
+        version: ${{ steps.colophon.outputs.tag }}
+    - name: Render and verify Pages
+      shell: bash
+      env:
+        ROSEC_DOCS_BASE_URL: https://jmylchreest.github.io/rosec
+      run: |
+        doc/build.sh "$RUNNER_TEMP/rosec-pages"
+        python3 doc/check-links.py "$RUNNER_TEMP/rosec-pages"

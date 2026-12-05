@@ -101,6 +101,17 @@ use crate::types::{
     META_SIDECAR_VERSION, MetaItem, MetaSidecar, VaultData, VaultFile, VaultItemData, WrappingEntry,
 };
 
+/// Capabilities exposed by the built-in local vault.
+pub const LOCAL_CAPABILITIES: &[Capability] = &[
+    Capability::Write,
+    Capability::Ssh,
+    Capability::Fido2,
+    Capability::KeyWrapping,
+    Capability::PasswordChange,
+    Capability::Totp,
+    Capability::MetadataCache,
+];
+
 struct UnlockedState {
     /// The random vault key used to encrypt/decrypt vault data.
     vault_key: Zeroizing<[u8; 32]>,
@@ -625,15 +636,7 @@ impl Provider for LocalVault {
     }
 
     fn capabilities(&self) -> &'static [Capability] {
-        &[
-            Capability::Write,
-            Capability::Ssh,
-            Capability::Fido2,
-            Capability::KeyWrapping,
-            Capability::PasswordChange,
-            Capability::Totp,
-            Capability::MetadataCache,
-        ]
+        LOCAL_CAPABILITIES
     }
 
     fn available_attributes(&self) -> &'static [AttributeDescriptor] {
