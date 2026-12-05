@@ -88,6 +88,17 @@ rosec get ITEM_ID
 
 Replace `ITEM_ID` with an ID from the search results.
 
+### Enroll for PAM login unlock
+
+After registration, while online with offline caching enabled, run:
+
+```sh
+rosec provider proton password add --login-password --label pam
+rosec status
+```
+
+The Linux login password unlocks a fresh local snapshot. Look for `enrolled,remote` beside `proton`. After upgrading from v0.1.0, unlock online once to create a snapshot bound to the current registration. [PAM setup](../../pam/)
+
 ## Provider support
 
 [Declared capabilities and policy options](../../provider-protonpass/).

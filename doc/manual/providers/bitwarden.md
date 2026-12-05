@@ -88,6 +88,11 @@ directly in the provider entry to disable offline vault caching. Bitwarden refre
 tokens and remembered two-factor login each follow their own expiry policy.
 See [provider cache configuration](../../configuration/#providercache--offline-vault-freshness).
 
+To restore this snapshot at password login, enroll while online with
+`rosec provider <id> password add --login-password --label pam`. Use your Bitwarden
+provider ID from `rosec provider list`. After enrollment, `rosec status` shows
+`enrolled,remote`. [PAM setup](../../pam/)
+
 ## Accessing items
 
 All Bitwarden items are available through the standard D-Bus Secret Service API. Use `rosec` to search and retrieve:

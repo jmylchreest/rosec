@@ -18,6 +18,10 @@ The second command should print `true`. The daemon watches the configuration fil
 
 `service.pam_allowed_providers` defaults to `["native-vault", "enrolled"]`. Add `"local"` for local-only providers such as GNOME Keyring. Add `"remote"` to allow unenrolled remote providers to try your Linux password online. Use `[]` to disable PAM auto-unlock. See the [PAM guide](../pam/#choose-which-providers-pam-may-unlock).
 
+To enroll a cached provider, run `rosec provider <id> password add --login-password --label pam` while online. Verify that `rosec status` lists `enrolled` first in its `CLASSES` column. See the [quickstart](../quickstart/) for a native vault or a cached provider.
+
+If a setting fails to parse, Rosec reports its file and field path with a hint. For malformed TOML, it reports the line and column when available. Both formats omit the supplied value.
+
 ## Use two providers
 
 Keep the local vault from the quickstart and add another source. Choose a [provider](../providers/) for its setup instructions, then run `rosec status` to check both IDs. Use each provider's cache settings to choose how long an offline snapshot is usable. The [full example](#full-example) shows global settings alongside individual providers.
@@ -257,6 +261,8 @@ be listed; items are deduplicated across them (see [Deduplication](#deduplicatio
 
 See the [field reference](../config/#providerentry) for names and accepted types.
 
+For a WASM provider that exhausts its memory budget during sync, set `wasm_memory_limit_mib` under its `[[provider]]` entry. The instance setting overrides the plugin policy. If neither sets a limit, the host uses 256 MiB. [Provider memory budgets](../developers/wasm-policy-sidecar/)
+
 ### `[provider.cache]` — Offline vault freshness
 
 `max_age_days` sets how long this provider may restore a vault snapshot offline.
@@ -283,6 +289,8 @@ snapshot, it also deletes the snapshot and revokes the enrolled Linux login
 password. After re-enabling caching, authenticate online to create a fresh
 snapshot and enroll the Linux password again. Refresh tokens and remembered two-factor authentication
 have independent expiration policies.
+
+When upgrading from v0.1.0, a snapshot stored under the old provider-ID filename can remain in `$XDG_DATA_HOME/rosec/cache/<provider-id>.bin` after opting out. The current daemon uses a scoped filename. If you need to erase the legacy copy, first confirm which account and config used that ID.
 
 If a cache revocation encounters an enrollment storage outage during startup,
 rosecd keeps the affected provider unavailable and serves the other vaults.
