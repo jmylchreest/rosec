@@ -93,13 +93,15 @@ default:
 build:
   cargo build --workspace
 
+_native_bins := "rosec rosecd rosec-prompt rosec-pam-unlock"
+
 # Build release binaries (native only)
-build-release:
-  cargo build --release --locked \
-    --bin rosec \
-    --bin rosecd \
-    --bin rosec-prompt \
-    --bin rosec-pam-unlock
+build-release format='human':
+  #!/usr/bin/env bash
+  set -euo pipefail
+  bins=()
+  for name in {{ _native_bins }}; do bins+=(--bin "$name"); done
+  cargo build --release --locked "${bins[@]}" --message-format={{ quote(format) }}
 
 # Build WASM provider plugins (requires wasm32-wasip1 target)
 build-wasm:
@@ -258,9 +260,9 @@ install: build-wasm
   stage=$(mktemp -d)
   trap 'rm -rf -- "$stage"' EXIT
   bash contrib/stage-source-providers.sh "$stage" /usr/local/lib/rosec/providers {{ _wasm_crates }}
-  ROSEC_PACKAGED_PROVIDERS="$stage/manifest.json" just build-release
-  target=$(bash contrib/cargo-target-dir.sh Cargo.toml)
-  sudo make -C contrib/pam install-cli CLI_BUILD_DIR="$target/release" CLI_BUNDLE_DIR="$stage/providers"
+  ROSEC_PACKAGED_PROVIDERS="$stage/manifest.json" just build-release json-render-diagnostics > "$stage/artifacts.jsonl"
+  python3 contrib/stage-source-binaries.py "$stage/bin" {{ _native_bins }} < "$stage/artifacts.jsonl"
+  sudo make -C contrib/pam install-cli CLI_BUILD_DIR="$stage/bin" CLI_BUNDLE_DIR="$stage/providers"
   echo "Installed the native binaries, verified providers and system-bus identity verifier."
   echo "Reload the system bus configuration and systemd units as described in docs/docs/installation.md."
 

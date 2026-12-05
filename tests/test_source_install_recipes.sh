@@ -12,7 +12,7 @@ export CARGO_TARGET_DIR="$fixture/custom target"
 export DESTDIR="$fixture/installed"
 cp "$repo/Justfile" .
 cp -r "$repo/contrib/pam" contrib/
-cp "$repo"/contrib/{stage-source-providers.sh,cargo-target-dir.sh,packaged-providers.py} contrib/
+cp "$repo"/contrib/{stage-source-providers.sh,stage-source-binaries.py,cargo-target-dir.sh,packaged-providers.py} contrib/
 printf '#!/bin/sh\nexec "$@"\n' > tools/sudo
 chmod +x tools/sudo
 export PATH="$fixture/tools:$PATH"
@@ -38,11 +38,18 @@ for crate in "${crates[@]}"; do
     cargo generate-lockfile --manifest-path "$crate/Cargo.toml"
 done
 
+unset CARGO_BUILD_TARGET
 just install
 just build-release
 [[ $("$CARGO_TARGET_DIR/release/rosecd") == false ]]
+# Leave the unpaired executables in release/ and build fresh paired ones under the triple.
+CARGO_BUILD_TARGET=$(rustc -vV | sed -n 's/^host: //p')
+export CARGO_BUILD_TARGET
 just install-bin
-[[ $("$DESTDIR/usr/local/bin/rosecd") == true ]]
+for name in rosec rosecd rosec-prompt rosec-pam-unlock; do
+    cmp "$CARGO_TARGET_DIR/$CARGO_BUILD_TARGET/release/$name" "$DESTDIR/usr/local/bin/$name"
+    [[ $("$DESTDIR/usr/local/bin/$name") == true ]]
+done
 for crate in "${crates[@]}"; do
     wasm="${crate//-/_}.wasm"
     cmp "$CARGO_TARGET_DIR/wasm32-wasip1/release/$wasm" "$DESTDIR/usr/local/lib/rosec/providers/$wasm"
