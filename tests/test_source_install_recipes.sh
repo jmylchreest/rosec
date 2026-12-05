@@ -61,6 +61,7 @@ if [[ $1 == build && " $* " == *" --target wasm32-wasip1 "* ]]; then
     done
 fi
 if [[ -n ${ROSEC_PACKAGED_PROVIDERS:-} && $1 == build ]]; then
+    cp "$ROSEC_PACKAGED_PROVIDERS" "$ROSEC_TEST_WASM_OUTPUT/host-manifest.json"
     env -u ROSEC_PACKAGED_PROVIDERS CARGO_TARGET_DIR="$ROSEC_TEST_SHARED_TARGET" \
         "$ROSEC_TEST_REAL_CARGO" "$@" >/dev/null
 fi
@@ -85,3 +86,15 @@ for crate in "${crates[@]}"; do
     [[ $(cat "$CARGO_TARGET_DIR/wasm32-wasip1/release/$wasm") == shared ]]
     cmp "$ROSEC_TEST_WASM_OUTPUT/$wasm" "$DESTDIR/usr/local/lib/rosec/providers/"*/"$wasm"
 done
+
+# Reconstruct the expected host input from the bytes and paths actually installed.
+generation_dirs=("$DESTDIR/usr/local/lib/rosec/providers/"*/)
+[[ ${#generation_dirs[@]} == 1 ]]
+bundles=()
+for crate in "${crates[@]}"; do
+    wasm="${generation_dirs[0]}${crate//-/_}.wasm"
+    bundles+=(--bundle "$wasm" "$wasm.policy.toml" "${wasm#"$DESTDIR"}")
+done
+cargo run --quiet --locked --target host-tuple --manifest-path "$repo/rosec-tools/Cargo.toml" --no-default-features \
+    --bin rosec-package-wasm -- manifest "${bundles[@]}" > expected.json
+cmp expected.json "$ROSEC_TEST_WASM_OUTPUT/host-manifest.json"

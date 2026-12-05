@@ -3,7 +3,16 @@ type: documentation
 title: "Build from source"
 ---
 
-Building the full project requires Rust 1.96 or newer and the `wasm32-wasip1` target. The standalone Bitwarden PM, Bitwarden SM, GNOME Keyring and KeePassXC providers can also be built with Rust 1.89.
+## Build prerequisites
+
+For a native Linux source installation, start with the following tools on the build machine.
+
+| Build step | What you need |
+| --- | --- |
+| Compile Rosec | Rust 1.96 or newer, Cargo, a Linux C/C++ build toolchain with a linker, CMake, Make, and pkg-config for native dependencies. Cargo uses the workspace lockfile and the lockfiles in the standalone provider crates. On a first build it needs access to their registry and Git dependencies, or a populated Cargo cache. |
+| Compile the five provider modules | The Rust `wasm32-wasip1` standard library. With rustup, add it to the toolchain you will use for the build. |
+| Run the source installer | Git for the checkout, `just`, Bash, standard Linux utilities including `install` and `sha256sum`, Python 3 for Cargo metadata and installation bookkeeping, and `sudo` for the system install step. |
+| Build the optional PAM module | Your distribution’s PAM development headers and library. See [Install PAM support](#install-pam-support). |
 
 ```bash
 git clone https://github.com/jmylchreest/rosec
@@ -13,13 +22,15 @@ rustup target add wasm32-wasip1
 
 ## Build and install
 
-Build and install the native binaries and WASM providers.
+From the repository root, build and install the native binaries and WASM providers together. Cargo builds the packaging tool as part of this recipe.
 
 ```bash
 just install
 ```
 
 Run `just install` as your ordinary user. It builds the project, uses `sudo` to install the four native binaries in `/usr/local/bin` and registers the identity verifier on the system bus. Bundled providers and their policies go into a directory under `/usr/local/lib/rosec/providers` identified by the content of the bundle set. An upgrade installs its complete bundle set before replacing the daemon. Older bundle sets stay available to earlier daemon binaries until `just uninstall`. The host verifies both files against hashes embedded during the same build. The `just install-bin` and `just install-wasm` recipes both run the full install so the daemon and providers stay in sync. Use one native installation method per machine. Distribution packages and source installations register the same D-Bus service.
+
+For the build order, including how the host gets the hashes of the modules it will load, see the [provider packaging build chain](../../developers/packagers/#source-install-build-order).
 
 On a running systemd host, reload the service definitions and D-Bus configuration:
 
@@ -53,13 +64,13 @@ To build selected artifacts yourself, run the corresponding commands from the re
 
 ```bash
 # Native binaries: rosec, rosecd, rosec-prompt, rosec-pam-unlock
-cargo build --release --bin rosec --bin rosecd --bin rosec-prompt --bin rosec-pam-unlock
+cargo build --release --locked --bin rosec --bin rosecd --bin rosec-prompt --bin rosec-pam-unlock
 
 # WASM provider plugins (out-of-workspace crates)
-cargo build --target wasm32-wasip1 --release --manifest-path rosec-bitwarden-pm/Cargo.toml
-cargo build --target wasm32-wasip1 --release --manifest-path rosec-bitwarden-sm/Cargo.toml
-cargo build --target wasm32-wasip1 --release --manifest-path rosec-gnome-keyring/Cargo.toml
-cargo build --target wasm32-wasip1 --release --manifest-path rosec-keepassxc-file/Cargo.toml
+cargo build --locked --target wasm32-wasip1 --release --manifest-path rosec-bitwarden-pm/Cargo.toml
+cargo build --locked --target wasm32-wasip1 --release --manifest-path rosec-bitwarden-sm/Cargo.toml
+cargo build --locked --target wasm32-wasip1 --release --manifest-path rosec-gnome-keyring/Cargo.toml
+cargo build --locked --target wasm32-wasip1 --release --manifest-path rosec-keepassxc-file/Cargo.toml
 cargo build --locked --target wasm32-wasip1 --release --manifest-path rosec-protonpass/Cargo.toml
 ```
 

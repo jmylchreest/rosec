@@ -251,8 +251,7 @@ vulnerability window for too little gain.
   `allowed_hosts: Option<Vec<String>>` and
   `additional_hosts: Vec<String>` fields.
 - In-tree provider crates ship `*.wasm.policy.toml` files.
-- `rosec-tools/` — the `rosec-package-wasm` binary (keygen, sign,
-  verify); shares `PluginBundle` and the policy schema validator with
+- `rosec-tools/` — the `rosec-package-wasm` binary provides `keygen`, `sign`, `verify`, and `manifest`. Signing and verification share `PluginBundle` and the policy schema validator with
   the daemon's discovery path.
 - `rosec/src/provider/validate.rs` — `rosec provider validate`, the
   user-side audit/dry-run command.

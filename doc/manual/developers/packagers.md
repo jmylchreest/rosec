@@ -60,6 +60,30 @@ The manifest describes the final bytes after any packaging transformations. A pr
 
 Provider licenses can differ from the host's. For Proton Pass, the release workflow uses `contrib/package-protonpass.py` to prepare notices and corresponding source for binary distribution and checks that the source rebuilds offline. [Release workflow](https://github.com/jmylchreest/rosec/blob/main/.github/workflows/release.yml)
 
+## Source install build order
+
+`just install` builds the packaging executable for the machine running Cargo and the providers for `wasm32-wasip1`. The native daemon build consumes the output of both.
+
+```mermaid
+flowchart TD
+    accTitle: Dependencies of a Rosec source installation
+    guests["Five guest crates and their lockfiles"] --> wasm["Release WASM modules"]
+    wasm --> bundles["Staged modules and policy sidecars"]
+    policies["Policies from the same checkout"] --> bundles
+    tool["Native rosec-package-wasm, manifest only"] --> manifest["Trust manifest with final install paths"]
+    bundles --> manifest
+    manifest --> host["Native Cargo build embeds hashes"]
+    host --> stage["Stage the four executables reported by Cargo"]
+    bundles --> install["Install matching providers, binaries and activation files"]
+    stage --> install
+```
+
+1. The recipe builds the five providers into a temporary Cargo target directory and copies each finished module beside its policy. Apply any stripping or optimization before hashing.
+2. Cargo builds `rosec-package-wasm` for `host-tuple` with `--no-default-features`. This build provides `manifest` using Rust hashing and JSON dependencies. The default `signing` feature adds `rosec-wasm`, Minisign, and password prompting for the [signing commands](../wasm-provider-guide/signing/).
+3. The source installer hashes an initial manifest to name the provider directory under `/usr/local/lib/rosec/providers/`. It then generates the manifest again with that directory in every install path. A distro with fixed paths can generate the manifest once, as in the example above.
+4. The recipe sets `ROSEC_PACKAGED_PROVIDERS` to the final JSON file for the native build. The `rosec-wasm` build script embeds those paths and hashes in the host. Cargo reports the exact native executable paths, which the installer uses to stage the four binaries.
+5. The privileged step installs the matching provider set, binaries, and identity-verifier activation files. At load time the host checks the installed path and both file hashes. If you change a module, policy, or install path, regenerate the manifest and rebuild the host.
+
 ## Trying the finished package
 
 A clean install catches the issues that a build tree can hide. Once the desktop session starts, `rosec provider kinds` should show the provider kinds you shipped, and the journal should identify the expected trust source. A disposable vault lets you try both PAM login unlock and password-change sync using the package's actual paths. If you ship UHID, start the packaged broker and daemon together and check that the per-user authenticator appears.
