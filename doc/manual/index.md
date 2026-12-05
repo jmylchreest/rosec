@@ -9,9 +9,9 @@ Rosec brings your local vault and password managers into the Linux desktop. Appl
 
 - **[Install Rosec](installation/)** and enable it for your desktop session.
 - **[Try the quickstart](quickstart/)** to save a sample password and read it back with `secret-tool`.
-- **[Compare providers](providers/capabilities/)** if you already have a Bitwarden account, a KeePassXC database, or another supported store.
+- **[Compare providers](providers/)** if you already have a Bitwarden account, a KeePassXC database, or another supported store.
 
-More chapters cover the [CLI](cli/), [configuration](configuration/), [plugin development](developers/wasm-provider-guide/), [packaging](developers/packagers/), and [troubleshooting](troubleshooting/). See the [reference index](reference/generated/) for generated declarations.
+More chapters cover the [CLI](cli/), [configuration](configuration/), [contributing to Rosec](developers/contributing/), [packaging](developers/packagers/), and [troubleshooting](troubleshooting/). Look up commands, settings, and plugin contracts in the [reference](reference/generated/).
 
 ## Why rosec
 

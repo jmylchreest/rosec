@@ -1,0 +1,29 @@
+{
+  "kind": "bitwarden-sm",
+  "name": "Bitwarden Secrets Manager",
+  "description": "Bitwarden Secrets Manager machine account access token provider",
+  "default_allowed_hosts": [
+    "*.bitwarden.com",
+    "*.bitwarden.eu"
+  ],
+  "required_options": [
+    {
+      "key": "organization_id",
+      "description": "Bitwarden organisation UUID (restricts which secrets are fetched)",
+      "kind": "text"
+    }
+  ],
+  "optional_options": [
+    {
+      "key": "region",
+      "description": "Cloud region: 'us' or 'eu' (default: us)",
+      "kind": "text"
+    },
+    {
+      "key": "server_url",
+      "description": "Self-hosted base URL, e.g. https://vault.example.com",
+      "kind": "text"
+    }
+  ],
+  "id_derivation_key": "organization_id"
+}

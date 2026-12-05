@@ -208,8 +208,21 @@ pub fn generate(root: &Path, pages: &mut Pages) -> Result<()> {
             &fs::read_to_string(root.join(path)).with_context(|| path)?,
             None,
         )?);
+        if slug == "policy" {
+            body.push_str(&declarations(
+                &fs::read_to_string(root.join("rosec-core/src/provider_options.rs"))?,
+                None,
+            )?);
+        }
         if slug == "config" {
+            let sample: rosec_core::config::Config = toml::from_str("")?;
             let shared = fs::read_to_string(root.join("rosec-core/src/lib.rs"))?;
+            body.push_str("## Settings available through the CLI\n\nUse `rosec config get KEY` to inspect a setting and `rosec config set KEY VALUE` to edit it.\n\n| Key | Default (CLI) | Meaning |\n| --- | --- | --- |\n");
+            for (key, meaning) in rosec_core::config_keys::CONFIG_KEYS {
+                let default = rosec_core::config_keys::config_get_value(&sample, key)?;
+                body.push_str(&format!("| `{key}` | `{default}` | {} |\n", prose(meaning)));
+            }
+            body.push('\n');
             body.push_str(&declarations(
                 &shared,
                 Some(&[
@@ -223,7 +236,6 @@ pub fn generate(root: &Path, pages: &mut Pages) -> Result<()> {
                 ]),
             )?);
             body.push_str("## Configuration includes\n\nUse the top-level `include = [\"file.toml\"]` directive to load configuration fragments before the current file. Relative paths start at the directory of the including file.\n\n");
-            let sample: rosec_core::config::Config = toml::from_str("")?;
             body.push_str(&format!("## Empty configuration\n\nRosec serializes an empty configuration as follows.\n\n```toml\n{}\n```\n",toml::to_string_pretty(&sample)?));
         }
         pages.insert(format!("{slug}.md"), body);

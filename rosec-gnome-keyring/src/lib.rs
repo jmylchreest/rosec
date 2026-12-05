@@ -200,26 +200,9 @@ fn to_wasm_item(
 // Export the Extism ABI only on WASM; native unit tests have no Extism host.
 #[cfg_attr(target_family = "wasm", plugin_fn)]
 pub fn plugin_manifest(_: ()) -> FnResult<Json<PluginManifest>> {
-    Ok(Json(PluginManifest {
-        kind: "gnome-keyring".into(),
-        name: "GNOME Keyring".into(),
-        description: "Read-only access to GNOME Keyring files (~/.local/share/keyrings)".into(),
-        default_allowed_hosts: vec![],
-        required_options: vec![],
-        optional_options: vec![
-            PluginOptionDescriptor {
-                key: "keyring_dir".into(),
-                description: "Path to keyring directory (default: ~/.local/share/keyrings)".into(),
-                kind: "text".into(),
-            },
-            PluginOptionDescriptor {
-                key: "keyrings".into(),
-                description: "Comma-separated list of keyring names to load (default: all)".into(),
-                kind: "text".into(),
-            },
-        ],
-        id_derivation_key: None,
-    }))
+    Ok(Json(serde_json::from_str(include_str!(
+        "../manifest.json"
+    ))?))
 }
 
 // ── init ──────────────────────────────────────────────────────────────────────

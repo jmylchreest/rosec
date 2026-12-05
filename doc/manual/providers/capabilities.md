@@ -1,6 +1,6 @@
 ---
 type: documentation
-title: "Provider Capabilities"
+title: "Provider setup guides"
 ---
 
 

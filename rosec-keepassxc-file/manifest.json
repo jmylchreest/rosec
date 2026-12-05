@@ -1,0 +1,24 @@
+{
+  "kind": "keepassxc-file",
+  "name": "KeePassXC (file)",
+  "description": "Read a KeePassXC .kdbx database file directly (KDBX 4.x)",
+  "version": null,
+  "default_allowed_hosts": [],
+  "required_options": [
+    {
+      "key": "path",
+      "description": "Path to the .kdbx database file",
+      "kind": "text"
+    }
+  ],
+  "optional_options": [
+    {
+      "key": "key_file",
+      "description": "Path to a .key/.keyx key file (second factor)",
+      "kind": "text"
+    }
+  ],
+  "id_derivation_key": "path",
+  "experimental": true,
+  "experimental_features": []
+}
