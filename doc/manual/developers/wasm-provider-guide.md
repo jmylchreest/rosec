@@ -13,16 +13,16 @@ The contract below is what `rosec-wasm` (the host) expects of your `*.wasm` gues
 
 ## Architecture overview
 
+```mermaid
+sequenceDiagram
+    accTitle: WASM provider call
+    participant Host as rosec-wasm host
+    participant Guest as WASM guest
+    Host->>Guest: Call a guest export with JSON
+    Guest-->>Host: Return JSON or an error
 ```
-rosec-wasm (host)                     your-plugin.wasm (guest)
- WasmProvider                          #[plugin_fn] exports
-  |                                      |
-  |-- Plugin::call("func", json) ------->|  guest function runs
-  |<-- json bytes / error ---------------|
-  |                                      |
-  |  readiness probes (native HTTP/TCP)  |  (not involved)
-  |  plugin recreation after traps       |  (not involved)
-```
+
+Readiness probes and plugin recreation after traps run in the host.
 
 The host manages the Extism `Plugin` instance.  Guest functions receive JSON
 input and return JSON output through Extism byte buffers.  The guest runs on

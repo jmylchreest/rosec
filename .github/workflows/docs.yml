@@ -4,6 +4,8 @@ on:
   push:
     branches:
       - main
+    tags:
+      - 'v*'
     paths:
       - 'doc/**'
       - '.github/actions/build-manual/**'
@@ -41,7 +43,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ inputs.ref || github.sha }}
+          ref: ${{ inputs.ref || (github.ref_type == 'tag' && 'main') || github.sha }}
+          fetch-depth: 0
       - uses: ./.github/actions/build-manual
 
       - name: Upload artifact
