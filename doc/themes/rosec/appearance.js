@@ -7,7 +7,6 @@
   const actor = control.querySelector(".rolling-icon");
   const glyph = actor.querySelector("svg");
   const sunMark = actor.querySelector(".sun-mark");
-  const step = parseFloat(getComputedStyle(control).getPropertyValue("--step"));
   const storageKey = document.documentElement.dataset.appearanceKey;
   const shape = actor.querySelector(".shape");
   const bite = actor.querySelector(".bite");
@@ -36,7 +35,7 @@
       ) +
       ")";
     actor.style.transform =
-      "translateX(" + p * step + "px) rotate(" + p * 180 + "deg)";
+      `translateX(calc(${p} * var(--step))) rotate(${p * 180}deg)`;
     // At the middle stop the rolling disc has turned half a turn.
     bite.setAttribute("cx", 12 - 5.6 * moon);
     bite.setAttribute("cy", 12 + 4.2 * moon);

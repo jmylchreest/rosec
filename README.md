@@ -136,14 +136,3 @@ Active development. The `local`, `bitwarden-pm`, `bitwarden-sm`, and `gnome-keyr
 ## Licence
 
 The host is [MIT](LICENSE). The Proton Pass WASM provider is [GPL-3.0-or-later](rosec-protonpass/LICENSE), with its own [provenance and distribution notices](rosec-protonpass/UPSTREAM.txt).
-
-### Regenerating the manual reference
-
-Run `./doc/preview.sh` with the latest stable Colophon release on your PATH to preview the manual locally. GitHub Pages builds the same site with `doc/build.sh` after documentation inputs change on main. The authored guides live in `doc/manual/` and the theme in `doc/themes/rosec/`.
-
-The build generates reference pages from the shared CLI definitions, configuration and protocol types, bundled provider declarations and shipped service files. It stages these pages alongside the guides in a temporary Git edition so each build describes its own checkout. To inspect the generated Markdown separately:
-
-```sh
-cargo run --locked -p rosec-gendoc -- --pretty-links --out target/manual-reference
-cargo run --locked -p rosec-gendoc -- --pretty-links --out target/manual-reference --check
-```
