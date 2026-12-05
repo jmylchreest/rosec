@@ -41,6 +41,7 @@ You should see `rosec-demo-value`. This read goes through the desktop Secret Ser
 
 ## What's next
 
+- [Configure Rosec](../configuration/) to change locking behavior or add another provider.
 - [List SSH keys through the agent](../ssh-agent/).
 - [Read one-time codes from the CLI or FUSE](../totp/).
-- [Connect another provider](../providers/capabilities/) or [set up login unlock](../pam/).
+- [Connect another provider](../providers/) or [set up login unlock](../pam/).

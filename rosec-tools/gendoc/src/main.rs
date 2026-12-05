@@ -8,6 +8,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod completions;
 mod providers;
 mod schema;
 
@@ -20,6 +21,12 @@ struct Args {
     /// Link between sibling pages by their rendered directory URLs (Colophon).
     #[arg(long)]
     pretty_links: bool,
+    /// Include an additional directory containing a WASM policy and capability metadata. Repeat for multiple providers.
+    #[arg(long)]
+    provider_dir: Vec<PathBuf>,
+    /// Refresh generated Bash and Zsh completion lists alongside the reference.
+    #[arg(long)]
+    completions: bool,
     /// Directory reserved for generated Markdown.
     #[arg(long)]
     out: PathBuf,
@@ -139,7 +146,7 @@ fn shipped_files(root: &Path, dir: &Path, files: &mut BTreeMap<String, String>) 
     Ok(())
 }
 
-fn generate(root: &Path, pretty_links: bool) -> Result<Pages> {
+fn generate(root: &Path, pretty_links: bool, external: &[PathBuf]) -> Result<Pages> {
     let mut pages = Pages::new();
     let mut cli = page("Command reference");
     let mut app = cli_compat::command();
@@ -159,7 +166,7 @@ fn generate(root: &Path, pretty_links: bool) -> Result<Pages> {
         inventory.push_str(&format!("| `{path}` | {} |\n", prose(&description)));
     }
     pages.insert("shipped-files.md".into(), inventory);
-    providers::generate(root, &mut pages, pretty_links)?;
+    providers::generate(root, &mut pages, pretty_links, external)?;
     schema::generate(root, &mut pages)?;
     Ok(pages)
 }
@@ -229,7 +236,10 @@ fn main() -> Result<()> {
         .ancestors()
         .find(|p| p.join("rosec-tools/gendoc/Cargo.toml").is_file())
         .context("run inside the Rosec checkout")?;
-    let pages = generate(root, args.pretty_links)?;
+    let pages = generate(root, args.pretty_links, &args.provider_dir)?;
+    if args.completions {
+        completions::sync(root, args.check)?;
+    }
     sync(&args.out, &pages, args.check)?;
     println!(
         "{} reference pages {}",
@@ -246,7 +256,21 @@ mod tests {
     #[test]
     fn reference_documents_runtime_syntax() -> Result<()> {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let pages = generate(&root, true)?;
+        let pages = generate(&root, true, &[])?;
+        completions::sync(&root, true)?;
+        let guide = fs::read_to_string(root.join("doc/manual/configuration.md"))?;
+        let (_, example) = guide
+            .split_once("## Full example")
+            .context("missing full example")?;
+        let (_, toml) = example
+            .split_once("```toml\n")
+            .context("missing example fence")?;
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("config.toml");
+        fs::write(&path, toml.split_once("```").context("unclosed example")?.0)?;
+        let loaded = rosec_core::config_load::load(&path)?;
+        assert!(loaded.config.provider.len() >= 2);
+        assert!(loaded.config.autolock.on_logout);
         let commands = &pages["commands.md"];
         assert!(commands.contains("Deprecated; use: rosec provider &lt;id&gt; password add"));
         assert!(commands.contains("`-c`, `--config <CONFIG>`"));
@@ -255,6 +279,10 @@ mod tests {
         assert!(config.contains("## AutoLockPolicy"));
         assert!(config.contains("## WasmTrustedKey"));
         assert!(config.contains("| `bundled`"));
+        assert!(config.contains("| `autolock.on_session_lock` | `false`"));
+        assert!(
+            pages["provider-gnome-keyring.md"].contains("Comma-separated list of keyring names")
+        );
         let protocol = &pages["protocol.md"];
         let lock = protocol
             .split("## LockResponse\n")
@@ -294,6 +322,7 @@ mod tests {
         ] {
             fs::write(root.join(path), "")?;
         }
+        fs::write(root.join("rosec-core/src/provider_options.rs"), "")?;
         fs::create_dir(root.join("contrib"))?;
         fs::create_dir_all(root.join("rosec/src/enable/templates"))?;
         fs::write(root.join("contrib/test.rules"), "# Device rule")?;
@@ -301,7 +330,7 @@ mod tests {
             root.join("rosec/src/enable/templates/test.service"),
             "[Unit]\nDescription=Test service",
         )?;
-        let pages = generate(root, false)?;
+        let pages = generate(root, false, &[])?;
         assert!(pages["shipped-files.md"].contains("contrib/test.rules"));
         assert!(pages["shipped-files.md"].contains("Test service"));
         let out = root.join("docs");
@@ -311,7 +340,9 @@ mod tests {
             &policy,
             "name='New provider'\nkind='new'\n[options]\nrequired=['client_id']",
         )?;
-        let mut pages = generate(root, false)?;
+        let external = tempfile::tempdir()?;
+        fs::rename(&plugin, external.path().join("guest"))?;
+        let mut pages = generate(root, false, &[external.path().join("guest")])?;
         assert!(pages["provider-new.md"].contains("client_id"));
         assert!(sync(&out, &pages, true).is_err());
         sync(&out, &pages, false)?;

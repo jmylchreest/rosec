@@ -262,31 +262,7 @@ fn urls_from_options(options: &HashMap<String, serde_json::Value>) -> SmUrls {
 // Export the Extism ABI only on WASM; native unit tests have no Extism host.
 #[cfg_attr(target_family = "wasm", plugin_fn)]
 pub fn plugin_manifest(_: ()) -> FnResult<Json<PluginManifest>> {
-    Ok(Json(PluginManifest {
-        kind: "bitwarden-sm".to_string(),
-        name: "Bitwarden Secrets Manager".to_string(),
-        description: "Bitwarden Secrets Manager machine account access token provider".to_string(),
-        default_allowed_hosts: vec!["*.bitwarden.com".to_string(), "*.bitwarden.eu".to_string()],
-        required_options: vec![PluginOptionDescriptor {
-            key: "organization_id".to_string(),
-            description: "Bitwarden organisation UUID (restricts which secrets are fetched)"
-                .to_string(),
-            kind: "text".to_string(),
-        }],
-        optional_options: vec![
-            PluginOptionDescriptor {
-                key: "region".to_string(),
-                description: "Cloud region: 'us' or 'eu' (default: us)".to_string(),
-                kind: "text".to_string(),
-            },
-            PluginOptionDescriptor {
-                key: "server_url".to_string(),
-                description: "Self-hosted base URL, e.g. https://vault.example.com".to_string(),
-                kind: "text".to_string(),
-            },
-        ],
-        id_derivation_key: Some("organization_id".to_string()),
-    }))
+    Ok(Json(serde_json::from_str(include_str!("../manifest.json"))?))
 }
 
 /// Initialise the plugin with provider configuration.

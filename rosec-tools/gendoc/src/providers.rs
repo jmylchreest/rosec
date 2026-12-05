@@ -1,6 +1,10 @@
 use super::{Pages, page, prose};
 use anyhow::{Context, Result, ensure};
-use std::{collections::BTreeMap, fs, path::Path};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+};
 
 fn normalize(name: &str) -> String {
     name.replace('_', "").to_ascii_lowercase()
@@ -26,7 +30,12 @@ fn codes(items: &[String]) -> String {
         .join(", ")
 }
 
-pub fn generate(root: &Path, pages: &mut Pages, pretty_links: bool) -> Result<()> {
+pub fn generate(
+    root: &Path,
+    pages: &mut Pages,
+    pretty_links: bool,
+    external: &[PathBuf],
+) -> Result<()> {
     let ast = syn::parse_file(&fs::read_to_string(root.join("rosec-core/src/lib.rs"))?)?;
     let enumeration = ast
         .items
@@ -60,22 +69,31 @@ pub fn generate(root: &Path, pages: &mut Pages, pretty_links: bool) -> Result<()
         "local".to_owned(),
         ("Local vault".to_owned(), local, Vec::new(), String::new()),
     );
+    let mut directories = external.to_vec();
     for entry in fs::read_dir(root)? {
         let entry = entry?;
-        if !entry.file_type()?.is_dir()
-            || !entry.file_name().to_string_lossy().starts_with("rosec-")
+        if entry.file_type()?.is_dir()
+            && (entry.file_name().to_string_lossy().starts_with("rosec-")
+                || entry.path().join("capabilities.json").is_file())
         {
-            continue;
+            directories.push(entry.path());
         }
-        let dir = entry.path();
+    }
+    for dir in directories {
         let mut policies = fs::read_dir(&dir)?.collect::<std::io::Result<Vec<_>>>()?;
         policies.retain(|f| {
             f.file_name()
                 .to_string_lossy()
                 .ends_with(".wasm.policy.toml")
         });
+        if policies.is_empty()
+            && !dir.join("capabilities.json").exists()
+            && !external.contains(&dir)
+        {
+            continue;
+        }
         ensure!(
-            !dir.join("capabilities.json").exists() || policies.len() == 1,
+            policies.len() == 1,
             "expected one provider policy in {}",
             dir.display()
         );
@@ -104,27 +122,56 @@ pub fn generate(root: &Path, pages: &mut Pages, pretty_links: bool) -> Result<()
                 vec![]
             };
             let mut options = String::new();
-            if let Some(table) = data.get("options").and_then(|v| v.as_table()) {
-                if let Some(defaults) = table.get("defaults").and_then(|v| v.as_table()) {
-                    for (key, value) in defaults {
-                        let value = value.as_str().context("expected string option default")?;
-                        options.push_str(&format!("- Default for `{key}` is `{value}`.\n"));
-                    }
-                }
-                for (label, values) in table {
-                    if let Some(values) = values.as_array() {
-                        let values = values
-                            .iter()
-                            .map(|v| {
-                                v.as_str()
-                                    .map(str::to_owned)
-                                    .context("expected option name")
-                            })
-                            .collect::<Result<Vec<_>>>()?;
-                        if !values.is_empty() {
-                            options.push_str(&format!("- {}: {}\n", prose(label), codes(&values)));
+            if let Some(value) = data.get("options") {
+                let policy: rosec_core::provider_options::OptionsPolicy =
+                    value.clone().try_into()?;
+                let mut descriptions = BTreeMap::new();
+                let manifest_path = dir.join("manifest.json");
+                if manifest_path.is_file() {
+                    let manifest: serde_json::Value =
+                        serde_json::from_slice(&fs::read(manifest_path)?)?;
+                    ensure!(
+                        manifest["kind"].as_str() == Some(kind),
+                        "guest manifest kind differs from policy"
+                    );
+                    for group in ["required_options", "optional_options"] {
+                        for option in manifest[group]
+                            .as_array()
+                            .context("expected manifest option descriptors")?
+                        {
+                            descriptions.insert(
+                                option["key"]
+                                    .as_str()
+                                    .context("missing descriptor key")?
+                                    .to_owned(),
+                                prose(
+                                    option["description"]
+                                        .as_str()
+                                        .context("missing descriptor description")?,
+                                ),
+                            );
                         }
                     }
+                }
+                if !policy.required.is_empty() || !policy.optional.is_empty() {
+                    options.push_str("| Option | Required | Policy default | Meaning |\n| --- | --- | --- | --- |\n");
+                }
+                for (keys, required) in [(&policy.required, "Yes"), (&policy.optional, "No")] {
+                    for key in keys {
+                        let default = policy
+                            .defaults
+                            .get(key)
+                            .map(|s| format!("`{}`", prose(s)))
+                            .unwrap_or_else(|| "—".into());
+                        let meaning = descriptions.get(key).map(String::as_str).unwrap_or("—");
+                        options.push_str(&format!(
+                            "| `{}` | {required} | {default} | {meaning} |\n",
+                            prose(key)
+                        ));
+                    }
+                }
+                if options.is_empty() {
+                    options.push_str("This policy declares no provider-specific options.\n");
                 }
             }
             ensure!(
@@ -137,7 +184,7 @@ pub fn generate(root: &Path, pages: &mut Pages, pretty_links: bool) -> Result<()
     }
     let mut index = page("Provider capabilities");
     index.push_str(
-        "| Provider | Declared capabilities | With scoped cache |\n| --- | --- | --- |\n",
+        "| Provider | Declared capabilities | With scoped cache | Setup |\n| --- | --- | --- | --- |\n",
     );
     for (kind, (name, mut caps, mut extra, options)) in entries {
         caps.sort();
@@ -153,11 +200,28 @@ pub fn generate(root: &Path, pages: &mut Pages, pretty_links: bool) -> Result<()
         } else {
             format!("./provider-{kind}.md")
         };
+        let mut detail = page(&name);
+        let guide = if kind == "bitwarden-pm" {
+            "bitwarden"
+        } else {
+            &kind
+        };
+        let setup = if pretty_links
+            && root
+                .join("doc/manual/providers")
+                .join(format!("{guide}.md"))
+                .is_file()
+        {
+            let setup = format!("[Set up {}](../providers/{guide}/)", prose(&name));
+            detail.push_str(&format!("{setup}\n\n"));
+            setup
+        } else {
+            String::new()
+        };
         index.push_str(&format!(
-            "| [{}]({link}) | {caps} | {extra} |\n",
+            "| [{}]({link}) | {caps} | {extra} | {setup} |\n",
             prose(&name)
         ));
-        let mut detail = page(&name);
         detail.push_str(&format!(
             "Provider kind: `{kind}`\n\nDeclared capabilities: {caps}.\n\n"
         ));

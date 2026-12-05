@@ -54,3 +54,9 @@ input and return JSON output through Extism byte buffers.  The guest runs on
       and every path you touch (see [Packaging](signing/#packaging-signing-and-distribution))
 - [ ] Bundle signed with `rosec-package-wasm sign` and checked with
       `rosec provider validate --wasm` before distribution
+
+## Publish the provider reference
+
+Keep `capabilities.json` beside the guest's `*.wasm.policy.toml`. Use the same capability list in the guest's metadata response. Declare required and optional configuration keys and their defaults in the policy. A guest can embed its discovery response from `manifest.json`. The generator uses its option descriptions alongside the policy defaults. The reference build reads those files and links to a setup guide at `doc/manual/providers/<kind>.md` when one exists.
+
+To include an independently developed provider in a local reference build, run `cargo run --locked -p rosec-gendoc -- --provider-dir /path/to/provider --out /tmp/rosec-reference` from the Rosec checkout. Supply one directory per guest. Generation only reads the declarations.

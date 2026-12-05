@@ -1,12 +1,42 @@
 ---
 type: documentation
-title: "rosec \u2014 Configuration Reference"
+title: "Configure Rosec"
 ---
 
-[Configuration fields](../config/)
+After the quickstart, use `rosec config show --show-defaults` to see the configuration Rosec will load. Run `rosec config show` to inspect the main file before editing it.
+
+## Lock when you leave your desktop
+
+```sh
+rosec config set autolock.on_session_lock true
+rosec config get autolock.on_session_lock
+```
+
+The second command should print `true`. The daemon watches the configuration file. Set `autolock.idle_timeout_minutes` for an inactivity limit. An individual provider can override these defaults.
+
+## Use two providers
+
+Keep the local vault from the quickstart and add another source. Choose a [provider](../providers/) for its setup instructions, then run `rosec status` to check both IDs. Use each provider's cache settings to choose how long an offline snapshot is usable. The [full example](#full-example) shows global settings alongside individual providers.
+
+For exact names and defaults, see the [configuration fields and CLI-editable keys](../config/).
 
 
 Config file: `$XDG_CONFIG_HOME/rosec/config.toml` (default: `~/.config/rosec/config.toml`)
+
+## Editing from the CLI
+
+Read or change individual settings without opening the file — the daemon
+hot-reloads on `set`:
+
+```bash
+rosec config show --show-defaults                 # print the merged config
+rosec config get autolock.idle_timeout_minutes    # read one dotted key
+rosec config set service.refresh_interval_secs 120
+```
+
+See the [configuration reference](../config/) for serialized fields and CLI-editable keys.
+
+---
 
 ## Include user configuration fragments
 
@@ -74,36 +104,11 @@ needs to sign its rebuilt WASM together with the policy sidecar and install the
 complete bundle. Includes do not sign providers or change provider search paths.
 See [Packaging, signing, and distribution](../developers/wasm-provider-guide/signing/).
 
-## Editing from the CLI
-
-Read or change individual settings without opening the file — the daemon
-hot-reloads on `set`:
-
-```bash
-rosec config show --show-defaults                 # print the merged config
-rosec config get autolock.idle_timeout_minutes    # read one dotted key
-rosec config set service.refresh_interval_secs 120
-```
-
-The reference below documents every key.
-
----
-
 ## `[service]`
 
 Controls vault caching and deduplication behaviour.
 
-| Key | Type | Default | Description |
-|-----|------|---------|-------------|
-| `dedup_strategy` | string | `"newest"` | How to resolve duplicate items across providers. See [Deduplication](#deduplication). |
-| `dedup_time_fallback` | string | `"created"` | Timestamp field used when `dedup_strategy = "newest"`. `"created"` or `"none"`. |
-| `refresh_interval_secs` | integer | `60` | Seconds between periodic sync attempts for unlocked providers with the Sync capability. Values below five, including zero, use a five-second interval. |
-| `ssh_fuse` | bool | `true` | Mount the SSH FUSE filesystem at `$XDG_RUNTIME_DIR/rosec/ssh/`. Set to `false` to disable. See [ssh-agent.md](../ssh-agent/). |
-| `totp_fuse` | bool | `true` | Mount the TOTP FUSE filesystem at `$XDG_RUNTIME_DIR/rosec/totp/`. Set to `false` to disable. |
-| `fido2` | bool | `false` | Serve stored passkeys to browsers as a virtual security key. Requires the `rosec-uhid` broker; off by default. See [FIDO2 passkeys](../fido2-passkeys/). |
-| `wasm_prefer` | string | `"user"` | Which copy wins when a WASM provider kind exists in both the system and user provider directories: `"user"`, `"system"`, or `"newest"`. |
-| `wasm_verify` | string | `"required"` | Provider authenticity verification: `"required"` (signature or embedded package hashes) or `"disabled"` (local plugin development only). |
-| `wasm_trusted_key` | array of tables | `[]` | Additional trust anchors for WASM plugin signatures. See [Trusted plugin signing keys](#trusted-plugin-signing-keys). |
+See the [field reference](../config/#serviceconfig) for names and accepted types.
 
 Inventory metadata refreshes when confirmed changes are published. A separate
 60-second reconciliation discovers missed notifications and changes from providers
@@ -150,12 +155,7 @@ defaults** — individual providers can override any field via
 The defaults mirror KWallet/GNOME Keyring behaviour: providers stay unlocked for
 the session duration and lock only on logout.
 
-| Key | Type | Default | Description |
-|-----|------|---------|-------------|
-| `on_logout` | bool | `true` | Lock when the user session ends (logind `SessionRemoved`). |
-| `on_session_lock` | bool | `false` | Lock when the screen is locked (logind `Lock` signal). |
-| `idle_timeout_minutes` | integer or omitted | _(none)_ | Lock after this many minutes of D-Bus inactivity. Omit or set to `0` to disable. |
-| `max_unlocked_minutes` | integer or omitted | _(none)_ | Hard upper limit on how long a provider stays unlocked. Omit or set to `0` to disable. |
+See the [configuration reference](../config/#autolockpolicy) for fields.
 
 > **Note:** `PrepareForSleep` (suspend/hibernate) always locks all providers
 > regardless of config — this is not configurable.
@@ -166,10 +166,7 @@ the session duration and lock only on logout.
 
 Controls the unlock prompt shown when a secret is requested and the vault is locked.
 
-| Key | Type | Default | Description |
-|-----|------|---------|-------------|
-| `backend` | string | `"builtin"` | `"builtin"` uses the bundled `rosec-prompt` GUI. Any other value is treated as a path to an external prompter binary. |
-| `args` | array of strings | `[]` | Arguments passed to an external prompter. Supports template placeholders. |
+See the [field reference](../config/#promptconfig) for names and accepted types.
 
 ### External prompter
 
@@ -254,19 +251,7 @@ control_radius = 6
 Each `[[provider]]` section registers one secrets source. Multiple providers can
 be listed; items are deduplicated across them (see [Deduplication](#deduplication)).
 
-| Key | Type | Required | Description |
-|-----|------|----------|-------------|
-| `id` | string | yes | Unique identifier for this provider. Used in D-Bus paths and CLI commands. |
-| `kind` | string | yes | Provider type. Use a kind reported by `rosec provider kinds`. See the [provider catalog](../providers/). |
-| `path` | string | sometimes | Path to the on-disk file backing this provider. Required for `local` (vault file) and `keepassxc-file` (kdbx file). `~/` is expanded to `$HOME`. |
-| `collection` | string | no | Stamp a `collection` attribute onto every item from this provider. Useful for grouping in multi-provider setups. |
-| `return_attr` | array of strings | no | Ordered list of glob patterns selecting which sensitive attribute to return via `GetSecret`. First match wins. Default: `["password", "number", "private_key", "notes"]`. |
-| `match_attr` | array of strings | no | Glob patterns controlling which attributes participate in `SearchItems` filtering. Reserved for future use. |
-| `tls_mode` | string | no | TLS certificate verification for plugin HTTP requests. `"bundled"` (default): Mozilla root certs only. `"system"`: use the OS trust store (for self-signed / private CA certs). |
-| `tls_mode_probe` | string | no | TLS certificate verification for readiness probes. Inherits from `tls_mode` if not set. `"disabled"`: skip TLS verification. `"system"`: OS trust store. `"bundled"`: Mozilla root certs. |
-| `offline_cache` | bool | no | Enable encrypted offline cache export/restore for providers that declare the `OfflineCache` capability. Default: `true`, except for `bitwarden-sm` where it is `false`. |
-| `wasm_memory_limit_mib` | integer | no | WASM linear-memory budget for this provider instance in whole MiB. Overrides the packaged policy. The fallback is 256 MiB. Set this under `[[provider]]`. |
-| `unlock_timeout_secs` | integer | no | Maximum seconds to wait for this provider's unlock (readiness probes + authentication) during the parallel multi-provider unlock flow. If exceeded, the attempt is cancelled without blocking other providers. Default: `30`. |
+See the [field reference](../config/#providerentry) for names and accepted types.
 
 ### `[provider.cache]` — Offline vault freshness
 
@@ -317,12 +302,7 @@ specified inherit from the global `[autolock]` section. This lets you, for
 example, keep a work provider locked more aggressively while leaving your
 personal provider unlocked for the session.
 
-| Key | Type | Default | Description |
-|-----|------|---------|-------------|
-| `on_logout` | bool | _(inherit)_ | Override the global `on_logout` for this provider. |
-| `on_session_lock` | bool | _(inherit)_ | Override the global `on_session_lock` for this provider. |
-| `idle_timeout_minutes` | integer | _(inherit)_ | Override the global idle timeout. `0` explicitly disables. |
-| `max_unlocked_minutes` | integer | _(inherit)_ | Override the global max-unlocked timeout. `0` explicitly disables. |
+See the [field reference](../config/#autolockoverride) for names and accepted types.
 
 Example:
 
@@ -345,41 +325,23 @@ Set `path` directly in the `[[provider]]` table when writing a local vault confi
 
 ### `[provider.options]` — Bitwarden Personal Vault (`kind = "bitwarden-pm"`)
 
-| Key | Required | Description |
-|-----|----------|-------------|
-| `email` | yes | Bitwarden account email address. |
-| `base_url` | no | Server URL. Omit for official US cloud (`https://vault.bitwarden.com`). Set to your Vaultwarden instance for self-hosted. |
+See [setup and options](../provider-bitwarden-pm/).
 
 ### `[provider.options]` — Bitwarden Secrets Manager (`kind = "bitwarden-sm"`)
 
-Install the Bitwarden Secrets Manager provider plugin. Enter the machine account access token when Rosec prompts during initial registration. Keep the token out of `config.toml`.
-
-| Key | Required | Description |
-|-----|----------|-------------|
-| `organization_id` | yes | Organization UUID. |
-| `region` | no | Bitwarden cloud region (`us` or `eu`). |
-| `server_url` | no | Self-hosted server URL. |
-| `device_id` | no | Override the device identifier. |
+See [setup and options](../provider-bitwarden-sm/).
 
 ### `[provider.options]` — Proton Pass (`kind = "protonpass"`) *— experimental*
 
-Read-only access to Proton Pass through its API. No provider-specific options
-are required. Register a personal access token and local unlock passphrase
-through `rosec provider <id> unlock`; credentials do not belong in TOML.
-See [Proton Pass](../providers/protonpass/) for token setup and supported items.
+See [setup and options](../provider-protonpass/).
 
 ### `[provider.options]` — GNOME Keyring (`kind = "gnome-keyring"`)
 
-Read-only access to existing `~/.local/share/keyrings/*.keyring` files. No required options; the plugin scans the standard keyring directory at unlock time.
+See [setup and options](../provider-gnome-keyring/).
 
 ### `[provider.options]` — KeePassXC file (`kind = "keepassxc-file"`) *— experimental*
 
-Reads a KeePassXC `.kdbx` (KDBX 4) directly from disk. Read-only. See [providers/keepassxc-file.md](../providers/keepassxc-file/) for a full setup guide including TOTP and SSH key conventions.
-
-| Key | Required | Description |
-|-----|----------|-------------|
-| `path` | yes | Absolute or `~/`-prefixed path to the `.kdbx` database. |
-| `key_file` | no | Path to a key file used as a second factor. When set, master password becomes optional (KeePassXC permits key-file-only authentication). |
+See [setup and options](../provider-keepassxc-file/).
 
 ---
 

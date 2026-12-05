@@ -1145,54 +1145,7 @@ fn simple_ok() -> SimpleResponse {
 // Export the Extism ABI only on WASM; native unit tests have no Extism host.
 #[cfg_attr(target_family = "wasm", plugin_fn)]
 pub fn plugin_manifest(_: ()) -> FnResult<Json<PluginManifest>> {
-    Ok(Json(PluginManifest {
-        kind: "bitwarden-pm".to_string(),
-        name: "Bitwarden Password Manager".to_string(),
-        description: "Bitwarden password manager vault (cloud or self-hosted)".to_string(),
-        default_allowed_hosts: vec!["*.bitwarden.com".to_string(), "*.bitwarden.eu".to_string()],
-        required_options: vec![PluginOptionDescriptor {
-            key: "email".to_string(),
-            description: "Bitwarden account email".to_string(),
-            kind: "text".to_string(),
-        }],
-        optional_options: vec![
-            PluginOptionDescriptor {
-                key: "region".to_string(),
-                description: "Cloud region: 'us' or 'eu' (default: us)".to_string(),
-                kind: "text".to_string(),
-            },
-            PluginOptionDescriptor {
-                key: "base_url".to_string(),
-                description: "Self-hosted base URL, e.g. https://vault.example.com".to_string(),
-                kind: "text".to_string(),
-            },
-            PluginOptionDescriptor {
-                key: "api_url".to_string(),
-                description: "Explicit API URL override (overrides region/base_url)".to_string(),
-                kind: "text".to_string(),
-            },
-            PluginOptionDescriptor {
-                key: "identity_url".to_string(),
-                description: "Explicit identity URL override (overrides region/base_url)"
-                    .to_string(),
-                kind: "text".to_string(),
-            },
-            PluginOptionDescriptor {
-                key: "two_factor_remember_days".to_string(),
-                description: "Days to remember two-factor login (default 0; capped at 30)"
-                    .to_string(),
-                kind: "text".to_string(),
-            },
-            PluginOptionDescriptor {
-                key: "collection".to_string(),
-                description:
-                    "Label stamped on all items as the 'collection' attribute (e.g. 'work')"
-                        .to_string(),
-                kind: "text".to_string(),
-            },
-        ],
-        id_derivation_key: Some("email".to_string()),
-    }))
+    Ok(Json(serde_json::from_str(include_str!("../manifest.json"))?))
 }
 
 /// Initialise the plugin with provider configuration.

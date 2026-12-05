@@ -62,15 +62,17 @@ __rosec_item_ids() {
 # Config key/value constants
 # ---------------------------------------------------------------------------
 
+# gendoc keys
 __rosec_config_keys=(
-    "service.refresh_interval_secs"
-    "service.dedup_strategy"
-    "service.dedup_time_fallback"
-    "autolock.on_logout"
-    "autolock.on_session_lock"
-    "autolock.idle_timeout_minutes"
-    "autolock.max_unlocked_minutes"
+    service.refresh_interval_secs
+    service.dedup_strategy
+    service.dedup_time_fallback
+    autolock.on_logout
+    autolock.on_session_lock
+    autolock.idle_timeout_minutes
+    autolock.max_unlocked_minutes
 )
+# end gendoc keys
 
 __rosec_config_values() {
     local key="$1"
@@ -90,9 +92,15 @@ _rosec() {
     local cur prev words cword
     _init_completion || return
 
-    local commands="provider providers config status sync refresh search get inspect lock unlock enable disable version help"
-    local provider_subcmds="list ls kinds auth add remove rm enable disable attach detach add-password remove-password list-passwords change-password help"
+# gendoc commands
+    local commands="vault config collection status sync search item get totp inspect lock unlock enable disable provider help"
+# end gendoc commands
+# gendoc provider
+    local provider_subcmds="list kinds validate add remove enable disable attach detach restore-snapshot auth add-password remove-password list-passwords change-password help"
+# end gendoc provider
+# gendoc config
     local config_subcmds="show get set help"
+# end gendoc config
 
     # Determine how deep we are in the command tree.
     # Account for the global --config / -c flag consuming two args.

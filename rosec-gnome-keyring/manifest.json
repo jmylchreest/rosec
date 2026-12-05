@@ -1,0 +1,20 @@
+{
+  "kind": "gnome-keyring",
+  "name": "GNOME Keyring",
+  "description": "Read-only access to GNOME Keyring files (~/.local/share/keyrings)",
+  "default_allowed_hosts": [],
+  "required_options": [],
+  "optional_options": [
+    {
+      "key": "keyring_dir",
+      "description": "Path to keyring directory (default: ~/.local/share/keyrings)",
+      "kind": "text"
+    },
+    {
+      "key": "keyrings",
+      "description": "Comma-separated list of keyring names to load (default: all)",
+      "kind": "text"
+    }
+  ],
+  "id_derivation_key": null
+}

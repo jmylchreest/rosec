@@ -1,0 +1,49 @@
+{
+  "kind": "bitwarden-pm",
+  "name": "Bitwarden Password Manager",
+  "description": "Bitwarden password manager vault (cloud or self-hosted)",
+  "default_allowed_hosts": [
+    "*.bitwarden.com",
+    "*.bitwarden.eu"
+  ],
+  "required_options": [
+    {
+      "key": "email",
+      "description": "Bitwarden account email",
+      "kind": "text"
+    }
+  ],
+  "optional_options": [
+    {
+      "key": "region",
+      "description": "Cloud region: 'us' or 'eu' (default: us)",
+      "kind": "text"
+    },
+    {
+      "key": "base_url",
+      "description": "Self-hosted base URL, e.g. https://vault.example.com",
+      "kind": "text"
+    },
+    {
+      "key": "api_url",
+      "description": "Explicit API URL override (overrides region/base_url)",
+      "kind": "text"
+    },
+    {
+      "key": "identity_url",
+      "description": "Explicit identity URL override (overrides region/base_url)",
+      "kind": "text"
+    },
+    {
+      "key": "two_factor_remember_days",
+      "description": "Days to remember two-factor login (default 0; capped at 30)",
+      "kind": "text"
+    },
+    {
+      "key": "collection",
+      "description": "Label stamped on all items as the 'collection' attribute (e.g. 'work')",
+      "kind": "text"
+    }
+  ],
+  "id_derivation_key": "email"
+}

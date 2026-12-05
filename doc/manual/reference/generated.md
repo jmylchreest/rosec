@@ -1,13 +1,16 @@
 ---
 type: documentation
-title: "Generated reference"
+title: "Reference"
 ---
 
-The command reference follows the CLI in this edition. The configuration page includes a serialized default configuration, and the protocol and policy pages describe the fields Rosec exchanges with plugins.
+## Using Rosec
 
 - [Commands and flags](../../commands/)
-- [Configuration declarations](../../config/)
+- [Configuration fields and defaults](../../config/)
+- [Provider capabilities, options and setup](../../providers/)
+
+## Developing and packaging
+
 - [Guest protocol](../../protocol/)
 - [Plugin policy](../../policy/)
 - [Service and device files](../../shipped-files/)
-- [Provider capabilities](../../providers/)

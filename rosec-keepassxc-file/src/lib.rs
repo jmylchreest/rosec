@@ -97,26 +97,7 @@ struct AuthState {
 // Export the Extism ABI only on WASM; native unit tests have no Extism host.
 #[cfg_attr(target_family = "wasm", plugin_fn)]
 pub fn plugin_manifest(_: ()) -> FnResult<Json<PluginManifest>> {
-    Ok(Json(PluginManifest {
-        kind: "keepassxc-file".into(),
-        name: "KeePassXC (file)".into(),
-        description: "Read a KeePassXC .kdbx database file directly (KDBX 4.x)".into(),
-        version: None,
-        default_allowed_hosts: vec![],
-        required_options: vec![PluginOptionDescriptor {
-            key: "path".into(),
-            description: "Path to the .kdbx database file".into(),
-            kind: "text".into(),
-        }],
-        optional_options: vec![PluginOptionDescriptor {
-            key: "key_file".into(),
-            description: "Path to a .key/.keyx key file (second factor)".into(),
-            kind: "text".into(),
-        }],
-        id_derivation_key: Some("path".into()),
-        experimental: true,
-        experimental_features: vec![],
-    }))
+    Ok(Json(serde_json::from_str(include_str!("../manifest.json"))?))
 }
 
 // ── init ──────────────────────────────────────────────────────────────────────

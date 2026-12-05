@@ -63,15 +63,15 @@ function groupChapters() {
     decodeURI(link.pathname.slice(home.length)).replace(/\/$/, ''), link
   ]));
   const sections = [
-    ['Start here', ['', 'installation', 'quickstart']],
+    ['Start here', ['', 'installation', 'quickstart', 'configuration', 'cli']],
     ['Providers', ['providers']],
     ['Integrations', ['ssh-agent', 'totp', 'fido2-passkeys', 'pam', 'portal']],
-    ['Reference', ['cli', 'configuration', 'reference/generated']],
-    ['Development', ['developers/wasm-provider-guide', 'developers/packagers']],
+    ['Reference', ['reference/generated']],
+    ['Development', ['developers/contributing', 'developers/wasm-provider-guide', 'developers/packagers']],
     ['Help', ['troubleshooting', 'faq']]
   ];
   const parents = new Map([
-    ['commands','cli'], ['config','configuration'], ['protocol','developers/wasm-provider-guide'],
+    ['commands','reference/generated'], ['config','reference/generated'], ['protocol','developers/wasm-provider-guide'],
     ['developers/wasm-policy-sidecar','developers/wasm-provider-guide'],
     ['policy','developers/wasm-policy-sidecar'], ['shipped-files','developers/packagers']
   ]);

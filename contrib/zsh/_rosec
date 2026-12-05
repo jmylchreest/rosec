@@ -60,15 +60,17 @@ __rosec_provider_kinds() {
 # Complete config keys.
 (( $+functions[__rosec_config_keys] )) ||
 __rosec_config_keys() {
+# gendoc keys
     local -a keys=(
-        'service.refresh_interval_secs:Vault re-sync interval in seconds (0 = disabled)'
-        'service.dedup_strategy:Deduplication strategy (newest | priority)'
-        'service.dedup_time_fallback:Tie-break field when strategy=newest (created | none)'
+        'service.refresh_interval_secs:Vault re-sync interval in seconds (minimum effective interval is 5 seconds)'
+        'service.dedup_strategy:Deduplication strategy\: newest | priority'
+        'service.dedup_time_fallback:Tie-break field when strategy=newest\: created | none'
         'autolock.on_logout:Lock vault when the session ends (true | false)'
         'autolock.on_session_lock:Lock vault when the screen locks (true | false)'
-        'autolock.idle_timeout_minutes:Lock after N minutes of inactivity (0 = disabled)'
-        'autolock.max_unlocked_minutes:Hard cap\: lock after N minutes unlocked (0 = disabled)'
+        'autolock.idle_timeout_minutes:Lock after N minutes of inactivity (0 or omit = disabled)'
+        'autolock.max_unlocked_minutes:Hard cap\: lock after N minutes unlocked (0 or omit = disabled)'
     )
+# end gendoc keys
     _describe -t config-keys 'config key' keys
 }
 
@@ -108,24 +110,26 @@ __rosec_item_ids() {
 # ---------------------------------------------------------------------------
 
 _rosec_provider() {
+# gendoc provider
     local -a subcmds=(
-        'list:List configured providers'
-        'ls:List configured providers'
+        'list:List all configured providers and their state'
         'kinds:List available provider kinds'
-        'auth:Authenticate a provider'
-        'add:Add a new provider'
-        'remove:Remove a provider'
-        'rm:Remove a provider'
-        'enable:Enable a provider'
-        'disable:Disable a provider'
-        'attach:Attach a local vault file'
-        'detach:Detach a local vault'
-        'add-password:Add a password entry to a local vault'
-        'remove-password:Remove a password entry from a local vault'
-        'list-passwords:List password entries for a local vault'
-        'change-password:Change a password on a local vault'
-        'help:Show help'
+        'validate:Verify a WASM plugin'\''s signature and show the sandbox it will get'
+        'add:Add a provider to config.toml'
+        'remove:Remove a provider (local vaults\: offers to delete the file)'
+        'enable:Enable a disabled provider'
+        'disable:Temporarily disable a provider'
+        'attach:Attach an existing vault file to the config'
+        'detach:Remove provider from config (file stays on disk)'
+        'restore-snapshot:Deprecated; use\: rosec vault snapshot restore <snapshot> --path <file> --yes'
+        'auth:Deprecated; use\: rosec provider <id> unlock'
+        'add-password:Deprecated; use\: rosec provider <id> password add'
+        'remove-password:Deprecated; use\: rosec provider <id> password remove'
+        'list-passwords:Deprecated; use\: rosec provider <id> password list'
+        'change-password:Deprecated; use\: rosec provider <id> password change'
+        'help:Print this message or the help of the given subcommand(s)'
     )
+# end gendoc provider
 
     if (( CURRENT == 2 )); then
         _describe -t subcommands 'provider subcommand' subcmds
@@ -186,12 +190,14 @@ _rosec_provider() {
 }
 
 _rosec_config() {
+# gendoc config
     local -a subcmds=(
-        'show:Print the current effective configuration'
-        'get:Print the value of a config key'
-        'set:Update a config key'
-        'help:Show help'
+        'show:Print the main config file, or merged settings with --show-defaults'
+        'get:Print the value of one setting'
+        'set:Update a setting in config.toml (daemon hot-reloads automatically)'
+        'help:Print this message or the help of the given subcommand(s)'
     )
+# end gendoc config
 
     if (( CURRENT == 2 )); then
         _describe -t subcommands 'config subcommand' subcmds
@@ -254,23 +260,26 @@ _rosec_disable() {
 # ---------------------------------------------------------------------------
 
 _rosec() {
+# gendoc commands
     local -a commands=(
-        'provider:Manage providers'
-        'providers:Manage providers'
-        'config:Read or modify configuration'
-        'status:Show daemon and provider status'
-        'sync:Sync all providers'
-        'refresh:Sync all providers'
-        'search:Search items across providers'
-        'get:Get an item secret'
-        'inspect:Inspect an item in detail'
+        'vault:Operate on native vault files without attaching a provider'
+        'config:Read or modify config.toml'
+        'collection:Manage provider-backed Secret Service collections'
+        'status:Show daemon status'
+        'sync:Sync providers with remote servers'
+        'search:Search items by attributes (no args = list all)'
+        'item:Manage items'
+        'get:Print the secret value only (pipeable)'
+        'totp:TOTP operations (get code, add seed)'
+        'inspect:Show full item detail\: label, attributes, secret'
         'lock:Lock all providers'
-        'unlock:Unlock providers'
-        'enable:Install D-Bus activation and systemd units'
-        'disable:Remove D-Bus activation and systemd units'
-        'version:Print version'
-        'help:Show help'
+        'unlock:Unlock (triggers GUI/TTY prompt)'
+        'enable:Activate rosec as the Secret Service provider'
+        'disable:Deactivate rosec (remove D-Bus overrides)'
+        'provider:Manage providers'
+        'help:Print this message or the help of the given subcommand(s)'
     )
+# end gendoc commands
 
     local curcontext="$curcontext" state state_descr line
     typeset -A opt_args
