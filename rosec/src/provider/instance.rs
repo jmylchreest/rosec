@@ -46,7 +46,14 @@ pub async fn run(request: ProviderRequest) -> Result<()> {
                 .ok_or_else(|| anyhow::anyhow!("provider '{id}' is not active"))?;
             match operation {
                 ProviderOperation::Status => {
-                    crate::render_provider_table(&[(entry, message, reason)], &[], &|_| false, "");
+                    let classes = crate::provider_classes(&proxy).await?;
+                    crate::render_provider_table(
+                        &[(entry, message, reason)],
+                        &classes,
+                        &[],
+                        &|_| false,
+                        "",
+                    );
                     Ok(())
                 }
                 ProviderOperation::Sync => {

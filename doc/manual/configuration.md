@@ -16,7 +16,7 @@ The second command should print `true`. The daemon watches the configuration fil
 
 ## Choose PAM providers
 
-`service.pam_allowed_providers` defaults to `"enrolled-only"`. Choose `"local"` for matching native vault and GNOME Keyring passwords, `"remote"` for enrolled and unenrolled remote providers, or `"all"` for both groups. Remote authentication can use your Linux login password online. Choose `"none"` to disable PAM auto-unlock. The [PAM guide](../pam/#choose-which-providers-pam-may-unlock) explains provider classification and the accepted aliases.
+`service.pam_allowed_providers` defaults to `["native-vault", "enrolled"]`. Add `"local"` for local-only providers such as GNOME Keyring. Add `"remote"` to allow unenrolled remote providers to try your Linux password online. Use `[]` to disable PAM auto-unlock. See the [PAM guide](../pam/#choose-which-providers-pam-may-unlock).
 
 ## Use two providers
 
@@ -363,7 +363,7 @@ dedup_strategy        = "newest"
 dedup_time_fallback   = "created"
 refresh_interval_secs = 60
 ssh_fuse              = true
-pam_allowed_providers = "enrolled-only" # none, enrolled-only, local, remote, all
+pam_allowed_providers = ["native-vault", "enrolled"]
 totp_fuse             = true
 fido2                 = false
 

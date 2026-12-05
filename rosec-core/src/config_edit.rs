@@ -499,7 +499,21 @@ pub fn set_value(config_path: &Path, key: &str, value_str: &str) -> Result<()> {
         .as_table_mut()
         .with_context(|| format!("'{section}' exists but is not a table"))?;
 
-    let item = parse_toml_value(value_str);
+    let item = if key == "service.pam_allowed_providers" {
+        use crate::config::ProviderClass;
+        use serde::Deserialize;
+        let classes =
+            Vec::<ProviderClass>::deserialize(toml::de::ValueDeserializer::parse(value_str)?)
+                .context("expected an array of native-vault, local, remote or enrolled")?;
+        value(
+            classes
+                .into_iter()
+                .map(ProviderClass::as_str)
+                .collect::<toml_edit::Array>(),
+        )
+    } else {
+        parse_toml_value(value_str)
+    };
     table[field] = item;
 
     write_doc(config_path, &raw, &doc)

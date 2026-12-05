@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use futures_util::StreamExt as _;
-use rosec_core::config::PamAllowedProviders;
+use rosec_core::config::ProviderClass;
 use rosec_core::{Capability, Provider, ProviderError};
 use zbus::OwnedFd;
 use zbus::fdo::Error as FdoError;
@@ -42,26 +42,23 @@ impl RosecManagement {
                     FdoError::Failed(format!("provider '{provider_id}' not found"))
                 })?;
                 let policy = state.live_config().service.pam_allowed_providers;
-                if policy == PamAllowedProviders::None {
+                if policy.is_empty() {
                     return Ok(false);
                 }
-                let enrolled = provider.capabilities().contains(&Capability::LoginPassword)
-                    && provider
-                        .login_password_slot()
-                        .map_err(local_password_error)?
-                        .is_some();
-                if !enrolled {
-                    let native = supports_native_local_password(provider.as_ref());
-                    let local = native || provider.primary_unlock_is_local();
-                    let allowed = match policy {
-                        PamAllowedProviders::Local => local,
-                        PamAllowedProviders::Remote => allow_remote && !local,
-                        PamAllowedProviders::All => local || allow_remote,
-                        _ => false,
-                    };
-                    if !allowed || (!native && provider.needs_new_password_confirmation()) {
-                        return Ok(false);
-                    }
+                let base = base_provider_class(provider.as_ref());
+                let enrolled =
+                    provider_is_enrolled(provider.as_ref()).map_err(local_password_error)?;
+                if !(policy.contains(&base)
+                    || enrolled && policy.contains(&ProviderClass::Enrolled))
+                {
+                    return Ok(false);
+                }
+                if !enrolled
+                    && ((base == ProviderClass::Remote && !allow_remote)
+                        || (base != ProviderClass::NativeVault
+                            && provider.needs_new_password_confirmation()))
+                {
+                    return Ok(false);
                 }
                 if enrolled {
                     provider.unlock_with_login_password(password).await
@@ -373,6 +370,22 @@ impl RosecManagement {
     ) -> Result<Vec<(ProviderListEntry, String, String)>, FdoError> {
         log_dbus_caller("management", "ProviderListWithDiagnostics", &header);
         self.provider_status_entries(true).await
+    }
+
+    /// Return runtime classes by provider ID, with confirmed enrollment first.
+    fn provider_classes(&self) -> std::collections::HashMap<String, Vec<String>> {
+        self.state
+            .providers_ordered()
+            .iter()
+            .map(|provider| {
+                let mut classes = Vec::new();
+                if matches!(provider_is_enrolled(provider.as_ref()), Ok(true)) {
+                    classes.push(ProviderClass::Enrolled.as_str().to_owned());
+                }
+                classes.push(base_provider_class(provider.as_ref()).as_str().to_owned());
+                (provider.id().to_owned(), classes)
+            })
+            .collect()
     }
 
     /// Return the credential fields required by a provider.
@@ -1127,6 +1140,21 @@ impl RosecManagement {
             })
             .await?
     }
+}
+
+fn base_provider_class(provider: &dyn Provider) -> ProviderClass {
+    if supports_native_local_password(provider) {
+        ProviderClass::NativeVault
+    } else if provider.primary_unlock_is_local() {
+        ProviderClass::Local
+    } else {
+        ProviderClass::Remote
+    }
+}
+
+fn provider_is_enrolled(provider: &dyn Provider) -> Result<bool, ProviderError> {
+    Ok(provider.capabilities().contains(&Capability::LoginPassword)
+        && provider.login_password_slot()?.is_some())
 }
 
 pub(crate) fn supports_native_local_password(provider: &dyn rosec_core::Provider) -> bool {

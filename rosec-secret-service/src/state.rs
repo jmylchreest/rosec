@@ -3970,19 +3970,27 @@ mod tests {
         .await
         .unwrap();
 
-        use rosec_core::config::PamAllowedProviders as Policy;
+        let classes: HashMap<String, Vec<String>> =
+            proxy.call("ProviderClasses", &()).await.unwrap();
+        assert_eq!(classes["native"], ["native-vault"]);
+        assert_eq!(classes["keyring"], ["local"]);
+        assert_eq!(classes["remote"], ["remote"]);
+        assert_eq!(classes["enrolled"], ["enrolled", "remote"]);
+
+        use rosec_core::config::ProviderClass::*;
         for (policy, eligible) in [
-            (Policy::EnrolledOnly, &["enrolled"][..]),
-            (Policy::None, &[][..]),
-            (Policy::Local, &["enrolled", "keyring", "native"][..]),
-            (Policy::Remote, &["enrolled", "remote"][..]),
+            (&[NativeVault, Enrolled][..], &["native", "enrolled"][..]),
+            (&[Enrolled], &["enrolled"]),
+            (&[], &[]),
+            (&[Local], &["keyring"]),
+            (&[Remote], &["remote", "enrolled"]),
             (
-                Policy::All,
-                &["enrolled", "keyring", "native", "remote"][..],
+                &[Local, NativeVault, Remote, Enrolled],
+                &["enrolled", "keyring", "native", "remote"],
             ),
         ] {
             let mut config = state.live_config();
-            config.service.pam_allowed_providers = policy;
+            config.service.pam_allowed_providers = policy.to_vec();
             state.update_live_config(config);
             for method in ["UnlockPamFromPipe", "UnlockLocalFromPipe"] {
                 for id in ["keyring", "native", "remote", "enrolled"] {

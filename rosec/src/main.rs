@@ -1052,6 +1052,20 @@ pub(crate) async fn provider_status_entries(
     }
 }
 
+pub(crate) async fn provider_classes(
+    proxy: &zbus::Proxy<'_>,
+) -> Result<std::collections::HashMap<String, Vec<String>>> {
+    match proxy
+        .call("ProviderClasses", &())
+        .await
+        .map_err(zbus::fdo::Error::from)
+    {
+        Ok(classes) => Ok(classes),
+        Err(zbus::fdo::Error::UnknownMethod(_)) => Ok(Default::default()),
+        Err(error) => Err(error.into()),
+    }
+}
+
 /// Render the shared provider table used by `provider list` and `status`.
 ///
 /// Builds one row per live provider plus one per disabled config entry, sizes
@@ -1062,6 +1076,7 @@ pub(crate) async fn provider_status_entries(
 /// for `provider list`, the CAPS legend) in its own order.
 pub(crate) fn render_provider_table(
     providers: &[(ProviderEntry, String, String)],
+    classes: &std::collections::HashMap<String, Vec<String>>,
     disabled: &[&rosec_core::config::ProviderEntry],
     is_experimental_kind: &dyn Fn(&str) -> bool,
     indent: &str,
@@ -1070,6 +1085,7 @@ pub(crate) fn render_provider_table(
         id: String,
         name: String,
         kind: String,
+        classes: String,
         caps: String,
         state: String,
         sync: String,
@@ -1110,6 +1126,10 @@ pub(crate) fn render_provider_table(
                     id: id.clone(),
                     name: name.clone(),
                     kind: kind_display(kind),
+                    classes: classes
+                        .get(id)
+                        .map(|classes| classes.join(","))
+                        .unwrap_or_default(),
                     caps: capability_codes(capabilities),
                     state,
                     sync,
@@ -1124,6 +1144,7 @@ pub(crate) fn render_provider_table(
             id: entry.id.clone(),
             name: entry.id.clone(),
             kind: kind_display(&entry.kind),
+            classes: String::new(),
             caps: String::new(),
             state: "disabled".to_string(),
             sync: String::new(),
@@ -1132,7 +1153,7 @@ pub(crate) fn render_provider_table(
     }
 
     let has_sync = rows.iter().any(|row| !row.sync.is_empty());
-    let mut headers = vec!["ID", "NAME", "KIND", "CAPS", "STATE"];
+    let mut headers = vec!["ID", "NAME", "KIND", "CLASSES", "CAPS", "STATE"];
     if has_sync {
         headers.push("LAST SYNC");
     }
@@ -1140,7 +1161,14 @@ pub(crate) fn render_provider_table(
         indent,
         &headers,
         rows.iter().map(|row| {
-            let mut cells = vec![&row.id, &row.name, &row.kind, &row.caps, &row.state];
+            let mut cells = vec![
+                &row.id,
+                &row.name,
+                &row.kind,
+                &row.classes,
+                &row.caps,
+                &row.state,
+            ];
             if has_sync {
                 cells.push(&row.sync);
             }

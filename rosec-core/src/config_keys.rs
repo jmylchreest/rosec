@@ -14,7 +14,7 @@ pub static CONFIG_KEYS: &[(&str, &str)] = &[
     ),
     (
         "service.pam_allowed_providers",
-        "Providers eligible for PAM unlock (none, enrolled-only, local, remote, all)",
+        "Provider classes eligible for PAM unlock (native-vault, local, remote, enrolled)",
     ),
     (
         "service.dedup_strategy",
@@ -55,7 +55,7 @@ pub fn config_get_value(cfg: &Config, key: &str) -> Result<String> {
             format!("{:?}", cfg.service.dedup_time_fallback).to_lowercase()
         }
         "service.pam_allowed_providers" => {
-            toml::Value::try_from(cfg.service.pam_allowed_providers)?.try_into::<String>()?
+            toml::Value::try_from(&cfg.service.pam_allowed_providers)?.to_string()
         }
         "autolock.on_logout" => cfg.autolock.on_logout.to_string(),
         "autolock.on_session_lock" => cfg.autolock.on_session_lock.to_string(),

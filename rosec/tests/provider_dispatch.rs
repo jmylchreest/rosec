@@ -323,6 +323,12 @@ const SAVED_TOKEN_REJECTION: &str =
 struct DiagnosticFixture;
 #[zbus::interface(name = "org.rosec.Daemon")]
 impl DiagnosticFixture {
+    fn provider_classes(&self) -> std::collections::HashMap<String, Vec<String>> {
+        std::collections::HashMap::from([(
+            "personal".into(),
+            vec!["enrolled".into(), "remote".into()],
+        )])
+    }
     fn status(&self) -> u32 {
         0
     }
@@ -365,6 +371,10 @@ async fn sync_reason_is_visible_alongside_state_and_on_manual_failure() {
             String::from_utf8_lossy(&status.stderr)
         );
         let output = String::from_utf8_lossy(&status.stdout);
+        assert!(
+            output.contains("CLASSES") && output.contains("enrolled,remote"),
+            "{output}"
+        );
         assert!(output.contains("unlocked (cached)"), "{output}");
         assert!(
             output.contains(&format!("Last sync failed: {SAVED_TOKEN_REJECTION}")),
