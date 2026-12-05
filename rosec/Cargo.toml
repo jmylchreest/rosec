@@ -24,6 +24,7 @@ serde = { workspace = true }
 toml = { workspace = true }
 tempfile = { workspace = true }
 ssh-key = { workspace = true }
+rand = { workspace = true }
 wildmatch = { workspace = true }
 futures-util = { workspace = true }
 clap = { workspace = true }

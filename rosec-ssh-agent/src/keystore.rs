@@ -106,6 +106,7 @@ pub struct KeyStore {
     /// The first entry in each Vec is used for signing (key material is
     /// identical across entries with the same fingerprint).
     entries: HashMap<String, Vec<KeyEntry>>,
+    generation: u64,
 }
 
 impl KeyStore {
@@ -117,6 +118,7 @@ impl KeyStore {
     /// Insert a key entry, appending to any existing entries with the same
     /// fingerprint.
     pub fn insert(&mut self, entry: KeyEntry) {
+        self.generation = self.generation.wrapping_add(1);
         debug!(
             fingerprint = %entry.fingerprint,
             item = %entry.item_name,
@@ -137,11 +139,19 @@ impl KeyStore {
         self.entries.retain(|_, v| !v.is_empty());
         let after: usize = self.entries.values().map(|v| v.len()).sum();
         let removed = before - after;
+        if removed != 0 {
+            self.generation = self.generation.wrapping_add(1);
+        }
         debug!(provider = %provider_id, removed, "keystore: removed keys for provider");
     }
 
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
     }
 
     /// Look up a key by its SHA-256 fingerprint string.

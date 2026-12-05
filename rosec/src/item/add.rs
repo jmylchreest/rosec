@@ -187,9 +187,9 @@ fn prompt_conflict_action() -> Result<ConflictAction> {
 /// TOML string.  The public key (OpenSSH format) and fingerprint are placed
 /// in `[attributes]`.  The user only needs to fill in the label.
 fn generate_ssh_key_template() -> Result<String> {
-    use ssh_key::{Algorithm, HashAlg, PrivateKey, rand_core::OsRng};
+    use ssh_key::{Algorithm, HashAlg, PrivateKey};
 
-    let private_key = PrivateKey::random(&mut OsRng, Algorithm::Ed25519)
+    let private_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)
         .map_err(|e| anyhow::anyhow!("failed to generate SSH key: {e}"))?;
 
     let pem = private_key

@@ -3,7 +3,7 @@ use std::{os::unix::fs::PermissionsExt, sync::Arc, time::Duration};
 
 use rosec_ssh_agent::{ConfirmCallback, KeyStore, SshAgent, keystore::build_entry};
 use signature::Verifier;
-use ssh_key::{Algorithm, EcdsaCurve, HashAlg, PrivateKey, PublicKey, Signature, rand_core::OsRng};
+use ssh_key::{Algorithm, EcdsaCurve, HashAlg, PrivateKey, PublicKey, Signature};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::UnixStream,
@@ -69,10 +69,10 @@ fn add_key(
     confirm: bool,
 ) -> PublicKey {
     let key = if matches!(algorithm, Algorithm::Rsa { .. }) {
-        let pair = ssh_key::private::RsaKeypair::random(&mut OsRng, 2048).unwrap();
+        let pair = ssh_key::private::RsaKeypair::random(&mut rand::rng(), 2048).unwrap();
         PrivateKey::new(pair.into(), "fixture").unwrap()
     } else {
-        PrivateKey::random(&mut OsRng, algorithm).unwrap()
+        PrivateKey::random(&mut rand::rng(), algorithm).unwrap()
     };
     let public = key.public_key().clone();
     store.write().unwrap().insert(
@@ -177,6 +177,26 @@ async fn lists_signs_and_clears_supported_identities() {
         let signature = Signature::try_from(&reply[5..]).unwrap();
         assert_eq!(signature.algorithm(), expected_signature_algorithm);
         Verifier::verify(&public, DATA, &signature).unwrap();
+        if matches!(public.algorithm(), Algorithm::Rsa { .. }) {
+            for (flags, hash) in [(2, HashAlg::Sha256), (4, HashAlg::Sha512)] {
+                let reply = request(&mut socket, &sign_request(&public, flags)).await;
+                assert_eq!(reply[0], 14);
+                let signature = Signature::try_from(&reply[5..]).unwrap();
+                assert_eq!(signature.algorithm(), Algorithm::Rsa { hash: Some(hash) });
+                Verifier::verify(&public, DATA, &signature).unwrap();
+            }
+        } else {
+            assert_eq!(
+                request(&mut socket, &sign_request(&public, 2)).await,
+                FAILURE
+            );
+        }
+        for flags in [6, 8] {
+            assert_eq!(
+                request(&mut socket, &sign_request(&public, flags)).await,
+                FAILURE
+            );
+        }
 
         store.write().unwrap().clear();
         assert_eq!(request(&mut socket, LIST).await, EMPTY_LIST);
@@ -216,7 +236,7 @@ async fn serves_sequential_frames_after_another_client_disconnects() {
 async fn certificate_credential_selects_the_loaded_public_key() {
     let store = KeyStore::new();
     let public = add_key(&store, Algorithm::Ed25519, false);
-    let ca = PrivateKey::random(&mut OsRng, Algorithm::Ed25519).unwrap();
+    let ca = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
     let mut certificate =
         ssh_key::certificate::Builder::new(vec![7; 32], public.key_data().clone(), 1, 100).unwrap();
     certificate.valid_principal("fixture").unwrap();
@@ -271,7 +291,7 @@ async fn refuses_confirmable_key_without_a_callback() {
 }
 
 #[tokio::test]
-async fn revocation_during_confirmation_denies_signing() {
+async fn revocation_and_reload_during_confirmation_deny_signing() {
     let store = KeyStore::new();
     let public = add_key(&store, Algorithm::Ed25519, true);
     let entered = Arc::new(Notify::new());
@@ -298,8 +318,15 @@ async fn revocation_during_confirmation_denies_signing() {
     // Another connection can list keys while the first waits for confirmation.
     let mut other = agent.connect().await;
     assert_ne!(request(&mut other, LIST).await, EMPTY_LIST);
-    store.write().unwrap().remove_provider("test-provider");
+    let original = {
+        let mut store = store.write().unwrap();
+        let original = store.iter().next().unwrap().clone();
+        store.remove_provider("test-provider");
+        original
+    };
     assert_eq!(request(&mut other, LIST).await, EMPTY_LIST);
+    store.write().unwrap().insert(original);
+    assert_ne!(request(&mut other, LIST).await, EMPTY_LIST);
 
     release.notify_one();
     assert_eq!(sign.await.unwrap(), FAILURE);

@@ -79,21 +79,12 @@ zbus = { version = "6.5.0", features = ["tokio"] }
 uuid = { version = "1.29.3", features = ["v4"] }
 notify = "9"
 busd = "0.8"
-ssh-key = { version = "0.6.7", features = ["alloc", "ed25519", "rsa", "p256", "encryption"] }
-ssh-agent-lib = "0.6.0"
+ssh-key = { version = "0.7.0", features = ["crypto", "encryption"] }
 fuser = "0.19.0"
-# ssh-key 0.6 implements the signature 2 traits.
-signature = "2.2.0"
+signature = "3.0.0"
 
 # Dev dependencies for git hooks
 husky-rs = "0.4"
-
-# Patch ssh-key and ssh-encoding with the fixed version from the upstream 'stable' branch.
-# Work around RSA signing bug in ssh-key 0.6.7.
-# Remove when ssh-key 0.6.8 is released with the fix.
-[patch.crates-io]
-ssh-key = { git = "https://github.com/RustCrypto/SSH", branch = "stable", package = "ssh-key" }
-ssh-encoding = { git = "https://github.com/RustCrypto/SSH", branch = "stable", package = "ssh-encoding" }
 
 # Release with line-table debug info retained, so external profilers
 # (samply, perf, heaptrack) produce accurate function-name + line-number
