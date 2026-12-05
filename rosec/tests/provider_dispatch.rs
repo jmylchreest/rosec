@@ -20,6 +20,7 @@ impl Items {
     fn get_capabilities(&self, id: &str) -> Vec<String> {
         match id {
             "personal" => vec!["Sync".into(), "KeyWrapping".into()],
+            "mutable" => vec!["PasswordChange".into()],
             "readonly" => vec![],
             "logins" | "" => vec!["Write".into()],
             _ => panic!("unexpected provider {id}"),
@@ -195,6 +196,12 @@ async fn both_spellings_dispatch_identically_and_scope_instance_operations() {
             .lines()
             .any(|line| line.contains("Security key") && line.contains(r"Daily key\nstatus\u{1b}"))
     );
+
+    for (id, action) in [("personal", "add"), ("mutable", "change")] {
+        let output = run(&bus, &["provider", id, "password", action]).await;
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("verify rosecd"));
+    }
 
     let native_remove = run(
         &bus,

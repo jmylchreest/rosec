@@ -39,6 +39,7 @@ pub async fn run(args: ProviderAddPasswordArgs) -> Result<()> {
         );
     }
 
+    let proxy = crate::verified_proxy(proxy.connection().clone()).await?;
     let current = prompt_field("Current vault password", "", "password").await?;
     let pw = prompt_field("New password", "", "password").await?;
     if pw.is_empty() {
