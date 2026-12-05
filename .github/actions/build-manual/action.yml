@@ -4,9 +4,16 @@ runs:
   using: composite
   steps:
     - uses: dtolnay/rust-toolchain@stable
-    - uses: jmylchreest/colophon@73aacee7922aaf37dfb7a04c7973d7939562e6d0
+    - name: Resolve the latest stable Colophon release
+      id: colophon
+      shell: bash
+      run: |
+        url=$(curl --fail --silent --show-error --head --location --retry 3 --output /dev/null --write-out '%{url_effective}' https://github.com/jmylchreest/colophon/releases/latest)
+        [[ "$url" =~ ^https://github\.com/jmylchreest/colophon/releases/tag/(v[0-9]+\.[0-9]+\.[0-9]+)$ ]]
+        echo "tag=${BASH_REMATCH[1]}" >> "$GITHUB_OUTPUT"
+    - uses: jmylchreest/colophon@b58cf99d7c2330eb8d7cbc8c502f56a297aeb319
       with:
-        version: v0.0.37
+        version: ${{ steps.colophon.outputs.tag }}
     - name: Render and verify Pages
       shell: bash
       env:

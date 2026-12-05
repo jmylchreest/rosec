@@ -7,7 +7,7 @@ title: "Supported operations and limits"
 
 | Feature | Current behavior |
 |---|---|
-| Sync | Full sync of direct vault shares, including nested folders. Any failure locks the provider. |
+| Sync | Full sync of direct vault shares, including nested folders. A temporary outage can leave a fresh encrypted snapshot readable. A confirmed authentication rejection locks the provider. See [sync recovery](../recovery/#sync-recovery). |
 | Login | Username, email and first URL are public; password, notes and primary TOTP are sensitive. |
 | TOTP | Primary and additional custom TOTP fields work with `rosec totp get`; additional fields appear as separate entries. |
 | Note | Note contents are sensitive. |
@@ -53,7 +53,7 @@ network request fails. Cancellation/traps may prevent remote logout; lock does n
 revoke the registered PAT. Worker cancellation, timeout and malformed responses
 invalidate the guest before later requests can access its state.
 
-The host uses Extism 1.41.0 with Wasmtime 49.0.7 and requires Rust 1.96 or newer.
+The host uses Extism 1.40.0 with Wasmtime 48 LTS (48.0.11 or newer) and requires Rust 1.96 or newer.
 Both host and guest cap Proton responses at 8 MiB. Guest execution is capped at
 60 seconds, caller waits at 65 seconds, and individual HTTP operations at 10 seconds.
 Secret cleanup covers owned guest allocations and rosec transport buffers, but

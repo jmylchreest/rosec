@@ -46,7 +46,7 @@ rosec totp get a1b2c3d4e5f60718
 rosec totp get --sync name=GitHub
 ```
 
-The GUI popup shows the current code and copies it to the clipboard. It refreshes every 30 s (or the period configured in the TOTP seed).
+Click Copy in the popup to copy the current code and close the window. When the provider supplies a readable seed, the popup generates a new code at the end of each period. If only the current code is available, the popup closes when it expires. In a headless session, the command prints the code to stdout.
 
 ### Adding a seed
 

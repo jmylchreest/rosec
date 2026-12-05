@@ -105,6 +105,12 @@ pub fn generate(root: &Path, pages: &mut Pages, pretty_links: bool) -> Result<()
             };
             let mut options = String::new();
             if let Some(table) = data.get("options").and_then(|v| v.as_table()) {
+                if let Some(defaults) = table.get("defaults").and_then(|v| v.as_table()) {
+                    for (key, value) in defaults {
+                        let value = value.as_str().context("expected string option default")?;
+                        options.push_str(&format!("- Default for `{key}` is `{value}`.\n"));
+                    }
+                }
                 for (label, values) in table {
                     if let Some(values) = values.as_array() {
                         let values = values
@@ -163,6 +169,7 @@ pub fn generate(root: &Path, pages: &mut Pages, pretty_links: bool) -> Result<()
         }
         pages.insert(format!("provider-{kind}.md"), detail);
     }
+    index.push_str("\nThe host adds `LoginPassword` at runtime when a provider supports `OfflineCache`, offline caching is enabled, and its enrollment store is ready. Pending cache cleanup suppresses this capability.\n");
     index.push_str(&format!("\n## Capability reference\n\n{glossary}"));
     pages.insert("providers.md".into(), index);
     Ok(())
