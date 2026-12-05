@@ -173,44 +173,36 @@ pub fn hkdf_expand_sha256(prk: &[u8], info: Option<&[u8]>, length: usize) -> Zer
 mod tests {
     use super::*;
 
-    // Test vector from the Bitwarden SDK access_token.rs test.
-    const TEST_SEED_B64: &str = "X8vbvA0bduihIDe/qrzIQQ==";
-    const EXPECTED_KEY_B64: &str =
-        "H9/oIRLtL9nGCQOVDjSMoEbJsjWXSOCb3qeyDt6ckzS3FhyboEDWyTP/CQfbIszNmAVg2ExFganG1FVFGXO/Jg==";
+    // Known answers computed independently with Python hmac and OpenSSL enc.
+    const CIPHERTEXT: &str = "1l/e+ZA3plgvK93UaIdPng==";
+    const IV: &str = "AAECAwQFBgcICQoLDA0ODw==";
 
     #[test]
-    fn derive_token_enc_key_matches_sdk() {
-        let seed_bytes = B64.decode(TEST_SEED_B64).unwrap();
-        let mut seed = [0u8; 16];
-        seed.copy_from_slice(&seed_bytes);
-        let key = derive_token_enc_key(&seed).unwrap();
-        assert_eq!(B64.encode(*key), EXPECTED_KEY_B64);
+    fn derive_token_enc_key_known_answer() {
+        let key = derive_token_enc_key(b"rosec-sm-test-01").unwrap();
+        assert_eq!(
+            B64.encode(*key),
+            "Pnz10t585Ow42S1yRkPOTe82EemXTDPfOwcK6StiBQkEF/E9d1YJfl3gLACfno/cwqUNGaNAawu4U7X+FsmzaA=="
+        );
     }
 
     #[test]
     fn decrypt_enc_string_type2() {
-        let key_bytes = B64.decode("hvBMMb1t79YssFZkpetYsM3deyVuQv4r88Uj9gvYe0+G8EwxvW3v1iywVmSl61iwzd17JW5C/ivzxSP2C9h7Tw==").unwrap();
-        let mut key64 = [0u8; 64];
-        key64.copy_from_slice(&key_bytes);
-
-        let enc = "2.AQEBAQEBAQEBAQEBAQEBAQ==|kcArgC3nLK58WUYK6yyQ+w==|9HRDjijjSa2tyToYilyG3mvJvHKhw3ZqFE7tFVaQh8Q=";
-        let plaintext = decrypt_enc_string(enc, &key64).unwrap();
-        assert_eq!(std::str::from_utf8(&plaintext).unwrap(), "EncryptMe!");
+        let key = std::array::from_fn(|i| i as u8);
+        let enc = format!("2.{IV}|{CIPHERTEXT}|Aab6CTnrb6jygCg9lZJJ+CJ80NWDMM/45BouZjUXR1g=");
+        let plaintext = decrypt_enc_string(&enc, &key).unwrap();
+        assert_eq!(plaintext.as_slice(), b"Rosec test item");
     }
 
     #[test]
     fn decrypt_enc_string_wrong_type() {
-        let key = [0u8; 64];
-        assert!(decrypt_enc_string("0.iv|data", &key).is_err());
+        assert!(decrypt_enc_string("0.iv|data", &[0u8; 64]).is_err());
     }
 
     #[test]
     fn decrypt_enc_string_bad_mac() {
-        let key_bytes = B64.decode("hvBMMb1t79YssFZkpetYsM3deyVuQv4r88Uj9gvYe0+G8EwxvW3v1iywVmSl61iwzd17JW5C/ivzxSP2C9h7Tw==").unwrap();
-        let mut key64 = [0u8; 64];
-        key64.copy_from_slice(&key_bytes);
-        let bad_mac = B64.encode([0u8; 32]);
-        let enc = format!("2.pMS6/icTQABtulw52pq2lg==|XXbxKxDTh+mWiN1HjH2N1w==|{bad_mac}");
-        assert!(decrypt_enc_string(&enc, &key64).is_err());
+        let key = std::array::from_fn(|i| i as u8);
+        let enc = format!("2.{IV}|{CIPHERTEXT}|{}", B64.encode([0u8; 32]));
+        assert!(decrypt_enc_string(&enc, &key).is_err());
     }
 }

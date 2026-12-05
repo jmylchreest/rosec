@@ -6,7 +6,7 @@ title: "Bitwarden Secrets Manager Provider"
 
 The `bitwarden-sm` provider connects rosec to a [Bitwarden Secrets Manager](https://bitwarden.com/products/secrets-manager/) project using a machine account access token. It is designed for server or CI/CD use cases where secrets need to be available to automated processes without a human entering a master password interactively.
 
-> **License note:** The provider crate is licensed under the [Bitwarden SDK License Agreement](https://github.com/bitwarden/sdk-sm/blob/db735a12a8da505d99bec9498e3b21b4584acc6c/LICENSE), which is not OSI-approved. The SM provider is shipped as a separate WASM plugin (`rosec_bitwarden_sm.wasm`) and can be excluded at package time.
+Rosec implements the Secrets Manager API directly and ships the provider as a separate MIT-licensed WASM plugin.
 
 [Provider support](#provider-support) · [Compare providers](../capabilities/#provider-declarations)
 
@@ -23,7 +23,8 @@ On Arch Linux, install `rosec-provider-bitwarden-sm-bin`. For a manual user inst
 ```sh
 provider_dir="${XDG_DATA_HOME:-$HOME/.local/share}/rosec/providers"
 mkdir -p "$provider_dir"
-cp rosec_bitwarden_sm.wasm rosec_bitwarden_sm.wasm.policy.toml rosec_bitwarden_sm.wasm.minisig LICENSE-Bitwarden-SDK "$provider_dir/"
+cp rosec_bitwarden_sm.wasm rosec_bitwarden_sm.wasm.policy.toml rosec_bitwarden_sm.wasm.minisig "$provider_dir/"
+install -m644 LICENSE "$provider_dir/LICENSE-rosec"
 ```
 
 For a system-wide installation, place the same four files in `/usr/lib/rosec/providers/`.

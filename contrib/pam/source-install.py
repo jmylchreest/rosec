@@ -59,7 +59,7 @@ def install_files(build, bindir, services, bundles, plugindir):
         if not modules:
             raise SystemExit("No staged provider modules")
         if (Path(bundles) / "rosec_bitwarden_sm.wasm").is_file():
-            notice = Path(bundles) / "LICENSE-Bitwarden-SDK"
+            notice = Path(bundles) / "LICENSE-rosec"
             files[Path(plugindir) / notice.name] = (notice, 0o644)
         for module in modules:
             for source in (module, module.with_suffix(".wasm.policy.toml")):

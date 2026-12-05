@@ -43,12 +43,12 @@ if collect; then exit 1; fi
 
 # Exercise the prebuilt SM provider's package recipe against an extracted archive.
 mkdir -p sm
-cp "$repo/rosec-bitwarden-sm/LICENSE-Bitwarden-SDK" sm/
+cp "$repo/LICENSE" sm/
 touch sm/rosec_bitwarden_sm.wasm{,.policy.toml,.minisig}
 (
     srcdir="$PWD/sm"
     pkgdir="$PWD/sm-package"
     source "$repo/contrib/aur/PKGBUILD-provider-bitwarden-sm-bin"
     package
-    cmp "$srcdir/LICENSE-Bitwarden-SDK" "$pkgdir/usr/share/licenses/$pkgname/LICENSE-Bitwarden-SDK"
+    cmp "$srcdir/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 )

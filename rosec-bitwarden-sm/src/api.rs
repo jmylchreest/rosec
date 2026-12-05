@@ -563,10 +563,11 @@ mod tests {
 
     #[test]
     fn parse_access_token_ok() {
-        let raw = "0.ec2c1d46-6a4b-4751-a310-af9601317f2d.C2IgxjjLF7qSshsbwe8JGcbM075YXw:X8vbvA0bduihIDe/qrzIQQ==";
+        let raw =
+            "0.01234567-89ab-4cde-8123-456789abcdef.rosec-example-secret:cm9zZWMtc20tdGVzdC0wMQ==";
         let t = AccessToken::parse(raw).unwrap();
-        assert_eq!(t.access_token_id, "ec2c1d46-6a4b-4751-a310-af9601317f2d");
-        assert_eq!(t.client_secret.as_str(), "C2IgxjjLF7qSshsbwe8JGcbM075YXw");
+        assert_eq!(t.access_token_id, "01234567-89ab-4cde-8123-456789abcdef");
+        assert_eq!(t.client_secret.as_str(), "rosec-example-secret");
     }
 
     #[test]
@@ -578,7 +579,7 @@ mod tests {
     fn parse_access_token_wrong_version() {
         assert!(
             AccessToken::parse(
-                "1.ec2c1d46-6a4b-4751-a310-af9601317f2d.secret:X8vbvA0bduihIDe/qrzIQQ=="
+                "1.01234567-89ab-4cde-8123-456789abcdef.secret:cm9zZWMtc20tdGVzdC0wMQ=="
             )
             .is_err()
         );
@@ -587,7 +588,7 @@ mod tests {
     #[test]
     fn parse_access_token_bad_key() {
         assert!(
-            AccessToken::parse("0.ec2c1d46-6a4b-4751-a310-af9601317f2d.secret:not-valid-b64!")
+            AccessToken::parse("0.01234567-89ab-4cde-8123-456789abcdef.secret:not-valid-b64!")
                 .is_err()
         );
     }

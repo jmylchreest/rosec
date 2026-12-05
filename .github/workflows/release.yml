@@ -423,8 +423,8 @@ jobs:
             ARCHIVE="rosec-provider-${kind}-${VERSION}.wasm.tar.gz"
             extra=(SOURCE.txt)
             if [[ "$kind" == bitwarden-sm ]]; then
-              cp rosec-bitwarden-sm/LICENSE-Bitwarden-SDK dist/providers/
-              extra+=(LICENSE-Bitwarden-SDK)
+              cp LICENSE dist/providers/
+              extra+=(LICENSE)
             elif [[ "$kind" == protonpass ]]; then
               cp -r dist/protonpass-notices dist/providers/protonpass-notices
               extra+=(protonpass-notices)
