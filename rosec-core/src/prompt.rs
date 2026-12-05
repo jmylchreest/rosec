@@ -83,7 +83,7 @@ pub struct PromptResponseReaders {
         ResponseChannel,
         std::io::Result<zeroize::Zeroizing<Vec<u8>>>,
     )>,
-    cancel: UnixStream,
+    cancel: Option<UnixStream>,
     workers: Vec<std::thread::JoinHandle<()>>,
 }
 
@@ -120,7 +120,7 @@ pub fn read_response_channels(
     let (cancel, watch) = UnixStream::pair()?;
     let mut readers = PromptResponseReaders {
         responses,
-        cancel,
+        cancel: Some(cancel),
         workers: Vec::with_capacity(2),
     };
     let private_sender = sender.clone();
@@ -179,8 +179,9 @@ impl<R: std::io::Read + std::os::fd::AsFd> std::io::Read for CancellableReader<R
 #[cfg(unix)]
 impl Drop for PromptResponseReaders {
     fn drop(&mut self) {
-        let _ = self.cancel.shutdown(std::net::Shutdown::Write);
-        // A helper descendant may still hold a writer to either response channel.
+        // Close the cancellation socket to wake both workers even if a helper
+        // descendant still holds a writer to either response channel.
+        drop(self.cancel.take());
         for worker in self.workers.drain(..) {
             let _ = worker.join();
         }
