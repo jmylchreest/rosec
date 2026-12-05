@@ -254,12 +254,17 @@ _plugin_dir := _data_dir + "/rosec/providers"
 _wasm_crates := "rosec-bitwarden-pm rosec-bitwarden-sm rosec-gnome-keyring rosec-keepassxc-file rosec-protonpass"
 
 # Bind the native host to the exact source-built providers before installation.
-install: build-wasm
+install:
   #!/usr/bin/env bash
   set -euo pipefail
   stage=$(mktemp -d)
   trap 'rm -rf -- "$stage"' EXIT
-  provider_dir=$(bash contrib/stage-source-providers.sh "$stage" /usr/local/lib/rosec/providers {{ _wasm_crates }})
+  # Keep each guest paired with the policy from this checkout through staging.
+  provider_dir=$(
+    export CARGO_TARGET_DIR="$stage/wasm-target"
+    just build-wasm >&2
+    bash contrib/stage-source-providers.sh "$stage" /usr/local/lib/rosec/providers {{ _wasm_crates }}
+  )
   # A build in the shared Cargo target can replace executables after Cargo reports them.
   CARGO_TARGET_DIR="$stage/native-target" ROSEC_PACKAGED_PROVIDERS="$stage/manifest.json" \
     just build-release json-render-diagnostics > "$stage/artifacts.jsonl"

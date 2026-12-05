@@ -17,6 +17,8 @@ printf '#!/bin/sh\nexec "$@"\n' > tools/sudo
 chmod +x tools/sudo
 export ROSEC_TEST_REAL_CARGO=$(command -v cargo)
 export ROSEC_TEST_SHARED_TARGET="$CARGO_TARGET_DIR"
+export ROSEC_TEST_WASM_OUTPUT="$fixture/built-wasm"
+mkdir -p "$ROSEC_TEST_WASM_OUTPUT" "$CARGO_TARGET_DIR/wasm32-wasip1/release"
 export PATH="$fixture/tools:$PATH"
 
 package() {
@@ -37,6 +39,7 @@ for crate in "${crates[@]}"; do
     touch "$crate/src/lib.rs"
     cp "$repo/$crate/$wasm.policy.toml" "$crate/"
     echo stale > "$crate/target/wasm32-wasip1/release/$wasm"
+    echo shared > "$CARGO_TARGET_DIR/wasm32-wasip1/release/$wasm"
     cargo generate-lockfile --manifest-path "$crate/Cargo.toml"
 done
 
@@ -46,6 +49,12 @@ cat > tools/cargo <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 "$ROSEC_TEST_REAL_CARGO" "$@"
+if [[ $1 == build && " $* " == *" --target wasm32-wasip1 "* ]]; then
+    [[ "$CARGO_TARGET_DIR" != "$ROSEC_TEST_SHARED_TARGET" ]]
+    for artifact in "$CARGO_TARGET_DIR"/wasm32-wasip1/release/*.wasm; do
+        cp "$artifact" "$ROSEC_TEST_WASM_OUTPUT/"
+    done
+fi
 if [[ -n ${ROSEC_PACKAGED_PROVIDERS:-} && $1 == build ]]; then
     env -u ROSEC_PACKAGED_PROVIDERS CARGO_TARGET_DIR="$ROSEC_TEST_SHARED_TARGET" \
         "$ROSEC_TEST_REAL_CARGO" "$@" >/dev/null
@@ -68,5 +77,6 @@ for name in rosec rosecd rosec-pam-unlock rosec-prompt; do
 done
 for crate in "${crates[@]}"; do
     wasm="${crate//-/_}.wasm"
-    cmp "$CARGO_TARGET_DIR/wasm32-wasip1/release/$wasm" "$DESTDIR/usr/local/lib/rosec/providers/"*/"$wasm"
+    [[ $(cat "$CARGO_TARGET_DIR/wasm32-wasip1/release/$wasm") == shared ]]
+    cmp "$ROSEC_TEST_WASM_OUTPUT/$wasm" "$DESTDIR/usr/local/lib/rosec/providers/"*/"$wasm"
 done
