@@ -22,7 +22,11 @@ main{padding:34px 0 64px;min-width:0}.trail{display:flex;flex-wrap:wrap;gap:.55e
 .prose .cli-code{display:inline-flex;align-items:center;gap:.5em;vertical-align:middle;margin-inline-start:.35em;padding:2px 6px;font:500 11px/1.5 var(--mono);letter-spacing:0;white-space:nowrap;color:var(--hot);border:1px solid var(--line);border-radius:4px;background:var(--tint)}
 .prose .cli-code code{font:700 12px/1.4 var(--mono);color:inherit;background:none;border-inline-start:1px solid var(--line);border-radius:0;padding:0 0 0 .5em}
 
-.prose :is(p,ul,ol,blockquote){max-width:76ch}.prose:has(#provider-declarations) td:first-child{width:32%}.prose:has(#provider-declarations) td+td a{color:var(--ink);text-decoration-color:var(--soft)}
+/* Keep prose, headings, and wide blocks on one responsive reading measure. */
+main > :is(.trail, article) { max-inline-size: 54rem }
+.prose .mermaid { text-align: center }
+.prose .mermaid svg { max-inline-size: 100%; block-size: auto }
+.prose:has(#provider-declarations) td:first-child{width:32%}.prose:has(#provider-declarations) td+td a{color:var(--ink);text-decoration-color:var(--soft)}
 
 /* The manual uses a warm signal color on neutral console surfaces. */
 :root { --hot:#76400b; --tint:#f6ead8 }

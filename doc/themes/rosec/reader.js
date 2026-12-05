@@ -82,3 +82,16 @@ function groupChapters() {
   nav.replaceChildren(fragment);
 }
 groupChapters();
+
+// Colophon supplies the renderer and its theme-aware initializer.
+if (document.querySelector(".prose .mermaid")) {
+  const reader = document.currentScript.src;
+  const renderer = document.createElement("script");
+  renderer.src = new URL("vendor/mermaid/mermaid.min.js", reader);
+  renderer.addEventListener("load", () => {
+    const init = document.createElement("script");
+    init.src = new URL("mermaid-init.js", reader);
+    document.head.append(init);
+  }, { once: true });
+  document.head.append(renderer);
+}
