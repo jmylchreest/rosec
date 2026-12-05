@@ -640,7 +640,7 @@ async fn hardware_wrapping_management_roundtrip() {
         .unwrap();
     let (server, state) = support::setup(vec![vault.clone()]).await;
     let mut config = state.live_config();
-    config.service.pam_allowed_providers = rosec_core::config::PamAllowedProviders::Local;
+    config.service.pam_allowed_providers = vec![rosec_core::config::ProviderClass::NativeVault];
     state.update_live_config(config);
     let client = zbus::Connection::session().await.unwrap();
     let management = zbus::Proxy::new(

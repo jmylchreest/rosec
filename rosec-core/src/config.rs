@@ -149,40 +149,33 @@ impl Default for SandboxConfig {
     }
 }
 
-/// Which providers may receive a password during PAM login or screen unlock.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+/// Runtime provider classes used to select providers for PAM unlock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub enum PamAllowedProviders {
-    /// Disable PAM auto-unlock.
-    #[serde(alias = "false")]
-    None,
-    /// Only restore snapshots with an explicit login-password enrollment (default).
-    #[default]
-    #[serde(alias = "enrolled")]
-    EnrolledOnly,
-    /// Also try unenrolled vaults that can check the password locally.
+pub enum ProviderClass {
+    /// Built-in Rosec vault.
+    NativeVault,
+    /// External provider whose primary password is checked locally.
     Local,
-    /// Also try unenrolled remote providers, which may use the Linux password online.
+    /// Provider whose primary password can be used online.
     Remote,
-    /// Try enrolled snapshots and both local and remote password authentication.
-    #[serde(alias = "true")]
-    All,
+    /// Additional class for an explicit login-password enrollment.
+    Enrolled,
 }
 
-fn deserialize_pam_allowed_providers<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<PamAllowedProviders, D::Error> {
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Value {
-        Named(PamAllowedProviders),
-        Boolean(bool),
+impl ProviderClass {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NativeVault => "native-vault",
+            Self::Local => "local",
+            Self::Remote => "remote",
+            Self::Enrolled => "enrolled",
+        }
     }
-    Ok(match Value::deserialize(deserializer)? {
-        Value::Named(mode) => mode,
-        Value::Boolean(true) => PamAllowedProviders::All,
-        Value::Boolean(false) => PamAllowedProviders::None,
-    })
+}
+
+fn default_pam_allowed_providers() -> Vec<ProviderClass> {
+    vec![ProviderClass::NativeVault, ProviderClass::Enrolled]
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -193,9 +186,9 @@ pub struct ServiceConfig {
     pub dedup_time_fallback: DedupTimeFallback,
     #[serde(default)]
     pub refresh_interval_secs: Option<u64>,
-    /// PAM provider selection. TOML booleans false and true select none and all.
-    #[serde(default, deserialize_with = "deserialize_pam_allowed_providers")]
-    pub pam_allowed_providers: PamAllowedProviders,
+    /// Allow PAM unlock for providers matching any listed class. An empty list disables it.
+    #[serde(default = "default_pam_allowed_providers")]
+    pub pam_allowed_providers: Vec<ProviderClass>,
     /// Provider ID for write operations (create_item, update_item, delete_item).
     /// If not set, defaults to the first provider that supports writes.
     #[serde(default)]
@@ -257,7 +250,7 @@ impl Default for ServiceConfig {
             dedup_time_fallback: default_dedup_time_fallback(),
             refresh_interval_secs: None,
             write_provider: None,
-            pam_allowed_providers: PamAllowedProviders::default(),
+            pam_allowed_providers: default_pam_allowed_providers(),
 
             wasm_prefer: WasmPreference::default(),
             wasm_verify: WasmVerify::default(),
@@ -920,15 +913,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pam_policy_defaults_and_aliases() {
-        use PamAllowedProviders::*;
+    fn pam_policy_defaults_and_arrays() {
+        use ProviderClass::*;
         for (settings, expected) in [
-            ("", EnrolledOnly),
-            ("pam_allowed_providers = 'enrolled'", EnrolledOnly),
-            ("pam_allowed_providers = 'local'", Local),
-            ("pam_allowed_providers = 'remote'", Remote),
-            ("pam_allowed_providers = true", All),
-            ("pam_allowed_providers = false", None),
+            ("", vec![NativeVault, Enrolled]),
+            ("pam_allowed_providers = []", vec![]),
+            (
+                "pam_allowed_providers = ['local', 'remote']",
+                vec![Local, Remote],
+            ),
         ] {
             let cfg: Config = toml::from_str(&format!("[service]\n{settings}")).unwrap();
             assert_eq!(cfg.service.pam_allowed_providers, expected);

@@ -43,8 +43,9 @@ pub async fn run() -> Result<()> {
                 .unwrap_or(false)
         };
 
+        let classes = crate::provider_classes(&proxy).await?;
         let any_experimental =
-            render_provider_table(&entries, &disabled, &is_experimental_kind, "");
+            render_provider_table(&entries, &classes, &disabled, &is_experimental_kind, "");
         println!(
             "\nCAPS: S=Sync W=Write s=Ssh K=KeyWrapping P=PasswordChange C=Cache N=Notifications F=Fido2"
         );

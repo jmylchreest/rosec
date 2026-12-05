@@ -277,8 +277,11 @@ mod tests {
         let config = &pages["config.md"];
         assert!(config.contains("`{name}`"));
         assert!(config.contains("## AutoLockPolicy"));
-        assert!(config.contains("## PamAllowedProviders"));
-        assert!(config.contains("| `service.pam_allowed_providers` | `enrolled-only`"));
+        assert!(config.contains("## ProviderClass"));
+        assert!(
+            config
+                .contains("| `service.pam_allowed_providers` | `[\"native-vault\", \"enrolled\"]`")
+        );
         assert!(config.contains("## WasmTrustedKey"));
         assert!(config.contains("| `bundled`"));
         assert!(config.contains("| `autolock.on_session_lock` | `false`"));

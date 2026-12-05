@@ -69,8 +69,9 @@ pub async fn run() -> Result<()> {
         };
 
         // Indented two spaces to sit under the "Providers" heading.
+        let classes = crate::provider_classes(&proxy).await?;
         let any_experimental =
-            render_provider_table(&providers, &disabled, &is_experimental_kind, "  ");
+            render_provider_table(&providers, &classes, &disabled, &is_experimental_kind, "  ");
         if any_experimental {
             println!("  *: experimental provider — interfaces and behaviour may change");
         }
