@@ -12,14 +12,10 @@ def run(*args, cwd=None):
     return subprocess.check_output(args, cwd=cwd, text=True)
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("notices", type=Path, help="new output directory")
-    args = parser.parse_args()
+def collect_notices(notices, *, exist_ok=False):
     root = Path(__file__).resolve().parents[1]
     guest = root / "rosec-protonpass"
-    notices = args.notices.resolve()
-    notices.mkdir(parents=True)
+    notices.mkdir(parents=True, exist_ok=exist_ok)
     for name in ("LICENSE", "UPSTREAM.txt"):
         shutil.copyfile(guest / name, notices / name)
     metadata = json.loads(run("cargo", "metadata", "--locked", "--offline", "--format-version", "1", "--filter-platform", "wasm32-wasip1", cwd=guest))
@@ -65,6 +61,13 @@ def main():
         f"Source commit: {commit}\nRepository: https://github.com/jmylchreest/rosec\n"
     )
     print(f"Collected {len(inventory)} dependency notices at {notices}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("notices", type=Path, help="new output directory")
+    args = parser.parse_args()
+    collect_notices(args.notices.resolve())
 
 
 if __name__ == "__main__":
