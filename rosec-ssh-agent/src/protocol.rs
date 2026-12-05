@@ -52,6 +52,9 @@ pub struct Limits {
     pub max_frame: NonZeroUsize,
     pub connections: NonZeroUsize,
     pub sign_requests: NonZeroUsize,
+    /// Time a connection may wait between requests.
+    pub idle_timeout: Duration,
+    /// Time to finish reading a started frame or write a response.
     pub io_timeout: Duration,
     pub backend_timeout: Duration,
 }
@@ -62,6 +65,7 @@ impl Default for Limits {
             max_frame: NonZeroUsize::new(256 * 1024).unwrap_or(NonZeroUsize::MIN),
             connections: NonZeroUsize::new(64).unwrap_or(NonZeroUsize::MIN),
             sign_requests: NonZeroUsize::new(8).unwrap_or(NonZeroUsize::MIN),
+            idle_timeout: Duration::from_secs(5 * 60),
             io_timeout: Duration::from_secs(60),
             backend_timeout: Duration::from_secs(180),
         }
@@ -175,7 +179,7 @@ async fn serve_connection(
 ) -> io::Result<()> {
     loop {
         let mut header = [0; 4];
-        if stream.read(&mut header[..1]).await? == 0 {
+        if timeout(limits.idle_timeout, stream.read(&mut header[..1])).await?? == 0 {
             return Ok(());
         }
         let frame = timeout(limits.io_timeout, async {

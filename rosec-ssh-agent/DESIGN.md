@@ -63,9 +63,9 @@ before allocating or slicing. Require complete fields and reject surplus bytes
 in supported request formats. Return generic failure for valid, unsupported
 requests, including unknown extensions. A truncated or oversized frame ends
 only its connection. Bound connections, in-flight confirmations, frame I/O and
-response size. Start the read deadline at the first byte of each frame so
-clients can reuse an idle connection. Set the actual defaults after checking large legitimate sign
-requests with OpenSSH. Use checked lengths and clear inbound frame buffers,
+response size. A separate five-minute idle timeout releases connection slots
+between requests. The one-minute frame deadline starts at the first byte.
+Check these defaults against large legitimate sign requests with OpenSSH. Use checked lengths and clear inbound frame buffers,
 since unsupported requests can still contain private key data. Never log raw
 request data, private keys, or passphrases.
 

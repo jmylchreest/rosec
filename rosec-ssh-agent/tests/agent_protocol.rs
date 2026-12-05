@@ -429,3 +429,56 @@ async fn unchanged_identity_survives_unrelated_snapshot_refresh() {
     Verifier::verify(&public, DATA, &signature).unwrap();
     assert_eq!(store.read().unwrap().unique_count(), 2);
 }
+
+#[tokio::test(start_paused = true)]
+async fn idle_clients_release_full_listener_capacity() {
+    use std::num::NonZeroUsize;
+
+    use rosec_ssh_agent::protocol::{Limits, serve};
+    use tokio::net::UnixListener;
+
+    let store = KeyStore::new();
+    let public = add_key(&store, Algorithm::Ed25519, false);
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("agent.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    let limits = Limits {
+        connections: NonZeroUsize::new(2).unwrap(),
+        idle_timeout: Duration::from_secs(2),
+        ..Limits::default()
+    };
+    let server = tokio::spawn(serve(listener, SshAgent::new(store, path.clone()), limits));
+
+    let mut idle_clients = Vec::new();
+    for _ in 0..limits.connections.get() {
+        let mut client = UnixStream::connect(&path).await.unwrap();
+        assert_ne!(request(&mut client, LIST).await, EMPTY_LIST);
+        idle_clients.push(client);
+    }
+
+    let mut waiting = UnixStream::connect(&path).await.unwrap();
+    let mut checked = tokio::spawn(async move {
+        assert_ne!(request(&mut waiting, LIST).await, EMPTY_LIST);
+        let reply = request(&mut waiting, &sign_request(&public, 0)).await;
+        assert_eq!(reply[0], 14);
+        let signature = Signature::try_from(&reply[5..]).unwrap();
+        Verifier::verify(&public, DATA, &signature).unwrap();
+    });
+    assert!(
+        timeout(limits.idle_timeout / 2, &mut checked)
+            .await
+            .is_err()
+    );
+    timeout(LIMIT, checked).await.unwrap().unwrap();
+
+    for mut client in idle_clients {
+        assert_eq!(
+            timeout(LIMIT, client.read(&mut [0]))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+    }
+    server.abort();
+}
