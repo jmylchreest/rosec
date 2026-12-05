@@ -183,7 +183,8 @@ echo 'PASS: standalone user helper unlocked via the system verifier'
 # Verify plain CLI unlock of a native vault as the ordinary user.
 as_user /opt/rosec/bin/rosec lock
 wait_locked true
-as_user timeout 45 python3 /src/support/cli_enrollment.py native-unlock
+install -m644 /src/support/{cli_enrollment.py,bitwarden-enrollment.json} /tmp/
+as_user timeout 45 python3 /tmp/cli_enrollment.py native-unlock
 wait_locked false
 echo 'PASS: ordinary user unlocked a native vault through the source-installed CLI'
 
@@ -225,7 +226,6 @@ wait "$daemon" || true
 ip link set lo up
 as_user mkdir -p "$XDG_DATA_HOME/rosec/providers"
 install -m644 -o1000 /src/providers/* "$XDG_DATA_HOME/rosec/providers/"
-install -m644 /src/support/{cli_enrollment.py,bitwarden-enrollment.json} /tmp/
 cat > /tmp/cached.toml <<'TOML'
 [service]
 wasm_verify = "disabled"
