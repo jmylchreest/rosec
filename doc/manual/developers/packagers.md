@@ -70,7 +70,7 @@ flowchart TD
     guests["Five guest crates and their lockfiles"] --> wasm["Release WASM modules"]
     wasm --> bundles["Staged modules and policy sidecars"]
     policies["Policies from the same checkout"] --> bundles
-    tool["Native rosec-package-wasm, manifest only"] --> manifest["Trust manifest with final install paths"]
+    tool["Native rosec-package-wasm stage"] --> manifest["Trust manifest with final install paths"]
     bundles --> manifest
     manifest --> host["Native Cargo build embeds hashes"]
     host --> stage["Stage the four executables reported by Cargo"]
@@ -78,9 +78,9 @@ flowchart TD
     stage --> install
 ```
 
-1. The recipe builds the five providers into a temporary Cargo target directory and copies each finished module beside its policy. Apply any stripping or optimization before hashing.
-2. Cargo builds `rosec-package-wasm` for `host-tuple` with `--no-default-features`. This build provides `manifest` using Rust hashing and JSON dependencies. The default `signing` feature adds `rosec-wasm`, Minisign, and password prompting for the [signing commands](../wasm-provider-guide/signing/).
-3. The source installer hashes an initial manifest to name the provider directory under `/usr/local/lib/rosec/providers/`. It then generates the manifest again with that directory in every install path. A distro with fixed paths can generate the manifest once, as in the example above.
+1. The recipe builds the five providers into a temporary Cargo target directory and records the artifact paths Cargo reports. Apply any stripping or optimization before hashing.
+2. Cargo builds `rosec-package-wasm` for `host-tuple` with `--no-default-features`. This build provides `stage` and `manifest` using Rust hashing and JSON dependencies. The default `signing` feature adds `rosec-wasm`, Minisign, and password prompting for the [signing commands](../wasm-provider-guide/signing/).
+3. The `stage` command reads the Cargo build messages, copies each requested module beside its policy from the same checkout, and hashes an initial manifest to name the provider directory under `/usr/local/lib/rosec/providers/`. It then generates the manifest again with that directory in every install path. A distro with fixed paths can generate the manifest once, as in the example above.
 4. The recipe sets `ROSEC_PACKAGED_PROVIDERS` to the final JSON file for the native build. The `rosec-wasm` build script embeds those paths and hashes in the host. Cargo reports the exact native executable paths, which the installer uses to stage the four binaries.
 5. The privileged step installs the matching provider set, binaries, and identity-verifier activation files. At load time the host checks the installed path and both file hashes. If you change a module, policy, or install path, regenerate the manifest and rebuild the host.
 

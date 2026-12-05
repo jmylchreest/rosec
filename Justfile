@@ -104,12 +104,12 @@ build-release format='human':
   cargo build --release --locked "${bins[@]}" --message-format={{ quote(format) }}
 
 # Build WASM provider plugins (requires wasm32-wasip1 target)
-build-wasm:
-  cargo build --locked --target wasm32-wasip1 --release --manifest-path rosec-bitwarden-pm/Cargo.toml
-  cargo build --locked --target wasm32-wasip1 --release --manifest-path rosec-bitwarden-sm/Cargo.toml
-  cargo build --locked --target wasm32-wasip1 --release --manifest-path rosec-gnome-keyring/Cargo.toml
-  cargo build --locked --target wasm32-wasip1 --release --manifest-path rosec-keepassxc-file/Cargo.toml
-  cargo build --locked --target wasm32-wasip1 --release --manifest-path rosec-protonpass/Cargo.toml
+build-wasm format='human':
+  #!/usr/bin/env bash
+  set -euo pipefail
+  for crate in {{ _wasm_crates }}; do
+    cargo build --locked --target wasm32-wasip1 --release --manifest-path "$crate/Cargo.toml" --message-format={{ quote(format) }}
+  done
 
 # Run all tests
 test:
@@ -249,8 +249,7 @@ sign-wasm:
 _data_dir := env_var_or_default("XDG_DATA_HOME", env_var_or_default("HOME", "") + "/.local/share")
 _plugin_dir := _data_dir + "/rosec/providers"
 
-# WASM plugins (manifest-path, lowercase artifact stem).  Kept in lockstep
-# with build-wasm.
+# Production guest directories for the WASM build and source installation.
 _wasm_crates := "rosec-bitwarden-pm rosec-bitwarden-sm rosec-gnome-keyring rosec-keepassxc-file rosec-protonpass"
 
 # Bind the native host to the exact source-built providers before installation.
@@ -260,16 +259,14 @@ install:
   stage=$(mktemp -d)
   trap 'rm -rf -- "$stage"' EXIT
   # Keep each guest paired with the policy from this checkout through staging.
-  provider_dir=$(
-    export CARGO_TARGET_DIR="$stage/wasm-target"
-    just build-wasm >&2
-    bash contrib/stage-source-providers.sh "$stage" /usr/local/lib/rosec/providers {{ _wasm_crates }}
-  )
+  CARGO_TARGET_DIR="$stage/wasm-target" just build-wasm json-render-diagnostics > "$stage/guests.jsonl"
+  provider_dir=$(cargo run --quiet --locked --target host-tuple -p rosec-tools --no-default-features --bin rosec-package-wasm -- \
+    stage --output "$stage/bundle" --install-dir /usr/local/lib/rosec/providers {{ _wasm_crates }} < "$stage/guests.jsonl")
   # A build in the shared Cargo target can replace executables after Cargo reports them.
-  CARGO_TARGET_DIR="$stage/native-target" ROSEC_PACKAGED_PROVIDERS="$stage/manifest.json" \
+  CARGO_TARGET_DIR="$stage/native-target" ROSEC_PACKAGED_PROVIDERS="$stage/bundle/manifest.json" \
     just build-release json-render-diagnostics > "$stage/artifacts.jsonl"
   cargo run --quiet --locked --target host-tuple -p rosec-tools --no-default-features --example stage-source-binaries -- "$stage/bin" {{ _native_bins }} < "$stage/artifacts.jsonl"
-  sudo make -C contrib/pam install-cli CLI_BUILD_DIR="$stage/bin" CLI_BUNDLE_DIR="$stage/providers" CLI_PROVIDER_DIR="$provider_dir"
+  sudo make -C contrib/pam install-cli CLI_BUILD_DIR="$stage/bin" CLI_BUNDLE_DIR="$stage/bundle/providers" CLI_PROVIDER_DIR="$provider_dir"
   echo "Installed the native binaries, verified providers and system-bus identity verifier."
   echo "Reload the system bus configuration and systemd units as described in doc/manual/installation/from-source.md."
 

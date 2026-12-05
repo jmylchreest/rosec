@@ -2,21 +2,20 @@ use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
     fs::File,
     io::Read,
     path::{Component, Path},
 };
 
 #[derive(Serialize)]
-struct Entry<'a> {
-    path: &'a str,
+pub(crate) struct Entry {
+    pub path: std::path::PathBuf,
     wasm_sha256: String,
     policy_sha256: String,
 }
 
-fn hash(path: &str) -> Result<String> {
-    let mut file = File::open(path).with_context(|| format!("opening {path}"))?;
+fn hash(path: &Path) -> Result<String> {
+    let mut file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
     let mut digest = Sha256::new();
     let mut buffer = [0; 65536];
     loop {
@@ -29,30 +28,46 @@ fn hash(path: &str) -> Result<String> {
     Ok(data_encoding::HEXLOWER.encode(&digest.finalize()))
 }
 
-pub fn manifest(bundles: &[String]) -> Result<String> {
-    let mut entries = BTreeMap::new();
-    let (triples, remainder) = bundles.as_chunks::<3>();
-    ensure!(remainder.is_empty(), "incomplete provider bundle");
-    for [wasm, policy, installed] in triples {
-        let path = Path::new(installed);
+impl Entry {
+    pub fn from_files(path: &Path, wasm: &Path, policy: &Path) -> Result<Self> {
         ensure!(
             path.is_absolute() && !path.components().any(|c| c == Component::ParentDir),
-            "install path must be absolute without '..': {installed}"
+            "install path must be absolute without '..': {}",
+            path.display()
         );
+        Ok(Self {
+            path: path.to_owned(),
+            wasm_sha256: hash(wasm)?,
+            policy_sha256: hash(policy)?,
+        })
+    }
+}
+
+pub fn manifest(bundles: &[String]) -> Result<String> {
+    let (triples, remainder) = bundles.as_chunks::<3>();
+    ensure!(remainder.is_empty(), "incomplete provider bundle");
+    let mut entries = Vec::new();
+    for [wasm, policy, installed] in triples {
+        entries.push(Entry::from_files(
+            installed.as_ref(),
+            wasm.as_ref(),
+            policy.as_ref(),
+        )?);
+    }
+    render(&mut entries)
+}
+
+pub fn render(entries: &mut [Entry]) -> Result<String> {
+    // Sort by the literal UTF-8 path for compatibility with existing manifests.
+    entries.sort_by(|a, b| a.path.as_os_str().cmp(b.path.as_os_str()));
+    for pair in entries.windows(2) {
         ensure!(
-            !entries.contains_key(installed),
-            "duplicate install path: {installed}"
-        );
-        entries.insert(
-            installed,
-            Entry {
-                path: installed,
-                wasm_sha256: hash(wasm)?,
-                policy_sha256: hash(policy)?,
-            },
+            pair[0].path.as_os_str() != pair[1].path.as_os_str(),
+            "duplicate install path: {}",
+            pair[0].path.display()
         );
     }
-    let json = serde_json::to_string_pretty(&entries.into_values().collect::<Vec<_>>())?;
+    let json = serde_json::to_string_pretty(entries)?;
     // The source-install directory name hashes these exact bytes, including
     // the original manifest writer's ASCII escaping of non-ASCII paths.
     use std::fmt::Write;

@@ -19,7 +19,7 @@ Build the native packaging tool from the repository root. With the default Cargo
 cargo build --locked --release -p rosec-tools --bin rosec-package-wasm
 ```
 
-The default build provides `keygen`, `sign`, `verify`, and `manifest`. Use the first three for signed bundles. Use `manifest` to record exact install paths and SHA-256 hashes for a source-built host. The [packagers’ guide](../../packagers/#how-provider-packages-establish-trust) gives the manifest-only build command and its inputs.
+The default build provides `keygen`, `sign`, `verify`, `manifest`, and `stage`. Use the first three for signed bundles. Use `manifest` to record exact install paths and SHA-256 hashes for a source-built host. The [packagers’ guide](../../packagers/#how-provider-packages-establish-trust) describes the source installation’s `stage` command and how to build the tool without signing dependencies.
 
 ### `keygen` — create your signing keypair (once)
 

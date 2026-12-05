@@ -12,7 +12,6 @@ export CARGO_TARGET_DIR="$fixture/custom target"
 export DESTDIR="$fixture/installed"
 cp "$repo/Justfile" .
 cp -r "$repo/contrib/pam" contrib/
-cp "$repo"/contrib/{stage-source-providers.sh,cargo-target-dir.sh} contrib/
 printf '#!/bin/sh\nexec "$@"\n' > tools/sudo
 chmod +x tools/sudo
 export ROSEC_TEST_REPO="$repo"
@@ -50,8 +49,8 @@ cat > tools/cargo <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 if [[ $1 == run && " $* " == *" -p rosec-tools "* ]]; then
-    cd "$ROSEC_TEST_REPO"
-    exec "$ROSEC_TEST_REAL_CARGO" "$@"
+    shift
+    exec "$ROSEC_TEST_REAL_CARGO" run --manifest-path "$ROSEC_TEST_REPO/rosec-tools/Cargo.toml" "$@"
 fi
 "$ROSEC_TEST_REAL_CARGO" "$@"
 if [[ $1 == build && " $* " == *" --target wasm32-wasip1 "* ]]; then
@@ -98,3 +97,12 @@ done
 cargo run --quiet --locked --target host-tuple --manifest-path "$repo/rosec-tools/Cargo.toml" --no-default-features \
     --bin rosec-package-wasm -- manifest "${bundles[@]}" > expected.json
 cmp expected.json "$ROSEC_TEST_WASM_OUTPUT/host-manifest.json"
+
+# The generation name must match the previous installer's canonical manifest hash.
+for ((i=3; i<${#bundles[@]}; i+=4)); do
+    bundles[i]="/usr/local/lib/rosec/providers/${bundles[i]##*/}"
+done
+cargo run --quiet --locked --target host-tuple --manifest-path "$repo/rosec-tools/Cargo.toml" --no-default-features \
+    --bin rosec-package-wasm -- manifest "${bundles[@]}" > initial.json
+digest=$(sha256sum initial.json)
+[[ $(basename "${generation_dirs[0]}") == "${digest%% *}" ]]
