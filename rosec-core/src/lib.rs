@@ -7,6 +7,7 @@ use zeroize::Zeroizing;
 
 pub mod changes;
 pub mod config;
+mod config_diagnostic;
 pub mod config_edit;
 pub mod config_keys;
 pub mod config_load;

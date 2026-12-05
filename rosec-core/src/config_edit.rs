@@ -116,9 +116,7 @@ pub fn write_collections(
     }
 
     let raw = read_or_empty(config_path)?;
-    let mut doc: DocumentMut = raw
-        .parse()
-        .map_err(|_| anyhow::anyhow!("invalid config TOML (values omitted)"))?;
+    let mut doc = parse_document(config_path, &raw)?;
     let mut tables = toml_edit::ArrayOfTables::new();
     for collection in collections {
         let mut table = Table::new();
@@ -263,7 +261,7 @@ pub fn add_provider(
 ) -> Result<()> {
     let _lock = lock_config(config_path)?;
     let raw = read_or_empty(config_path)?;
-    let mut doc: DocumentMut = raw.parse().context("failed to parse config as TOML")?;
+    let mut doc = parse_document(config_path, &raw)?;
 
     if provider_ids(&doc).any(|existing| existing == id) {
         bail!(
@@ -355,7 +353,7 @@ pub fn remove_matching_provider(
         "config too large"
     );
     let before = detach::fingerprint(&source, raw.as_bytes())?;
-    ensure_matching_provider(&raw, expected)?;
+    ensure_matching_provider(config_path, &raw, expected)?;
     let updated = without_provider(config_path, &raw, &expected.id)?.to_string();
     let (path, tmp) = prepare_doc(config_path, &updated, Some(source))?;
     anyhow::ensure!(
@@ -370,9 +368,16 @@ pub fn remove_matching_provider(
     Ok(())
 }
 
-fn ensure_matching_provider(raw: &str, expected: &crate::config::ProviderEntry) -> Result<()> {
+fn ensure_matching_provider(
+    config_path: &Path,
+    raw: &str,
+    expected: &crate::config::ProviderEntry,
+) -> Result<()> {
     let root: crate::config::Config =
-        toml::from_str(raw).map_err(|_| anyhow::anyhow!("invalid root config (values omitted)"))?;
+        serde_path_to_error::deserialize(toml::de::Deserializer::parse(raw).map_err(|error| {
+            crate::config_diagnostic::syntax_error(config_path, raw, error.span())
+        })?)
+        .map_err(|error| crate::config_diagnostic::typed_error(config_path, error.path()))?;
     let current = root
         .provider
         .iter()
@@ -391,16 +396,20 @@ pub fn check_provider_removable(
 ) -> Result<()> {
     let raw = read_or_empty(config_path)?;
     let id = &expected.id;
-    without_provider(config_path, &raw, id).with_context(|| format!("provider '{id}' must be removable from the root config; edit the defining include for an inherited provider"))?;
-    ensure_matching_provider(&raw, expected)?;
+    without_provider(config_path, &raw, id).context("provider must be removable from the root config; edit the defining include for an inherited provider")?;
+    ensure_matching_provider(config_path, &raw, expected)?;
     std::fs::OpenOptions::new().write(true).open(config_path)?;
     Ok(())
 }
 
+fn parse_document(config_path: &Path, raw: &str) -> Result<DocumentMut> {
+    raw.parse().map_err(|error: toml_edit::TomlError| {
+        crate::config_diagnostic::syntax_error(config_path, raw, error.span())
+    })
+}
+
 fn without_provider(config_path: &Path, raw: &str, id: &str) -> Result<DocumentMut> {
-    let mut doc: DocumentMut = raw
-        .parse()
-        .map_err(|_| anyhow::anyhow!("invalid root config (values omitted)"))?;
+    let mut doc = parse_document(config_path, raw)?;
     remove_array_entry(&mut doc, "provider", id, config_path)?;
     if doc.contains_key("include") && !doc.contains_key("provider") {
         doc["provider"] = value(toml_edit::Array::new());
@@ -416,7 +425,7 @@ fn without_provider(config_path: &Path, raw: &str, id: &str) -> Result<DocumentM
 pub fn set_provider_enabled(config_path: &Path, id: &str, enabled: bool) -> Result<()> {
     let _lock = lock_config(config_path)?;
     let raw = read_or_empty(config_path)?;
-    let mut doc: DocumentMut = raw.parse().context("failed to parse config as TOML")?;
+    let mut doc = parse_document(config_path, &raw)?;
 
     let array = doc
         .get_mut("provider")
@@ -487,7 +496,7 @@ pub fn set_value(config_path: &Path, key: &str, value_str: &str) -> Result<()> {
 
     let _lock = lock_config(config_path)?;
     let raw = read_or_empty(config_path)?;
-    let mut doc: DocumentMut = raw.parse().context("failed to parse config as TOML")?;
+    let mut doc = parse_document(config_path, &raw)?;
 
     let table = doc
         .entry(section)
@@ -502,9 +511,9 @@ pub fn set_value(config_path: &Path, key: &str, value_str: &str) -> Result<()> {
     let item = if key == "service.pam_allowed_providers" {
         use crate::config::ProviderClass;
         use serde::Deserialize;
-        let classes =
-            Vec::<ProviderClass>::deserialize(toml::de::ValueDeserializer::parse(value_str)?)
-                .context("expected an array of native-vault, local, remote or enrolled")?;
+        let classes = toml::de::ValueDeserializer::parse(value_str)
+            .and_then(Vec::<ProviderClass>::deserialize)
+            .map_err(|_| crate::config_diagnostic::pam_error(config_path))?;
         value(
             classes
                 .into_iter()
