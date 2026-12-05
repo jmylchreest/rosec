@@ -15,7 +15,7 @@ pkgrel=1
 pkgdesc="Bitwarden Secrets Manager provider for rosec (sync) (prebuilt)"
 arch=('any')
 url="https://github.com/jmylchreest/rosec"
-license=('MIT')
+license=('LicenseRef-Bitwarden-SDK')
 depends=(
     'rosec>=@VERSION@'
 )
@@ -28,6 +28,8 @@ source=(
 sha256sums=('@WASM_SHA256@')
 
 package() {
+    install -Dm644 "${srcdir}/LICENSE-Bitwarden-SDK" \
+        "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE-Bitwarden-SDK"
     install -Dm644 "${srcdir}/rosec_bitwarden_sm.wasm" \
         "${pkgdir}/usr/lib/rosec/providers/rosec_bitwarden_sm.wasm"
     install -Dm644 "${srcdir}/rosec_bitwarden_sm.wasm.policy.toml" \

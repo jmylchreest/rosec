@@ -16,7 +16,7 @@ pkgdesc="Multi-provider Secret Service daemon with SSH agent, FUSE mount, and PA
 arch=('x86_64' 'aarch64')
 url="https://github.com/jmylchreest/rosec"
 backup=('etc/pam.d/rosec-enroll')
-license=('MIT')
+license=('MIT' 'LicenseRef-Bitwarden-SDK')
 # Disable GCC LTO: makepkg appends -flto=auto to CFLAGS which produces
 # GCC LTO IR in vendored C static libs (zstd, ittapi, wasmtime helpers).
 # rust-lld cannot link GCC LTO objects, causing undefined symbol errors.
@@ -182,6 +182,8 @@ package() {
         "${pkgdir}/usr/lib/rosec/providers/rosec_bitwarden_pm.wasm"
     install -Dm644 rosec-bitwarden-pm/rosec_bitwarden_pm.wasm.policy.toml \
         "${pkgdir}/usr/lib/rosec/providers/rosec_bitwarden_pm.wasm.policy.toml"
+    install -Dm644 rosec-bitwarden-sm/LICENSE-Bitwarden-SDK \
+        "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE-Bitwarden-SDK"
     install -Dm644 rosec-bitwarden-sm/target/wasm32-wasip1/release/rosec_bitwarden_sm.wasm \
         "${pkgdir}/usr/lib/rosec/providers/rosec_bitwarden_sm.wasm"
     install -Dm644 rosec-bitwarden-sm/rosec_bitwarden_sm.wasm.policy.toml \

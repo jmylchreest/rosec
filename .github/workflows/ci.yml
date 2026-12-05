@@ -39,6 +39,9 @@ jobs:
       - name: Cache Cargo registry and build artifacts
         uses: Swatinem/rust-cache@v2
 
+      - name: Test release asset collection and AUR rendering
+        run: bash tests/test_release_assets.sh
+
       - name: Run tests
         run: dbus-run-session -- cargo test --workspace --locked
 

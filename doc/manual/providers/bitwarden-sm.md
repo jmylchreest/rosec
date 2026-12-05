@@ -6,7 +6,7 @@ title: "Bitwarden Secrets Manager Provider"
 
 The `bitwarden-sm` provider connects rosec to a [Bitwarden Secrets Manager](https://bitwarden.com/products/secrets-manager/) project using a machine account access token. It is designed for server or CI/CD use cases where secrets need to be available to automated processes without a human entering a master password interactively.
 
-> **License note:** The provider crate is licensed under the [Bitwarden SDK License Agreement](https://github.com/bitwarden/sdk/blob/main/LICENSE), which is not OSI-approved. The SM provider is shipped as a separate WASM plugin (`rosec_bitwarden_sm.wasm`) and can be excluded at package time.
+> **License note:** The provider crate is licensed under the [Bitwarden SDK License Agreement](https://github.com/bitwarden/sdk-sm/blob/db735a12a8da505d99bec9498e3b21b4584acc6c/LICENSE), which is not OSI-approved. The SM provider is shipped as a separate WASM plugin (`rosec_bitwarden_sm.wasm`) and can be excluded at package time.
 
 [Provider support](#provider-support) · [Compare providers](../capabilities/#provider-declarations)
 

@@ -28,6 +28,9 @@ jobs:
         with:
           workspaces: fuzz
 
+      - name: Verify the fuzz workspace lockfile
+        run: cargo fetch --locked --manifest-path fuzz/Cargo.toml
+
       - name: Install cargo-fuzz
         run: cargo install cargo-fuzz --locked
 
