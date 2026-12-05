@@ -41,6 +41,7 @@ For the latest source build, `rosec-git` bundles all WASM providers, including P
 ```bash
 git clone https://github.com/jmylchreest/rosec
 cd rosec
+rustup target add wasm32-wasip1
 just install        # builds as your user, then uses sudo to install the CLI and identity verifier
 ```
 
