@@ -42,6 +42,7 @@ for crate in "${crates[@]}"; do
     echo shared > "$CARGO_TARGET_DIR/wasm32-wasip1/release/$wasm"
     cargo generate-lockfile --manifest-path "$crate/Cargo.toml"
 done
+cp "$repo/LICENSE" .
 
 # Rebuild the shared executable after Cargo has reported the paired executable
 # and before the install recipe can stage it.
@@ -89,6 +90,7 @@ done
 # Reconstruct the expected host input from the bytes and paths actually installed.
 generation_dirs=("$DESTDIR/usr/local/lib/rosec/providers/"*/)
 [[ ${#generation_dirs[@]} == 1 ]]
+cmp LICENSE "${generation_dirs[0]}/LICENSE-rosec"
 bundles=()
 for crate in "${crates[@]}"; do
     wasm="${generation_dirs[0]}${crate//-/_}.wasm"

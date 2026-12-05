@@ -422,7 +422,10 @@ jobs:
             base="rosec_${kind//-/_}"
             ARCHIVE="rosec-provider-${kind}-${VERSION}.wasm.tar.gz"
             extra=(SOURCE.txt)
-            if [[ "$kind" == protonpass ]]; then
+            if [[ "$kind" == bitwarden-sm ]]; then
+              cp LICENSE dist/providers/
+              extra+=(LICENSE)
+            elif [[ "$kind" == protonpass ]]; then
               cp -r dist/protonpass-notices dist/providers/protonpass-notices
               extra+=(protonpass-notices)
             fi
@@ -444,7 +447,7 @@ jobs:
           if-no-files-found: error
 
   # ---------------------------------------------------------------------------
-  # SBOM — CycloneDX JSON, generated once (architecture-independent)
+  # CLI SBOM — host-target Rust dependencies, including transitive dependencies
   # ---------------------------------------------------------------------------
   build-sbom:
     name: Generate SBOM
@@ -476,13 +479,12 @@ jobs:
       - name: Install cargo-cyclonedx
         run: command -v cargo-cyclonedx >/dev/null || cargo install cargo-cyclonedx --locked
 
-      - name: Generate SBOM
+      - name: Generate CLI dependency SBOM
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
         run: |
-          VERSION=${{ needs.prepare.outputs.version }}
-          # --all generates one .cdx.json per workspace crate; pick the top-level
-          # CLI crate (rosec) which transitively covers all dependencies
-          cargo cyclonedx --format json --all
-          mv rosec/rosec.cdx.json "rosec-${VERSION}.sbom.cdx.json"
+          cargo cyclonedx --format json --all --override-filename=bom
+          mv rosec/bom.json "rosec-cli-${VERSION}.sbom.cdx.json"
 
       - name: Upload SBOM artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -523,13 +525,7 @@ jobs:
           path: artifacts
 
       - name: Collect release assets
-        run: |
-          mkdir -p release
-          find artifacts -type f \( -name "*.tar.gz" -o -name "*.sha256" \) \
-            -exec cp {} release/ \;
-          cat release/*.sha256 > release/checksums.txt
-          rm -f release/*.sha256
-          ls -lh release/
+        run: bash contrib/collect-release-assets.sh artifacts release
 
       - name: Delete existing snapshot release and tag
         run: |
@@ -587,13 +583,7 @@ jobs:
           path: artifacts
 
       - name: Collect release assets
-        run: |
-          mkdir -p release
-          find artifacts -type f \( -name "*.tar.gz" -o -name "*.sha256" \) \
-            -exec cp {} release/ \;
-          cat release/*.sha256 > release/checksums.txt
-          rm -f release/*.sha256
-          ls -lh release/
+        run: bash contrib/collect-release-assets.sh artifacts release
 
       - name: Create GitHub release
         uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3
@@ -627,25 +617,17 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Download x86_64 artifact (for PKGBUILD checksum)
+      - name: Download GNU release artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: rosec-x86_64-unknown-linux-gnu
+          pattern: rosec-*-unknown-linux-gnu
+          merge-multiple: true
           path: artifacts
 
-      - name: Compute checksums for PKGBUILD
-        id: checksums
-        run: |
-          X86_64_SHA=$(awk '{print $1}' artifacts/rosec-*-x86_64-unknown-linux-gnu.tar.gz.sha256)
-          echo "x86_64_sha=${X86_64_SHA}" >> "$GITHUB_OUTPUT"
-
-      - name: Render PKGBUILD from template
-        run: |
-          VERSION="${{ needs.prepare.outputs.version }}"
-          sed \
-            -e "s|@VERSION@|${VERSION}|g" \
-            -e "s|@X86_64_SHA256@|${{ steps.checksums.outputs.x86_64_sha }}|g" \
-            contrib/aur/PKGBUILD-bin > "$GITHUB_WORKSPACE/PKGBUILD-rendered"
+      - name: Render PKGBUILD from verified native checksums
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: bash contrib/aur/render-binary-pkgbuild.sh contrib/aur/PKGBUILD-bin "$VERSION" artifacts > PKGBUILD-rendered
 
       - name: Publish to AUR
         uses: KSXGitHub/github-actions-deploy-aur@084b0d9b15415bf9cdb65d44dad1efe37a354050 # v4.2.0
@@ -679,25 +661,17 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Download x86_64 artifact (for PKGBUILD checksum)
+      - name: Download GNU release artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: rosec-x86_64-unknown-linux-gnu
+          pattern: rosec-*-unknown-linux-gnu
+          merge-multiple: true
           path: artifacts
 
-      - name: Compute checksums for PKGBUILD
-        id: checksums
-        run: |
-          X86_64_SHA=$(awk '{print $1}' artifacts/rosec-*-x86_64-unknown-linux-gnu.tar.gz.sha256)
-          echo "x86_64_sha=${X86_64_SHA}" >> "$GITHUB_OUTPUT"
-
-      - name: Render PKGBUILD from template
-        run: |
-          VERSION="${{ needs.prepare.outputs.version }}"
-          sed \
-            -e "s|@VERSION@|${VERSION}|g" \
-            -e "s|@X86_64_SHA256@|${{ steps.checksums.outputs.x86_64_sha }}|g" \
-            contrib/aur/PKGBUILD-uhid-bin > "$GITHUB_WORKSPACE/PKGBUILD-rendered"
+      - name: Render PKGBUILD from verified native checksums
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: bash contrib/aur/render-binary-pkgbuild.sh contrib/aur/PKGBUILD-uhid-bin "$VERSION" artifacts > PKGBUILD-rendered
 
       - name: Publish to AUR
         uses: KSXGitHub/github-actions-deploy-aur@084b0d9b15415bf9cdb65d44dad1efe37a354050 # v4.2.0

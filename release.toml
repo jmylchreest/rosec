@@ -54,6 +54,7 @@ if [[ "${DRY_RUN:-false}" != "true" ]]; then
     cargo set-version --manifest-path "$manifest" "{{version}}"
     cargo update --workspace --manifest-path "$manifest" --offline
   done
+  cargo update --workspace --manifest-path "${WORKSPACE_ROOT}/fuzz/Cargo.toml" --offline
 fi
 """]
 

@@ -28,6 +28,8 @@ source=(
 sha256sums=('@WASM_SHA256@')
 
 package() {
+    install -Dm644 "${srcdir}/LICENSE" \
+        "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
     install -Dm644 "${srcdir}/rosec_bitwarden_sm.wasm" \
         "${pkgdir}/usr/lib/rosec/providers/rosec_bitwarden_sm.wasm"
     install -Dm644 "${srcdir}/rosec_bitwarden_sm.wasm.policy.toml" \

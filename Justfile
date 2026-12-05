@@ -262,6 +262,7 @@ install:
   CARGO_TARGET_DIR="$stage/wasm-target" just build-wasm json-render-diagnostics > "$stage/guests.jsonl"
   provider_dir=$(cargo run --quiet --locked --target host-tuple -p rosec-tools --no-default-features --bin rosec-package-wasm -- \
     stage --output "$stage/bundle" --install-dir /usr/local/lib/rosec/providers {{ _wasm_crates }} < "$stage/guests.jsonl")
+  install -m644 LICENSE "$stage/bundle/providers/LICENSE-rosec"
   # A build in the shared Cargo target can replace executables after Cargo reports them.
   CARGO_TARGET_DIR="$stage/native-target" ROSEC_PACKAGED_PROVIDERS="$stage/bundle/manifest.json" \
     just build-release json-render-diagnostics > "$stage/artifacts.jsonl"
