@@ -636,9 +636,8 @@ pub enum TlsMode {
     /// in the system trust store (e.g. via `update-ca-certificates`).
     System,
     /// Disable TLS verification entirely.
-    /// **Only valid for readiness probes** (`tls_mode_probe`).  This is the
-    /// default for probes because they are connectivity checks, not trust
-    /// boundaries.
+    /// Available only as an explicit `tls_mode_probe` override. When the
+    /// override is absent, probes inherit `tls_mode` (default `bundled`).
     Disabled,
 }
 

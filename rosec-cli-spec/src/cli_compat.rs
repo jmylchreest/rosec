@@ -44,17 +44,20 @@ pub struct Prepared {
 fn error(message: impl Into<String>) -> clap::Error {
     clap::Error::raw(ErrorKind::InvalidValue, message.into())
 }
-pub fn parse_from(args: impl IntoIterator<Item = OsString>) -> Result<Prepared, clap::Error> {
-    let mut command = Cli::command();
-    command = command.mut_subcommand("provider", |mut p| {
+/// The command tree displayed by the CLI and its generated manual.
+pub fn command() -> clap::Command {
+    Cli::command().mut_subcommand("provider", |mut p| {
         for spec in LEGACY {
             p = p.mut_subcommand(spec.name, |c| {
                 c.about(format!("Deprecated; use: {}", spec.replacement))
             });
         }
         p
-    });
-    let matches = command.try_get_matches_from(args)?;
+    })
+}
+
+pub fn parse_from(args: impl IntoIterator<Item = OsString>) -> Result<Prepared, clap::Error> {
+    let matches = command().try_get_matches_from(args)?;
     prepare(Cli::from_arg_matches(&matches)?)
 }
 fn prepare(mut cli: Cli) -> Result<Prepared, clap::Error> {

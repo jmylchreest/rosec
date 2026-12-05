@@ -6,6 +6,20 @@ title: "CLI Reference"
 [Command reference](../commands/)
 
 
+## Everyday commands
+
+| Task | Command |
+| --- | --- |
+| See which vaults are locked and when they last synced | `rosec status` |
+| Unlock configured vaults, trying local credentials first | `rosec unlock` |
+| Unlock using only local credentials and fresh enrolled snapshots | `rosec unlock --local-only` |
+| Use a particular provider’s own credential | `rosec provider <id> unlock` |
+| Find an item by its label | `rosec search name=GitHub` |
+| Read the selected item’s secret on stdout | `rosec get name=GitHub` |
+| Lock all providers | `rosec lock` |
+
+Replace `<id>` with the provider ID shown by `rosec status`. If several items share a label, use the item ID from the search results with `rosec get`. See [unlock troubleshooting](../troubleshooting/#a-provider-stays-locked-after-rosec-unlock) for snapshot expiry and provider fallback.
+
 ## Provider Kinds
 
 ```bash
@@ -45,9 +59,8 @@ rosec provider validate keepassxc-file     # one kind
 rosec provider validate --wasm ./foo.wasm  # a plugin file, before installing it
 ```
 
-Audits a WASM provider plugin without starting the daemon: verifies the
-combined `(wasm + policy)` signature against the public key embedded in this
-build, pretty-prints the plugin's declared policy (network allow-list,
+Audits a WASM provider plugin without starting the daemon: checks the
+WASM module and policy against the configured trust rules, pretty-prints the plugin's declared policy (network allow-list,
 filesystem preopens, required/optional options), and dry-runs template
 resolution against your `config.toml` — so you can see the effective sandbox,
 including where your `allowed_hosts` replaced or `additional_hosts` extended
@@ -93,7 +106,7 @@ Triggers a sync on all providers that declare the `Sync` capability. Providers w
 `rosec item export` writes a single item — selected by ID or a `key=value` filter — to TOML on stdout, secrets included. `rosec item import` reads that format back, into the first writable provider (or `--provider`); `--force` overwrites an item with the same attributes.
 
 ```bash
-rosec item export github > github.toml     # dump one item to TOML
+rosec item export name=GitHub > github.toml     # dump one item to TOML
 rosec item import --force < github.toml     # restore it (secrets included)
 ```
 

@@ -80,30 +80,14 @@ SSH_AUTH_SOCK="$XDG_RUNTIME_DIR/rosec/agent.sock" ssh-add -l
 
 ## SSH Key Sources
 
-rosec discovers SSH keys from any vault item regardless of type.  Three sources are supported:
+The agent lists keys from unlocked providers with the SSH capability. The storage format depends on the provider.
 
-### Native SSH Key items (type `sshkey`)
+- **Local vault** — run `rosec item add --provider local --type=ssh-key --generate-ssh-key` to create an Ed25519 key pair. Local SSH-key items store the private key in the `private_key` field.
+- **Bitwarden Password Manager** — use a native SSH Key item or store an OpenSSH private key in notes, a password, or a hidden custom field.
+- **Proton Pass** — use a native SSH-key item.
+- **KeePassXC** — enable SSH Agent integration on the entry and attach the private key. For an encrypted attachment, put its passphrase in the entry’s Password field. See [KeePassXC SSH keys](../providers/keepassxc-file/#ssh-keys).
 
-Vault backends that have a first-class SSH key type (e.g. Bitwarden's native SSH Key item) expose the key directly.  rosec uses the `private_key` field for signing and derives the public key automatically. To create one in your local vault, `rosec item add --type=ssh-key --generate-ssh-key` mints an ed25519 key pair and stores it.
-
-### KeePassXC SSH Agent integration
-
-The `keepassxc-file` provider parses entries that have KeePassXC's built-in SSH Agent integration enabled — i.e. a `KeeAgent.settings` field plus a binary attachment containing an OpenSSH private key file. Encrypted keys are decrypted using the entry's *Password* field; the unencrypted PEM is then handed to the SSH agent. See [providers/keepassxc-file.md](../providers/keepassxc-file/#ssh-keys) for the per-entry setup.
-
-### PEM keys in notes, passwords, or hidden custom fields
-
-rosec scans the `notes`, `password`, and hidden `custom.*` fields of **all** vault items for PEM-encoded private keys.  The following headers are recognised:
-
-```
------BEGIN OPENSSH PRIVATE KEY-----
------BEGIN PRIVATE KEY-----
------BEGIN RSA PRIVATE KEY-----
------BEGIN EC PRIVATE KEY-----
------BEGIN DSA PRIVATE KEY-----
------BEGIN ENCRYPTED PRIVATE KEY-----
-```
-
-This means you can store SSH keys as a Secure Note or as a hidden custom field on a Login item and they will be discovered automatically — no special item type required.
+The host loads OpenSSH private keys for signing. It has no interactive prompt for a separate key passphrase.
 
 ## Host Mapping with `ssh_host`
 
@@ -158,13 +142,13 @@ A generated snippet looks like:
 
 Host github.com
     User git
-    IdentityFile /run/user/1000/rosec/ssh/keys/by-name/My GitHub Key.pub
+    IdentityFile "/run/user/1000/rosec/ssh/keys/by-name/My GitHub Key.pub"
     IdentityAgent /run/user/1000/rosec/agent.sock
     IdentitiesOnly yes
 
 Host gh-alt.example.com
     User git
-    IdentityFile /run/user/1000/rosec/ssh/keys/by-name/My GitHub Key.pub
+    IdentityFile "/run/user/1000/rosec/ssh/keys/by-name/My GitHub Key.pub"
     IdentityAgent /run/user/1000/rosec/agent.sock
     IdentitiesOnly yes
 ```
@@ -232,20 +216,13 @@ When this field is present with the value `true`, rosec will launch `rosec-promp
 
 - **GUI mode** (Wayland/X11): a dialog appears with Confirm / Cancel buttons.
 - **TTY fallback**: the terminal shows the key details and asks `Allow / Deny [y/N]:`.
-- **Headless** (no display, no TTY): the sign operation is **allowed** with a warning logged.  This preserves functionality for automated / headless environments.
-
-## Multi-Provider Support
-
-The SSH agent is provider-agnostic.  Any `Provider` implementation that returns vault items with discoverable SSH key material (native SSH key type, or PEM content in notes/fields) will have those keys automatically included.
-
-This means SSH keys from Bitwarden PM, Bitwarden SM, 1Password (future), Proton Pass (future), or any other provider are all surfaced through the same agent socket and FUSE filesystem without provider-specific configuration.
+- **Headless** (no display or TTY): the agent denies signing with a key that requires confirmation.
 
 ## Security Notes
 
 - **Private keys are never written to disk.**  The FUSE filesystem exposes only public keys (`.pub` files).  Private key material lives exclusively in the agent's in-memory key store, which is zeroized on lock or process exit.
 - **The agent socket is owned by your user** and has mode `0600`.  No other user can connect to it.
-- **Locking the provider locks the agent.**  When a provider is locked (e.g. due to the autolock timer or `rosec provider lock`), its keys are immediately removed from the agent and from the FUSE filesystem.
-- **Encrypted PEM keys** (`BEGIN ENCRYPTED PRIVATE KEY`) are supported; the passphrase is prompted interactively the first time the key is loaded.
+- **Locking the provider locks the agent.**  When a provider is locked (e.g. due to the autolock timer or `rosec lock`), its keys are immediately removed from the agent and from the FUSE filesystem.
 
 ## Troubleshooting
 
@@ -253,7 +230,7 @@ This means SSH keys from Bitwarden PM, Bitwarden SM, 1Password (future), Proton 
 
 1. Check that the provider is unlocked: `rosec provider list`
 2. Check that the FUSE mount is active: `ls "$XDG_RUNTIME_DIR/rosec/ssh/keys/by-name/"`
-3. For PEM keys, verify the PEM header is one of the recognised formats listed above
+3. Check that the item uses a key format supported by its provider. See [SSH key sources](#ssh-key-sources).
 
 ### `config.d/` snippet not generated
 

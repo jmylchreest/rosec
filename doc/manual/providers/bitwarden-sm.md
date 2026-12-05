@@ -6,7 +6,7 @@ title: "Bitwarden Secrets Manager Provider"
 
 The `bitwarden-sm` provider connects rosec to a [Bitwarden Secrets Manager](https://bitwarden.com/products/secrets-manager/) project using a machine account access token. It is designed for server or CI/CD use cases where secrets need to be available to automated processes without a human entering a master password interactively.
 
-> **License note:** The Bitwarden Secrets Manager SDK used by this provider is distributed under the [Bitwarden SDK License Agreement](https://github.com/bitwarden/sdk/blob/main/LICENSE), which is not OSI-approved. The SM provider is shipped as a separate WASM plugin (`rosec_bitwarden_sm.wasm`) and can be excluded at package time.
+> **License note:** The provider crate is licensed under the [Bitwarden SDK License Agreement](https://github.com/bitwarden/sdk/blob/main/LICENSE), which is not OSI-approved. The SM provider is shipped as a separate WASM plugin (`rosec_bitwarden_sm.wasm`) and can be excluded at package time.
 
 [Provider support](#provider-support) · [Compare providers](../capabilities/#provider-declarations)
 
@@ -18,17 +18,15 @@ The `bitwarden-sm` provider connects rosec to a [Bitwarden Secrets Manager](http
 
 ## Install
 
-The SM provider is a WASM plugin. Copy it to the user provider directory:
+On Arch Linux, install `rosec-provider-bitwarden-sm-bin`. For a manual user installation, run these commands from the directory containing the three signed-release bundle files.
 
-```bash
-cp rosec_bitwarden_sm.wasm ~/.local/share/rosec/providers/
+```sh
+provider_dir="${XDG_DATA_HOME:-$HOME/.local/share}/rosec/providers"
+mkdir -p "$provider_dir"
+cp rosec_bitwarden_sm.wasm rosec_bitwarden_sm.wasm.policy.toml rosec_bitwarden_sm.wasm.minisig "$provider_dir/"
 ```
 
-Or to the system-wide directory for all users:
-
-```bash
-sudo cp rosec_bitwarden_sm.wasm /usr/lib/rosec/providers/
-```
+For a system-wide installation, place those three files in `/usr/lib/rosec/providers/`.
 
 Verify it is discovered:
 
@@ -45,8 +43,8 @@ rosec provider add bitwarden-sm --id my-sm-project
 
 Supply the organization ID when adding the provider. When you first unlock it, supply:
 
-1. **Key encryption password** — used to encrypt the access token at rest; stored locally, never sent to Bitwarden
-2. **Access token** — a Bitwarden SM machine account access token (format: `<id>.<secret>`)
+1. **Key encryption password** — used locally to encrypt and unlock the stored access token
+2. **Access token** — a Bitwarden SM machine account access token (format: `0.<token-uuid>.<client-secret>:<base64-encryption-key>`)
 
 Rosec encrypts the access token locally using the key encryption password.
 After the first successful online unlock, existing encrypted registrations can migrate to the provider’s configuration-scoped storage.
@@ -126,12 +124,14 @@ rosec get name="DATABASE_URL"
 
 | Attribute | Value |
 |---|---|
-| `type` | `secret` |
-| `name` | Secret name |
-| `project` | Bitwarden SM project name |
-| `custom.<key>` | Secret metadata fields |
+| `rosec:type` | `secret` |
+| `sm.key` | Secret name, also used as the item label |
+| `sm.id` | Secret UUID |
+| `sm.project_id` | Project UUID, when available |
+| `sm.project` | Project name, when available |
+| `rosec:provider` | Configured provider ID |
 
-Secret values are never exposed in D-Bus `Attributes` — only via `GetSecret`.
+The sensitive `password` attribute contains the secret value, falling back to the note if the value is empty. D-Bus clients retrieve it with `GetSecret`.
 
 ## Rotating the access token
 
@@ -160,11 +160,7 @@ rosec provider add bitwarden-sm --id app-secrets
 
 ## Security notes
 
-- The access token is stored encrypted on disk, wrapped by the key encryption password
-- HKDF (HMAC-SHA256) is used to derive the AES encryption key from the passphrase and a machine-specific secret
-- The passphrase is never stored — a wrong passphrase produces a wrong key and decryption fails
-- All memory holding the passphrase or access token is zeroized after use
-- The access token is never transmitted in a D-Bus message; it is read from the encrypted file inside the daemon process
+The host encrypts the registered token on disk. In the current credential format, Argon2id combines the local password, a random registration salt and the host’s machine secret. HKDF-SHA256 then derives provider-specific key material. You supply the machine account token during registration or replacement. Subsequent online unlocks use the password to open the stored registration.
 
 ## Provider support
 

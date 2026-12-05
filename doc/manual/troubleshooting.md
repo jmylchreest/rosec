@@ -12,55 +12,65 @@ running rosec is **cross-provider duplication**: the same item exists in two
 providers (e.g. `gnome-keyring` and your `local` vault) with different secret
 values, and deduplication picks the wrong copy.
 
-Chromium identifies its key by searching for
-`application=chrome xdg:schema=chrome_libsecret_os_crypt_password_v2` (or the
-`_v1` variant). Vivaldi, Brave, and other Chromium forks also use
-`application=chrome`.
+### Find the competing copies
 
-### Diagnose — find the duplicates
-
-`rosec search` only returns the dedup winner per group, so a stale copy and
-the real one look identical from the cache's perspective. The following commands display secret values. Use a private terminal. Use `--no-dedup` to
-query a provider directly, bypassing the cache:
+With both providers unlocked, inspect their Safe Storage records directly. The following example uses `gnome-keyring` and `local` as provider IDs and requires `jq`. It displays IDs, labels and public attributes. The raw JSON also contains the secret, so keep the pipe to `jq` in place.
 
 ```bash
-# Whatever provider you think holds the original key — try each:
-rosec search --no-dedup --provider gnome-keyring application=chrome
-rosec search --no-dedup --provider local         application=chrome
+for provider in gnome-keyring local; do
+  rosec search --no-dedup --provider "$provider" --format=json application=chrome |
+    jq '.[] | {provider, id, label, attributes}'
+done
 ```
 
-Each invocation prints the matching item (including its secret bytes) from
-that one provider, without any deduplication. If you see different `Secret:`
-values across providers for the same `application=chrome`, you have
-cross-provider duplication and the cache is hiding one of them.
+Check the application, label and `xdg:schema` on each record. Browser variants can use different values. Identify which provider holds the key that worked with this browser profile before Rosec took over. The newest record can contain a newly generated key.
 
-### Fix — replant the correct value into your writable provider
+### Restore a known working key
 
-From the `--no-dedup` output above, copy the `Secret:` field of the provider
-whose value your browser was sealed against (typically `gnome-keyring` — the
-one that predates rosec on your machine). Then overwrite the stale copy in
-your writable provider with `item import --force`:
+Close the browser. The following Python 3 example replaces the secret in one existing, generic Safe Storage record in the local vault. Set the two IDs and both schema values to the ones you inspected. It keeps the destination label and client attributes, passes the original key bytes to Rosec as base64 over stdin, and reads the result back to verify it. It stops if the destination filter matches multiple records.
 
 ```bash
-cat <<EOF | rosec item import --provider local --force
-[item]
-label = "Chrome Safe Storage"
-type = "generic"
+python3 - <<'PY'
+import json
+import subprocess
 
-[attributes]
+source_id = "REPLACE_WITH_ORIGINAL_ITEM_ID"
+target_id = "REPLACE_WITH_LOCAL_ITEM_ID"
 application = "chrome"
-"xdg:schema" = "chrome_libsecret_os_crypt_password_v2"
+source_schema = "chrome_libsecret_os_crypt_password_v2"
+target_schema = "chrome_libsecret_os_crypt_password_v2"
 
-[secrets]
-secret = "<paste the Secret value from --no-dedup output>"
-EOF
+def records(provider, schema):
+    command = ["rosec", "search", "--no-dedup", "--provider", provider,
+               "--format=json", "application=" + application, "xdg:schema=" + schema]
+    return json.loads(subprocess.check_output(command))
+
+source = [r for r in records("gnome-keyring", source_schema) if r["id"] == source_id]
+target = records("local", target_schema)
+if len(source) != 1 or not source[0]["secret_base64"]:
+    raise SystemExit("Missing source record or unreadable secret")
+if len(target) != 1 or target[0]["id"] != target_id:
+    raise SystemExit("Destination must match exactly one record with the selected ID")
+
+item = target[0]
+if item["attributes"].get("rosec:type", "generic") != "generic":
+    raise SystemExit("This example expects a generic Safe Storage item")
+quote = lambda s: json.dumps(s, ensure_ascii=False)
+lines = ["[item]", "label = " + quote(item["label"]), 'type = "generic"', "[attributes]"]
+lines += [quote(k) + " = " + quote(v) for k, v in item["attributes"].items()
+          if not k.startswith("rosec:")]
+key = source[0]["secret_base64"]
+lines += ["[secrets]", "secret = { base64 = " + quote(key) + " }"]
+subprocess.run(["rosec", "item", "import", "--provider", "local", "--force"],
+               input="\n".join(lines), text=True, check=True)
+restored = records("local", target_schema)
+if len(restored) != 1 or restored[0]["id"] != target_id or restored[0]["secret_base64"] != key:
+    raise SystemExit("The destination could not be verified")
+print("Local Safe Storage key restored and verified.")
+PY
 ```
 
-`--force` passes `replace=true` to `CreateItemExtended` so the new TOML
-overwrites the existing item with matching attributes instead of failing with
-"already exists".
-
-Restart your browser. It should accept the keystore on next launch.
+Reopen the browser with the same profile.
 
 > **Alternative:** if you'd rather keep the original copy as the live source,
 > set `dedup_strategy = "priority"` and list its provider **first** in

@@ -23,7 +23,7 @@ Offline caching requires **two gates** to be active:
 1. **Guest gate:** The guest declares `Capability::OfflineCache` via its
    `capabilities` export (feature toggle — "I support this").
 2. **Host gate:** The per-provider `offline_cache` config is `true`
-   (default) — the user's toggle ("I want this").
+   for this provider. It defaults to `false` for Bitwarden Secrets Manager and `true` for other kinds.
 
 Both must be true for the host to call `export_cache`, `restore_cache`, or
 attempt offline unlock.  If the user sets `offline_cache = false` in the
@@ -34,6 +34,9 @@ provider's config, caching is disabled regardless of the guest's capability.
 id            = "bw1"
 kind          = "bitwarden-pm"
 offline_cache = false   # disable caching even though the plugin supports it
+
+[provider.options]
+email = "user@example.com"
 ```
 
 Guest capability declaration:
@@ -66,7 +69,8 @@ pub fn export_cache(_: ()) -> FnResult<Json<ExportCacheResponse>> {
         return Ok(Json(ExportCacheResponse {
             ok: false,
             error: Some("not unlocked".to_string()),
-            blob: None,
+            error_kind: Some(ErrorKind::Locked),
+            blob_b64: None,
         }));
     };
 
@@ -77,7 +81,8 @@ pub fn export_cache(_: ()) -> FnResult<Json<ExportCacheResponse>> {
     Ok(Json(ExportCacheResponse {
         ok: true,
         error: None,
-        blob: Some(encoded),
+        error_kind: None,
+        blob_b64: Some(zeroize::Zeroizing::new(encoded)),
     }))
 }
 ```
@@ -92,8 +97,8 @@ pub fn export_cache(_: ()) -> FnResult<Json<ExportCacheResponse>> {
   sync.  If the blob contains a valid refresh token, the guest can
   transparently refresh its access token and sync — clearing the `cached`
   flag without requiring a full re-unlock.  If the refresh token has expired
-  or been revoked, the sync fails with `AuthFailed` and the host locks the
-  provider, triggering a normal re-unlock prompt.
+  or been revoked and the remote definitively rejects it, clear the guest session
+  and return `AuthFailed` so the user can authenticate again.
   The host's AES-256-CBC + HMAC-SHA256 wrapper (bound to machine key +
   password + provider ID) protects tokens at rest — they are no more
   sensitive than the decrypted vault data already in the blob.
@@ -109,7 +114,7 @@ host decrypts the cache file and passes the original blob back to the guest.
 pub fn restore_cache(
     Json(req): Json<RestoreCacheRequest>,
 ) -> FnResult<Json<SimpleResponse>> {
-    let json = BASE64_STANDARD.decode(&req.blob)
+    let json = BASE64_STANDARD.decode(req.blob_b64.as_bytes())
         .map_err(|e| Error::msg(format!("base64 decode: {e}")))?;
     let vault: VaultState = serde_json::from_slice(&json)
         .map_err(|e| Error::msg(format!("deserialize: {e}")))?;
@@ -122,6 +127,8 @@ pub fn restore_cache(
     Ok(Json(SimpleResponse {
         ok: true,
         error: None,
+        error_kind: None,
+        two_factor_methods: None,
     }))
 }
 ```
@@ -159,9 +166,12 @@ Sync (online):
   host: encrypt blob → write cache file
   host: status.cached = false       [data confirmed fresh]
 
-Sync (fails):
+Sync (temporary failure):
   host: call guest sync() → error
-  host: status.cached = true        [data may be stale]
+  host: mark retained data as cached if the provider can still serve it
+
+Sync (authentication rejected):
+  guest: clear the rejected session and return AuthFailed
 
 Lock:
   host: call guest lock()
