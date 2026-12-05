@@ -4452,7 +4452,7 @@ dependencies = [
  "rosec-core",
  "rosec-vault",
  "serde_json",
- "syn 2.0.119",
+ "syn 3.0.10",
  "tempfile",
  "toml 1.2.3+spec-1.1.0",
 ]
