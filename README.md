@@ -13,7 +13,7 @@ rosec integrates multiple secret backends into one secure desktop experience on 
 | **SSH agent** | Unlocked providers advertising SSH support supply keys to the built-in agent at `$XDG_RUNTIME_DIR/rosec/agent.sock`. Optional FUSE tree exposes public keys and generated `~/.ssh/config` snippets. |
 | **TOTP** | Items with a TOTP seed appear as live files under `$XDG_RUNTIME_DIR/rosec/totp/`. `cat` for the current code. |
 | **FIDO2 passkeys** | Opt-in virtual security key. Browsers register passkeys with an unlocked writable FIDO2 provider and sign in with credentials from supported providers. Requires the optional `rosec-uhid` broker. |
-| **PAM unlock** | The PAM module uses your login password to unlock matching vaults and enrolled provider caches. |
+| **PAM unlock** | PAM unlocks enrolled provider caches by default. You can also allow local vault passwords or remote provider authentication. |
 | **XDG Portal** | Sandboxed apps (Flatpak, Snap) get per-app secrets via the `org.freedesktop.impl.portal.Secret` backend. |
 | **Sandboxed plugins** | Non-built-in providers run as Extism WASM guests with per-file allow-listing. A plugin cannot read anything you did not authorise. |
 

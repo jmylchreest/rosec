@@ -1,8 +1,8 @@
-//! Local password unlock for PAM login and screen unlock.
+//! Policy-controlled password unlock for PAM login and screen unlock.
 //!
 //! Invoked by `pam_rosec.so` or `pam_exec.so expose_authtok`, which supply
 //! the password on stdin. We forward it to `rosecd` via the D-Bus method
-//! `UnlockLocalFromPipe`, passing the password through a pipe fd (SCM_RIGHTS)
+//! `UnlockPamFromPipe`, passing the password through a pipe fd (SCM_RIGHTS)
 //! so it never lands on the D-Bus wire visible to `dbus-monitor`.
 //!
 //! The native PAM module can retry during session startup when the daemon
@@ -463,7 +463,7 @@ async fn unlock_vaults_async(password: &[u8]) -> Result<()> {
 
     debug_log(&format!("unlocking {} providers in parallel", locked.len()));
 
-    // The verified daemon chooses the local unlock method and enforces its live policy.
+    // The verified daemon chooses the unlock method and enforces its live policy.
     // Bound concurrent calls so a large provider list cannot exhaust its pipe permits.
     let mut handles = tokio::task::JoinSet::new();
     let mut any_unlocked = false;
@@ -479,7 +479,7 @@ async fn unlock_vaults_async(password: &[u8]) -> Result<()> {
         handles.spawn(async move {
             debug_log(&format!("attempting to unlock provider {name} ({id})"));
             let result: Result<bool, zbus::Error> = proxy
-                .call("UnlockLocalFromPipe", &(id.as_str(), pipe_fd))
+                .call("UnlockPamFromPipe", &(id.as_str(), pipe_fd))
                 .await;
             match &result {
                 Ok(true) => {

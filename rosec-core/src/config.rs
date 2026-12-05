@@ -149,6 +149,42 @@ impl Default for SandboxConfig {
     }
 }
 
+/// Which providers may receive a password during PAM login or screen unlock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PamAllowedProviders {
+    /// Disable PAM auto-unlock.
+    #[serde(alias = "false")]
+    None,
+    /// Only restore snapshots with an explicit login-password enrollment (default).
+    #[default]
+    #[serde(alias = "enrolled")]
+    EnrolledOnly,
+    /// Also try unenrolled vaults that can check the password locally.
+    Local,
+    /// Also try unenrolled remote providers, which may use the Linux password online.
+    Remote,
+    /// Try enrolled snapshots and both local and remote password authentication.
+    #[serde(alias = "true")]
+    All,
+}
+
+fn deserialize_pam_allowed_providers<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<PamAllowedProviders, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Value {
+        Named(PamAllowedProviders),
+        Boolean(bool),
+    }
+    Ok(match Value::deserialize(deserializer)? {
+        Value::Named(mode) => mode,
+        Value::Boolean(true) => PamAllowedProviders::All,
+        Value::Boolean(false) => PamAllowedProviders::None,
+    })
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServiceConfig {
     #[serde(default = "default_dedup_strategy")]
@@ -157,9 +193,9 @@ pub struct ServiceConfig {
     pub dedup_time_fallback: DedupTimeFallback,
     #[serde(default)]
     pub refresh_interval_secs: Option<u64>,
-    /// Restrict PAM auto-unlock to providers with an explicit login-password slot.
-    #[serde(default)]
-    pub pam_enrolled_only: bool,
+    /// PAM provider selection. TOML booleans false and true select none and all.
+    #[serde(default, deserialize_with = "deserialize_pam_allowed_providers")]
+    pub pam_allowed_providers: PamAllowedProviders,
     /// Provider ID for write operations (create_item, update_item, delete_item).
     /// If not set, defaults to the first provider that supports writes.
     #[serde(default)]
@@ -221,7 +257,7 @@ impl Default for ServiceConfig {
             dedup_time_fallback: default_dedup_time_fallback(),
             refresh_interval_secs: None,
             write_provider: None,
-            pam_enrolled_only: false,
+            pam_allowed_providers: PamAllowedProviders::default(),
 
             wasm_prefer: WasmPreference::default(),
             wasm_verify: WasmVerify::default(),
@@ -882,6 +918,26 @@ fn default_input_text() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pam_policy_defaults_and_aliases() {
+        use PamAllowedProviders::*;
+        for (settings, expected) in [
+            ("", EnrolledOnly),
+            ("pam_allowed_providers = 'enrolled'", EnrolledOnly),
+            ("pam_allowed_providers = 'local'", Local),
+            ("pam_allowed_providers = 'remote'", Remote),
+            ("pam_allowed_providers = true", All),
+            ("pam_allowed_providers = false", None),
+        ] {
+            let cfg: Config = toml::from_str(&format!("[service]\n{settings}")).unwrap();
+            assert_eq!(cfg.service.pam_allowed_providers, expected);
+            let serialized = toml::to_string(&cfg).unwrap();
+            let restored: Config = toml::from_str(&serialized).unwrap();
+            assert_eq!(restored.service.pam_allowed_providers, expected);
+        }
+        assert!(toml::from_str::<Config>("[service]\npam_allowed_providers = 'typo'").is_err());
+    }
 
     #[test]
     fn all_is_reserved_for_the_builtin_collection() {

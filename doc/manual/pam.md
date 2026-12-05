@@ -3,7 +3,7 @@ type: documentation
 title: "PAM Auto-Unlock"
 ---
 
-When you log in or unlock your screen, Rosec tries your Linux password against locked vaults that can check it locally. For online providers, PAM can unlock a local snapshot using an enrolled login password. Set up the provider first and confirm that you can unlock it with Rosec.
+By default, a password login or screen unlock can restore providers with an explicit login-password enrollment. Use `service.pam_allowed_providers` to choose whether other locked providers can also try your Linux password.
 
 ## Setup
 
@@ -17,19 +17,31 @@ For a source build, follow the [PAM installation steps](../installation/from-sou
 
 **Prepare your provider.** Replace `<id>` with the ID from `rosec provider list`.
 
-- **Local vault:** If your vault password matches your login password, the vault is ready. Otherwise run `rosec provider <id> password add --label pam` and add your login password as another unlock password.
-- **GNOME Keyring:** If the keyring password matches your Linux password, PAM can unlock it directly.
+- **Local vault:** With `local` or `all`, if your vault password matches your login password, the vault is ready. Otherwise run `rosec provider <id> password add --label pam` and add your login password as another unlock password.
+- **GNOME Keyring:** With `local` or `all`, if the keyring password matches your Linux password, PAM can unlock it directly.
 - **Cached provider:** Enable offline caching on a [provider that supports enrollment](../providers/capabilities/). Run `rosec provider <id> password add --login-password --label pam` while online. Rosec checks your provider credentials, refreshes its snapshot, and verifies your Linux password through `/etc/pam.d/rosec-enroll`. The shipped verifier uses `pam_unix`; directory-backed accounts need a verifier for their password.
 
-### Restrict unlock to enrolled providers
+### Choose which providers PAM may unlock
 
-To allow only providers with an explicit login-password enrollment, run:
+| `service.pam_allowed_providers` | Eligible providers |
+| --- | --- |
+| `"none"` or `false` | Disable login and screen auto-unlock. |
+| `"enrolled-only"` or `"enrolled"` (default) | Restore providers with an explicit login-password enrollment. |
+| `"local"` | Also try matching passwords on unenrolled local providers, including native vaults and GNOME Keyring. |
+| `"remote"` | Try enrolled providers and unenrolled remote providers. Ordinary local vaults stay locked. |
+| `"all"` or `true` | Try enrolled providers and both kinds of unenrolled provider. |
+
+**How Rosec distinguishes local from remote.** Local and remote describe how an unenrolled provider checks its primary password. Native Rosec vaults are local. For a WASM provider, Rosec checks its effective network host allowlist, configured readiness probes and notifications capability. It classifies the provider as local only when the allowlist and probes are both empty and notifications are unsupported. GNOME Keyring meets those conditions. Proton Pass uses a remote unlock path even when it has a snapshot on disk.
+
+For example, to let GNOME Keyring and an unenrolled Proton Pass provider both try your login password:
 
 ```sh
-rosec config set service.pam_enrolled_only true
+rosec config set service.pam_allowed_providers all
 ```
 
-This skips GNOME Keyring and native vaults, including native vaults with a password labeled `pam`. Set the value to `false` to restore the default. This setting applies to login and screen unlock. The PAM password-change hook keeps its existing rotation behavior.
+With `remote` or `all`, each eligible unenrolled remote provider can use your Linux password for online authentication. A provider that requests another factor stays locked for interactive unlock. In every enabled mode, a provider with an enrolled slot uses that slot exclusively, including when its snapshot is unusable or the password fails.
+
+Upgrade the daemon and PAM helper together. Select `local` to retain the previous default. A native vault password labeled `pam` is an ordinary vault password. These settings govern login and screen unlock. Password changes use the separate PAM password-change hook.
 
 ### Common configurations
 

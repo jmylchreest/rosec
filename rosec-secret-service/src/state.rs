@@ -3970,26 +3970,53 @@ mod tests {
         .await
         .unwrap();
 
-        for strict in [false, true] {
-            if strict {
-                let mut config = state.live_config();
-                config.service.pam_enrolled_only = true;
-                state.update_live_config(config);
-            }
-            for id in ["keyring", "native", "remote", "enrolled"] {
-                let provider = state.provider_by_id(id).unwrap();
-                controls[id].locked.store(true, Ordering::SeqCst);
-                *controls[id].interactive_local_result.lock().unwrap() = Some(Ok(()));
-                let (read, mut write) = std::io::pipe().unwrap();
-                write.write_all(b"entered").unwrap();
-                drop(write);
-                let fd = zbus::OwnedFd::from(std::os::fd::OwnedFd::from(read));
-                let unlocked: bool = proxy.call("UnlockLocalFromPipe", &(id, fd)).await.unwrap();
-                let expected = id == "enrolled" || (!strict && id != "remote");
-                assert_eq!(unlocked, expected, "{id}, enrolled_only={strict}");
-                assert_eq!(!provider.status().await.unwrap().locked, expected);
+        use rosec_core::config::PamAllowedProviders as Policy;
+        for (policy, eligible) in [
+            (Policy::EnrolledOnly, &["enrolled"][..]),
+            (Policy::None, &[][..]),
+            (Policy::Local, &["enrolled", "keyring", "native"][..]),
+            (Policy::Remote, &["enrolled", "remote"][..]),
+            (
+                Policy::All,
+                &["enrolled", "keyring", "native", "remote"][..],
+            ),
+        ] {
+            let mut config = state.live_config();
+            config.service.pam_allowed_providers = policy;
+            state.update_live_config(config);
+            for method in ["UnlockPamFromPipe", "UnlockLocalFromPipe"] {
+                for id in ["keyring", "native", "remote", "enrolled"] {
+                    let provider = state.provider_by_id(id).unwrap();
+                    controls[id].locked.store(true, Ordering::SeqCst);
+                    *controls[id].interactive_local_result.lock().unwrap() = Some(Ok(()));
+                    let (read, mut write) = std::io::pipe().unwrap();
+                    write.write_all(b"entered").unwrap();
+                    drop(write);
+                    let fd = zbus::OwnedFd::from(std::os::fd::OwnedFd::from(read));
+                    let unlocked: bool = proxy.call(method, &(id, fd)).await.unwrap();
+                    let expected =
+                        eligible.contains(&id) && (id != "remote" || method == "UnlockPamFromPipe");
+                    assert_eq!(unlocked, expected, "{id}, {policy:?}, {method}");
+                    assert_eq!(!provider.status().await.unwrap().locked, expected);
+                }
             }
         }
+
+        // Even the broadest policy keeps failed enrollments on the enrolled path.
+        let control = &controls["enrolled"];
+        control.locked.store(true, Ordering::SeqCst);
+        *control.interactive_local_result.lock().unwrap() = Some(Err(ProviderError::AuthFailed));
+        let (read, mut write) = std::io::pipe().unwrap();
+        write.write_all(b"entered").unwrap();
+        drop(write);
+        let fd = zbus::OwnedFd::from(std::os::fd::OwnedFd::from(read));
+        assert!(
+            proxy
+                .call::<_, _, bool>("UnlockPamFromPipe", &("enrolled", fd))
+                .await
+                .is_err()
+        );
+        assert_eq!(control.auth_calls.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]

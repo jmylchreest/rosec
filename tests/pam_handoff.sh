@@ -96,6 +96,8 @@ if printf '%s' wrong-password | verify_login; then
     exit 1
 fi
 cat > /tmp/rosec.toml <<'TOML'
+[service]
+pam_allowed_providers = "local"
 [[provider]]
 id = "pam-test"
 kind = "local"
