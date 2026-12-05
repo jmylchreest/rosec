@@ -313,8 +313,10 @@ jobs:
             manifests+=(--sync "${policy%/*}/Cargo.toml")
           done
           cargo vendor --locked --versioned-dirs "${manifests[@]}" vendor > .cargo/config.toml
-          printf 'Source commit: %s\nArchive: %s.tar.gz\nSee doc/manual/installation/from-source.md for build instructions.\n' \
-            "$GITHUB_SHA" "$base" > SOURCE.txt
+          release_tag=snapshot
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then release_tag="$GITHUB_REF_NAME"; fi
+          printf 'Source commit: %s\nSource archive: %s/%s/releases/download/%s/%s.tar.gz\nSee doc/manual/installation/from-source.md for build instructions.\n' \
+            "$GITHUB_SHA" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$release_tag" "$base" > SOURCE.txt
           tar -czf "$dist/$base.tar.gz" -C "$scratch" "$base"
           cd "$dist"
           sha256sum "$base.tar.gz" > "$base.tar.gz.sha256"
@@ -341,7 +343,9 @@ jobs:
           done
 
       - name: Collect Proton Pass binary notices
-        run: python3 contrib/protonpass-notices.py dist/protonpass-notices
+        run: |
+          python3 contrib/protonpass-notices.py dist/protonpass-notices
+          cp dist/providers/SOURCE.txt dist/protonpass-notices/SOURCE.txt
 
       - name: Upload verified source archive
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
