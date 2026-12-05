@@ -22,6 +22,7 @@ use clap::{Parser, Subcommand};
 mod manifest;
 #[cfg(feature = "signing")]
 mod signing;
+mod stage;
 
 #[derive(Parser)]
 #[command(
@@ -46,6 +47,18 @@ enum Command {
     #[cfg(feature = "signing")]
     #[command(flatten)]
     Signing(signing::Command),
+    /// Stage source-built providers from Cargo JSON build messages on stdin.
+    Stage {
+        /// New directory for providers/ and manifest.json.
+        #[arg(long)]
+        output: std::path::PathBuf,
+        /// Absolute parent of the installed content-addressed provider directory.
+        #[arg(long)]
+        install_dir: std::path::PathBuf,
+        /// Guest directories containing Cargo.toml and the matching policy.
+        #[arg(required = true)]
+        providers: Vec<std::path::PathBuf>,
+    },
     /// Print a build-time trust manifest for the final WASM and policy bytes.
     Manifest {
         #[arg(long, required = true, num_args = 3, value_names = ["WASM", "POLICY", "INSTALLED_PATH"])]
@@ -57,6 +70,12 @@ fn main() {
     let result = match Cli::parse().command {
         #[cfg(feature = "signing")]
         Command::Signing(command) => signing::run(command),
+        Command::Stage {
+            output,
+            install_dir,
+            providers,
+        } => stage::stage(&output, &install_dir, &providers, std::io::stdin().lock())
+            .map(|generation| println!("{}", generation.display())),
         Command::Manifest { bundle } => manifest::manifest(&bundle).map(|json| println!("{json}")),
     };
     if let Err(e) = result {

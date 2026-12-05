@@ -54,7 +54,7 @@ jobs:
         run: cargo clippy --locked --target wasm32-wasip1 --all-features -- -D warnings
       # Never enable fixture/test features in the production artifact.
       - name: Build production WASM
-        run: cargo build --locked --release --target wasm32-wasip1
+        run: cargo build --locked --release --target wasm32-wasip1 --message-format=json-render-diagnostics > "$RUNNER_TEMP/guest.jsonl"
       - name: Verify AUR WASM build flag isolation
         if: matrix.provider == 'rosec-keepassxc-file'
         working-directory: .
@@ -98,7 +98,8 @@ jobs:
           bash tests/test_source_install_recipes.sh
           python3 tests/test_source_install.py
           stage="$RUNNER_TEMP/rosec-source-providers"
-          provider_dir=$(bash contrib/stage-source-providers.sh "$stage" /opt/rosec/lib/rosec/providers rosec-bitwarden-pm)
+          provider_dir=$(cargo run --quiet --locked --target host-tuple -p rosec-tools --no-default-features --bin rosec-package-wasm -- \
+            stage --output "$stage" --install-dir /opt/rosec/lib/rosec/providers rosec-bitwarden-pm < "$RUNNER_TEMP/guest.jsonl")
           export ROSEC_PACKAGED_PROVIDERS="$stage/manifest.json"
           cargo build --locked --bin rosecd --bin rosec --bin rosec-prompt --bin rosec-pam-unlock
           sudo bash tests/pam_handoff.sh target/debug . /opt/rosec "$stage/providers" "$provider_dir"
