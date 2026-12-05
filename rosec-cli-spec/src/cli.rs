@@ -524,14 +524,14 @@ pub struct ProviderAuthArgs {
 
 #[derive(Parser)]
 pub struct ProviderAddArgs {
-    /// Provider kind (local, bitwarden, bitwarden-sm, or a WASM plugin kind)
+    /// Provider kind (for example local, bitwarden-pm or bitwarden-sm). See `rosec provider kinds`.
     pub kind: String,
 
     /// Override auto-generated ID
     #[arg(long)]
     pub id: Option<String>,
 
-    /// Path to the vault file (local vaults only)
+    /// Vault file path for a provider that uses a file
     #[arg(long)]
     pub path: Option<String>,
 

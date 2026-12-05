@@ -127,26 +127,24 @@ the signature without needing a separate version byte. A single
 ### User overrides (via `config.toml`)
 
 ```toml
-[provider.my-bitwarden]
-kind   = "bitwarden-pm"
-# ... required and optional plugin options live here ...
-server_url = "https://bitwarden.example.com"
+[[provider]]
+id = "my-bitwarden"
+kind = "bitwarden-pm"
+additional_hosts = ["proxy.corp.local"]
 
-# Override knobs:
-#   allowed_hosts     — REPLACES policy.network.allowed_hosts
-#   additional_hosts  — EXTENDS the effective set, always
-#
-# Effective set = (allowed_hosts ?? policy.allowed_hosts) ∪ additional_hosts.
-allowed_hosts    = ["api.bitwarden.com"]    # narrows from policy
-additional_hosts = ["proxy.corp.local"]      # always-extending
+[provider.options]
+email = "user@example.com"
+base_url = "https://bitwarden.example.com"
 ```
 
-| User config | Effective `allowed_hosts` |
+By default, the host starts with `network.allowed_hosts` from the signed policy and adds hostnames from the configured `base_url`, `api_url` and `identity_url`. The example adds `bitwarden.example.com` through `base_url` and `proxy.corp.local` through `additional_hosts`.
+
+| Settings on `[[provider]]` | Effective host allow-list |
 |---|---|
-| (nothing set) | `policy.allowed_hosts` |
-| `additional_hosts = [X]` | `policy.allowed_hosts ∪ {X}` |
-| `allowed_hosts = [Y]` | `{Y}` (policy replaced; loud `warn!` at startup) |
-| `allowed_hosts = [Y]` + `additional_hosts = [X]` | `{Y, X}` |
+| Neither setting | Policy and URL-derived hosts |
+| `additional_hosts = ["X"]` | Policy and URL-derived hosts, plus X |
+| `allowed_hosts = ["Y"]` | Y only |
+| Both settings above | Y and X |
 
 When the user replaces the policy via `allowed_hosts`, rosecd logs a
 single `warn!` at startup so it's auditable. `additional_hosts` is
@@ -227,7 +225,7 @@ message rather than a silently-relaxed sandbox.
 ### Migration
 
 **Hard cutover.** All in-tree providers (bitwarden-pm, bitwarden-sm,
-keepassxc-file, gnome-keyring) ship a `*.wasm.policy.toml` alongside
+keepassxc-file, gnome-keyring, protonpass) ship a `*.wasm.policy.toml` alongside
 their `.wasm` and the combined `.minisig`. Third-party plugins must
 re-issue with a sidecar to remain loadable.
 

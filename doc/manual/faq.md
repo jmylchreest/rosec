@@ -15,11 +15,11 @@ If you have existing `~/.local/share/keyrings/*.keyring` files, the `gnome-keyri
 
 ## Can Flatpak apps use rosec?
 
-Yes. rosec implements the XDG Desktop Portal's Secret backend, so sandboxed apps get their secrets from your providers automatically — including ones originally stored by gnome-keyring or oo7. See [Flatpak app secrets](../portal/).
+Yes. rosec implements the XDG Desktop Portal's Secret backend, so sandboxed apps can get their secrets from your providers when the desktop selects Rosec as its Secret backend — including ones originally stored by gnome-keyring or oo7. See [Flatpak app secrets](../portal/).
 
 ## Why does `gnome-keyring-daemon` keep stealing the bus name back?
 
-Several distros ship XDG autostart entries that launch gnome-keyring before user services come up. `rosec enable --mask` masks the autostart files (`~/.config/autostart/gnome-keyring-*.desktop` set to `Hidden=true`) and the D-Bus activation file. If something keeps re-creating these (e.g. a desktop environment update), run `rosec enable --mask`. Full diagnosis in [Troubleshooting](../troubleshooting/).
+Several distros ship XDG autostart entries that launch gnome-keyring before user services come up. `rosec enable --mask` masks the autostart files (`~/.config/autostart/gnome-keyring-*.desktop` set to `Hidden=true`) and the D-Bus activation file. If something keeps re-creating these (e.g. a desktop environment update), run `rosec enable --force --mask` to reapply the masks. Full diagnosis in [Troubleshooting](../troubleshooting/).
 
 ## How is the master password stored?
 
@@ -27,13 +27,9 @@ The local vault uses PBKDF2-SHA256 to derive a wrapping key from each unlock pas
 
 ## Where do SSH keys come from?
 
-Three discovery paths, all transparent — rosec doesn't care which provider an item lives in:
+The local vault, Bitwarden Password Manager and Proton Pass expose SSH-key items. Bitwarden Password Manager also searches notes, passwords and hidden custom fields for private keys. KeePassXC exposes SSH Agent entries with a key attachment and uses the entry password to decrypt an encrypted key.
 
-1. **Native SSH-key items** — Bitwarden's first-class SSH Key item type, or the local vault's `--generate-ssh-key` flow.
-2. **PEM scan** — `notes`, `password`, and any hidden custom field is scanned for `-----BEGIN ... PRIVATE KEY-----` blocks. So you can keep keys as Secure Notes if you want.
-3. **KeePassXC SSH Agent integration** — entries with a `KeeAgent.settings` attachment + an embedded private-key attachment. Encrypted keys are decrypted with the entry's *Password* field. See [providers/keepassxc-file](../providers/keepassxc-file/#ssh-keys).
-
-Once discovered, keys are exposed through the rosec SSH agent at `$XDG_RUNTIME_DIR/rosec/ssh/agent.sock` and the `ssh/keys/by-name/`, `by-fingerprint/`, `by-host/` FUSE views.
+The agent socket is `$XDG_RUNTIME_DIR/rosec/agent.sock`. The SSH FUSE mount exposes the corresponding public keys under `$XDG_RUNTIME_DIR/rosec/ssh/keys/`. See [SSH key sources](../ssh-agent/#ssh-key-sources).
 
 ## Can I write my own provider?
 

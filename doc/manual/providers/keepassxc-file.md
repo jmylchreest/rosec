@@ -22,7 +22,7 @@ To require a key file as a second factor:
 rosec provider add keepassxc-file path="$HOME/Passwords.kdbx" key_file="$HOME/Passwords.keyx"
 ```
 
-`rosec provider <id> unlock` prompts for the master password (or skips it if a key file is the sole factor).
+`rosec provider <id> unlock` prompts for the master password. If the key file is your only factor, leave the password blank.
 
 ## Hot reload on save
 
@@ -75,7 +75,7 @@ KeePassXC's built-in SSH agent stores keys as a binary attachment plus a `KeeAge
 5. **Switch back to the *SSH Agent* tab.**
    - Under *Private key*, click the *Attachment* radio button.
    - Pick the attachment you just added from the dropdown.
-   - The other checkboxes on this tab (*Add key to agent…*, *Remove key from agent…*, *Require user confirmation*) control KeePassXC's own SSH agent behaviour and are ignored by rosec — leave them as you like.
+   - Enable *Require user confirmation* to have rosec ask before signing with this key. The *Add key to agent…* and *Remove key from agent…* settings control KeePassXC’s agent integration.
 6. Ctrl-S to save.
 
 After save (~5 s for the inotify watcher to fire and re-decrypt):
@@ -94,7 +94,7 @@ By default the SSH FUSE doesn't generate `~/.ssh/config` snippets unless the key
 |------------------------------|-------------|---------|
 | `ssh_host` *or* `ssh-host`   | string      | Glob/host pattern (e.g. `github.com`, `*.internal.example`). Multi-line: one pattern per line — each becomes a `Host` block in the generated config. |
 | `ssh_user` *or* `ssh-user`   | string      | SSH login user. Falls back to the entry's *Username* field if absent. |
-| `ssh_confirm` *or* `ssh-confirm` | "true"/"false" | Force `IdentitiesOnly`-style confirm-before-sign behaviour even if KeePassXC's own *Require user confirmation* flag isn't set. |
+| `ssh_confirm` *or* `ssh-confirm` | "true"/"false" | Set to `true` to require confirmation before signing. KeePassXC’s *Require user confirmation* also enables confirmation independently. |
 
 Add them via the *Advanced* tab on the entry editor → *Additional attributes*. Plain string (not protected) is fine for these — only the key material itself is sensitive.
 

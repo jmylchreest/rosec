@@ -62,4 +62,4 @@ Provider licenses can differ from the host's. For Proton Pass, the release workf
 
 ## Trying the finished package
 
-A clean install catches the issues that a build tree can hide. Once the desktop session starts, `rosec provider list` should show the providers you shipped, and the journal should identify the expected trust source. A disposable vault lets you try both PAM login unlock and password-change sync using the package's actual paths. If you ship UHID, start the packaged broker and daemon together and check that the per-user authenticator appears.
+A clean install catches the issues that a build tree can hide. Once the desktop session starts, `rosec provider kinds` should show the provider kinds you shipped, and the journal should identify the expected trust source. A disposable vault lets you try both PAM login unlock and password-change sync using the package's actual paths. If you ship UHID, start the packaged broker and daemon together and check that the per-user authenticator appears.

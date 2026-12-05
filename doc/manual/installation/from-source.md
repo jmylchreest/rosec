@@ -19,6 +19,8 @@ Use the bundled Justfile to build the native binaries and WASM providers, then i
 just install
 ```
 
+The native binaries are installed under `~/.local/bin`. The built-in local vault is ready to use. This recipe copies raw WASM modules without their policy sidecars or signatures. To use a WASM provider with the default verification policy, install a complete signed provider bundle, or use a distribution that packages the daemon and its trusted providers together. Check which providers the daemon can load with `rosec provider kinds`. See [provider packaging and signing](../../developers/wasm-provider-guide/signing/).
+
 [Enable Rosec as your Secret Service](../#enable-as-the-secret-service-daemon).
 
 ## Individual Cargo builds
@@ -56,13 +58,22 @@ sudo systemctl enable --now rosec-uhid.socket
 
 ## Install PAM support
 
-For login or screen-locker unlock with a source build, install the matching helper, PAM module, enrollment service files and identity service from the repository root:
+PAM verifies the running daemon against a trusted, root-owned executable. A daemon installed under your home directory will fail that check. For a manual system installation, build and install the matching daemon, CLI, prompter, helper, PAM module and identity service from the repository root. Use the distribution package instead if it already manages these paths.
 
 ```bash
-cargo build --release --locked --bin rosec-pam-unlock
+cargo build --release --locked --bin rosec --bin rosecd --bin rosec-prompt --bin rosec-pam-unlock
+sudo install -m755 target/release/{rosec,rosecd,rosec-prompt} /usr/bin/
 sudo install -Dm755 target/release/rosec-pam-unlock /usr/lib/rosec/rosec-pam-unlock
 make -C contrib/pam
 sudo make -C contrib/pam install install-identity
+```
+
+Then run the system CLI as your desktop user. It selects the daemon beside it and updates the session activation files.
+
+```bash
+/usr/bin/rosec enable --force
+systemctl --user daemon-reload
+systemctl --user restart rosecd
 ```
 
 [Continue with password enrollment and PAM configuration](../../pam/#setup).

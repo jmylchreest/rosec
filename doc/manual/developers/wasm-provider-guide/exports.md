@@ -11,7 +11,7 @@ title: "Implement guest exports"
 | `init`                 | `InitRequest`          | `InitResponse`               | No            | No               |
 | `status`               | *(empty)*              | `StatusResponse`             | No            | No               |
 | `unlock`               | `UnlockRequest`        | `SimpleResponse`             | **Yes** [1]   | **Yes**          |
-| `lock`                 | *(empty)*              | `SimpleResponse`             | No            | No               |
+| `lock`                 | *(empty)*              | `SimpleResponse`             | Optional session revocation | No               |
 | `sync`                 | *(empty)*              | `SimpleResponse`             | **Yes**       | **Yes**          |
 | `list_items`           | *(empty)*              | `ItemListResponse`           | No            | No               |
 | `search`               | `SearchRequest`        | `ItemListResponse`           | No            | No               |
@@ -107,8 +107,7 @@ pub fn capabilities(_: ()) -> FnResult<Json<CapabilitiesResponse>> {
 }
 ```
 
-The host parses these strings case-insensitively (both `"sync"` and `"Sync"`
-are accepted).  Unknown strings are silently ignored.
+Use the documented snake_case identifier or the exact Rust variant name, for example `"offline_cache"` or `"OfflineCache"`. The host ignores unrecognized spellings.
 
 If a capability is **not** declared, the host never calls the associated guest
 functions — they can be omitted from the guest entirely.  Calling an optional
@@ -121,37 +120,17 @@ trait method without the capability returns `ProviderError::NotSupported`.
 Declares that the provider can synchronise with a remote data source.  Enables
 `rosec sync` and the `-s` flag on `rosec search`.
 
-**Required guest functions:**
+**Guest functions:**
 
 | Function | Input | Output | Purpose |
 |---|---|---|---|
 | `sync` | *(empty)* | `SimpleResponse` | Fetch the latest state from the remote and update the guest's in-memory cache. Network-facing; readiness-gated. |
-| `check_remote_changed` | `CheckRemoteChangedRequest` | `CheckRemoteChangedResponse` | Lightweight check whether the remote has new data since the last sync (e.g. compare a revision counter or ETag). Returns `changed: true/false`. Network-facing; readiness-gated. |
+| `check_remote_changed` | `CheckRemoteChangedRequest` | `CheckRemoteChangedResponse` | Lightweight check whether the remote has new data since the last sync (e.g. compare a revision counter or ETag). Optional. Returns `has_changes: true/false`. Network-facing; readiness-gated. |
 
 **Behaviour:** The host calls `sync` on a configurable interval
 (`refresh_interval_secs`) and after each successful unlock.
-`check_remote_changed` is called before `sync` as an optimisation — if it
-returns `false`, the full sync is skipped.
-
-### `write`
-
-**String:** `"write"` | **CLI code:** `W`
-
-Declares that the provider supports creating, updating, and deleting items.
-Required for `rosec item add`, `rosec item edit`, `rosec item import`,
-`rosec item delete`, and the D-Bus `CreateItem`/`Delete` methods.
-
-**Required guest functions:**
-
-| Function | Input | Output | Purpose |
-|---|---|---|---|
-| `create_item` | `CreateItemRequest` | `CreateItemResponse` | Create a new item (or replace an existing one if `replace` is true). Returns the new item ID. |
-| `update_item` | `UpdateItemRequest` | `SimpleResponse` | Update an existing item's label, attributes, or secret values. |
-| `delete_item` | `DeleteItemRequest` | `SimpleResponse` | Permanently delete an item by ID. |
-
-**Behaviour:** Without this capability, the provider is read-only.  The D-Bus
-`CreateItem` call will route to another provider if the target collection maps
-to a provider without write capability.
+`check_remote_changed` is called before `sync` as an optimisation. If it
+reports `has_changes: false`, the full sync is skipped. If the export is absent, the host assumes there are changes.
 
 ### `ssh`
 
@@ -173,43 +152,9 @@ parsed, loaded into the in-memory key store, and made available via the SSH
 agent socket and FUSE filesystem.  Each key's metadata controls config snippet
 generation (`ssh_host`, `ssh_user`) and signing confirmation (`require_confirm`).
 
-### `key_wrapping`
+### Native-only operations
 
-**String:** `"key_wrapping"` | **CLI code:** `K`
-
-Declares that the provider supports key wrapping — multiple passwords can
-unlock the same vault.  Enables `rosec provider <id> password add`,
-`remove-password`, and `list-passwords`.
-
-**Required guest functions:**
-
-| Function | Input | Output | Purpose |
-|---|---|---|---|
-| `add_password` | `AddPasswordRequest` | `AddPasswordResponse` | Add a new wrapping entry (password + optional label) that can unlock the vault. Returns the entry ID. |
-| `remove_password` | `RemovePasswordRequest` | `SimpleResponse` | Remove a wrapping entry by ID. |
-| `list_passwords` | *(empty)* | `ListPasswordsResponse` | List all wrapping entries (ID + optional label). Does not expose key material. |
-
-**Behaviour:** Key wrapping is primarily used by local vaults to support PAM
-auto-unlock when the login password differs from the master password.  Each
-wrapping entry encrypts the same vault key with a different password-derived
-wrapping key, so adding/removing passwords does not require re-encrypting data.
-
-### `password_change`
-
-**String:** `"password_change"` | **CLI code:** `P`
-
-Declares that the provider supports changing the unlock password via
-`rosec provider change-password`.
-
-**Required guest functions:**
-
-| Function | Input | Output | Purpose |
-|---|---|---|---|
-| `change_password` | `ChangePasswordRequest` | `SimpleResponse` | Change the primary unlock password. The guest receives both the old and new passwords, verifies the old one, and re-wraps the vault key. |
-
-**Behaviour:** This is separate from key wrapping.  `change_password` replaces
-the password for an existing wrapping entry (typically the primary one), while
-`add_password`/`remove_password` manage additional entries.
+The local vault implements item writes, password wrapping and password changes through the native provider trait. The WASM host has no guest calls for these operations. Omit `write`, `key_wrapping` and `password_change` from your guest’s capability declaration. Eligible offline-cache providers can support login-password enrollment through the host.
 
 ### `offline_cache`
 
@@ -226,7 +171,7 @@ synced data is available after reboot or without network access.
 | `restore_cache` | `RestoreCacheRequest` | `SimpleResponse` | Deserialize a previously exported blob back into the guest's state. Called during offline unlock when readiness probes fail. |
 
 **Behaviour:** Requires **both** the guest capability **and** the host-side
-`offline_cache = true` config (default).  The host wraps the blob in
+`offline_cache = true` config. Bitwarden Secrets Manager defaults to `false` and requires explicit opt-in.  The host wraps the blob in
 AES-256-CBC + HMAC-SHA256 encryption bound to the machine key, password, and
 provider ID.  See the [Offline cache](../cache/#offline-cache) section above for the
 full lifecycle and encryption details.

@@ -40,7 +40,7 @@ font_size = 14                  # alias: size
 # cancel_background = ""        # alias: nbg  (empty = use background)
 # cancel_text = ""              # alias: nt   (empty = use foreground)
 
-# Provider configuration — see docs/configuration.md and docs/providers/.
+# Provider configuration — see doc/manual/configuration.md and doc/manual/providers/.
 
 # Local encrypted vault (offline, fully writable).
 [[provider]]
@@ -51,7 +51,7 @@ path = "~/.local/share/rosec/vaults/local.vault"
 # Bitwarden Personal Vault (read-only sync from the Bitwarden API).
 [[provider]]
 id   = "bitwarden"
-kind = "bitwarden"
+kind = "bitwarden-pm"
 # unlock_timeout_secs = 30  # max seconds for unlock (probes + auth); default: 30
 
 [provider.options]

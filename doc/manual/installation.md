@@ -27,7 +27,7 @@ systemctl --user start rosecd
 busctl --user list | grep secrets
 ```
 
-If `gnome-keyring-daemon` keeps grabbing the bus name on login, run `rosec enable --mask` and check the [Troubleshooting guide](../troubleshooting/).
+If `gnome-keyring-daemon` keeps grabbing the bus name on login, run `rosec enable --force --mask` to update the existing activation files and check the [Troubleshooting guide](../troubleshooting/).
 
 ## Add your first provider
 

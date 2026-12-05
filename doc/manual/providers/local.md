@@ -29,7 +29,7 @@ To use a custom ID or path:
 rosec provider add local --id work --path ~/vaults/work.vault
 ```
 
-The default path is `~/.local/share/rosec/providers/<id>.vault`.
+`rosec provider add local` creates its entry with the path `$XDG_DATA_HOME/rosec/vaults/<id>.vault` (normally `~/.local/share/rosec/vaults/<id>.vault`).
 
 ## Attaching an existing vault
 
@@ -46,12 +46,10 @@ rosec provider shared unlock
 [[provider]]
 id   = "local"
 kind = "local"
-
-[provider.options]
-path = "~/.local/share/rosec/providers/local.vault"
+path = "local.vault"
 ```
 
-`path` defaults to `~/.local/share/rosec/providers/<id>.vault` if omitted.
+Specify `path` when configuring the provider by hand. Relative paths resolve under `$XDG_DATA_HOME/rosec/vaults/`.
 
 ## Key wrapping
 
@@ -81,7 +79,7 @@ To unlock this vault automatically at login, add a wrapping entry whose password
 
 ```bash
 rosec provider local password add --label pam
-# Enter your LOGIN password (not the vault master password)
+# Enter a current vault password, then enter and confirm your login password.
 ```
 
 Then configure PAM — see [PAM auto-unlock](../../pam/).
@@ -97,7 +95,7 @@ When multiple providers are configured, `rosecd` needs to know which one to use 
 write_provider = "local"
 ```
 
-If a provider with id `"local"` exists and `write_provider` is not set, it is used automatically.
+When `write_provider` is omitted, the daemon uses the first provider in configuration order that advertises the Write capability.
 
 ### Secret Service collections
 
