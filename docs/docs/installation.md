@@ -29,24 +29,31 @@ git clone https://github.com/jmylchreest/rosec
 cd rosec
 rustup target add wasm32-wasip1
 
-# Native binaries: rosec, rosecd, rosec-prompt, rosec-pam-unlock
-cargo build --release --bin rosec --bin rosecd --bin rosec-prompt --bin rosec-pam-unlock
-
-# WASM provider plugins (out-of-workspace crates)
-cargo build --target wasm32-wasip1 --release --manifest-path rosec-bitwarden-pm/Cargo.toml
-cargo build --target wasm32-wasip1 --release --manifest-path rosec-bitwarden-sm/Cargo.toml
-cargo build --target wasm32-wasip1 --release --manifest-path rosec-gnome-keyring/Cargo.toml
-cargo build --target wasm32-wasip1 --release --manifest-path rosec-keepassxc-file/Cargo.toml
-cargo build --locked --target wasm32-wasip1 --release --manifest-path rosec-protonpass/Cargo.toml
+just install
 ```
 
-Or use the bundled Justfile:
+Run `just install` as your ordinary user. It builds the project, uses `sudo` to install the four native binaries in `/usr/local/bin` and registers the identity verifier on the system bus. Provider plugins go in `$XDG_DATA_HOME/rosec/providers` (normally `~/.local/share/rosec/providers`). Use one native installation method per machine. Distribution packages and source installations register the same D-Bus service.
+
+On a running systemd host, reload the service definitions and D-Bus configuration:
 
 ```bash
-just build-release    # all native binaries
-just build-wasm       # all WASM providers
-just install          # install to ~/.local/bin and ~/.local/share/rosec/providers
+sudo systemctl daemon-reload
+sudo busctl --system call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus ReloadConfig
 ```
+
+Interactive `rosec unlock` needs a trusted, root-owned daemon. With the standard hardened daemon it also needs a running system bus, an activated identity verifier, and a session or embedded bus that supplies the process file descriptor. This applies to password-only unlock too. On a host without systemd, reload the system D-Bus configuration using the host's service manager. The verifier supports direct D-Bus activation.
+
+### Upgrade from a user-local installation
+
+After `just install`, put `/usr/local/bin` ahead of the old rosec binaries in your shell's PATH. Run these commands as the desktop user to rewrite the existing activation files and start the newly installed daemon:
+
+```bash
+/usr/local/bin/rosec enable --force
+systemctl --user restart rosecd
+/usr/local/bin/rosec unlock
+```
+
+If you launch the daemon yourself, update the launch command to `/usr/local/bin/rosecd` and restart it. The new daemon uses the existing user configuration and vault files.
 
 ## Enable as the Secret Service daemon
 
@@ -151,4 +158,4 @@ there is just no reason to install the broker on a headless server.
 | `pam_rosec.so` | `/usr/lib/security/pam_rosec.so` | The PAM module that captures the login password and forks `rosec-pam-unlock`. |
 | Provider WASM | `/usr/lib/rosec/providers/*.wasm` | Sandboxed guest plugins. Each `.wasm` carries a `.wasm.minisig` signature checked by the host on load. |
 
-User-local installs put binaries under `~/.local/bin/` and provider WASM under `~/.local/share/rosec/providers/`.
+Source installs put native binaries under `/usr/local/bin/` and provider WASM under `~/.local/share/rosec/providers/` by default.

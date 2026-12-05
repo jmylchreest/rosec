@@ -31,6 +31,7 @@ if [[ ${1:-} != --inside ]]; then
         --ro-bind "$repo/rosec-bitwarden-pm/$guest.policy.toml" "/src/providers/$guest.policy.toml" \
         --ro-bind "$repo/tests/pam_handoff.sh" /src/test.sh \
         --ro-bind "$binaries/rosecd" /build/rosecd --ro-bind "$binaries/rosec" /build/rosec \
+        --ro-bind "$binaries/rosec-prompt" /build/rosec-prompt \
         --ro-bind "$binaries/rosec-pam-unlock" /build/rosec-pam-unlock \
         --chdir /tmp bash /src/test.sh --inside "${3:-/usr}"
     exit
@@ -44,10 +45,9 @@ printf 'passwd: files\ngroup: files\n' > /etc/nsswitch.conf
 dbus-uuidgen --ensure=/etc/machine-id
 install -d /etc/pam.d /run/dbus /opt/rosec/{bin,lib/rosec}
 install -d -m700 -o1000 -g1000 /run/user/1000 /home/pamtest
-install -m755 /build/rosecd /build/rosec /opt/rosec/bin/
-helper=/opt/rosec/lib/rosec/rosec-pam-unlock
-install -m755 /build/rosec-pam-unlock "$helper"
 cp -r /src/pam /tmp/pam
+make -C /tmp/pam PREFIX=/opt/rosec CLI_BINDIR=/opt/rosec/bin CLI_BUILD_DIR=/build install-cli
+helper=/opt/rosec/bin/rosec-pam-unlock
 make -B -C /tmp/pam ROSEC_PAM_UNLOCK_PATH="$helper" pam_rosec.so pam_mock_auth.so rosec-verify-login
 make -C /tmp/pam PREFIX="$2" install-enrollment
 cat > /etc/pam.d/rosec-test <<'PAM'
@@ -153,7 +153,7 @@ assert sorted(codes) == sorted([0, int(expected)] * len(steps)), (operation, cod
 PYTHON
 }
 
-# The PAM module must work before the system bus or verifier is installed.
+# The PAM module must work before the system bus is running.
 [[ ! -S /run/dbus/system_bus_socket ]]
 pam_transaction 0 login fixture-password
 wait_locked false
@@ -166,11 +166,10 @@ wait_locked false
 pam_transaction 0 rotate fixture-password rotated-password
 echo 'PASS: PAM session and password change as the vault owner without a system bus'
 
-# Standalone user helpers have no privileged PAM parent. Install and
-# activate the optional service and verify the password changed by PAM.
+# Standalone user helpers have no privileged PAM parent. Activate
+# the installed service and verify the password changed by PAM.
 as_user /opt/rosec/bin/rosec lock
 wait_locked true
-make -C /tmp/pam PREFIX=/opt/rosec ROSEC_PAM_UNLOCK_PATH="$helper" install-identity
 dbus-daemon --config-file=/tmp/system.conf --fork
 if printf 'fixture-password\n' | as_user "$helper"; then
     echo 'Unexpected unlock with the old password' >&2
@@ -180,6 +179,13 @@ wait_locked true
 printf 'rotated-password\n' | as_user "$helper"
 wait_locked false
 echo 'PASS: standalone user helper unlocked via the system verifier'
+
+# Verify plain CLI unlock of a native vault as the ordinary user.
+as_user /opt/rosec/bin/rosec lock
+wait_locked true
+as_user timeout 45 python3 /src/support/cli_enrollment.py native-unlock
+wait_locked false
+echo 'PASS: ordinary user unlocked a native vault through the source-installed CLI'
 
 # Eight overlapping standalone invocations exercise activation and retries.
 as_user /opt/rosec/bin/rosec lock

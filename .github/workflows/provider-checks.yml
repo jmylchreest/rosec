@@ -84,7 +84,7 @@ jobs:
           ROSEC_PAM_VERIFY_LOGIN_PATH: /opt/rosec/lib/rosec/rosec-verify-login
         run: |
           sudo apt-get update && sudo apt-get install -y libpam0g-dev pamtester bubblewrap iproute2
-          cargo build --locked --bin rosecd --bin rosec --bin rosec-pam-unlock
+          cargo build --locked --bin rosecd --bin rosec --bin rosec-prompt --bin rosec-pam-unlock
           sudo bash tests/pam_handoff.sh target/debug . /opt/rosec
       - name: Verify Proton Pass production isolation
         if: matrix.provider == 'rosec-protonpass'

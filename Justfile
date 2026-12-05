@@ -240,26 +240,12 @@ sign-wasm:
   echo "  systemctl --user restart rosecd"
 
 # ---------------------------------------------------------------------------
-# User-local install (no sudo)
-#
-# Layout:
-#   binaries → $XDG_BIN_HOME (default ~/.local/bin)
-#   plugins  → $XDG_DATA_HOME/rosec/providers/  (default ~/.local/share/...)
-#
-# Recipes:
-#   just install         build everything + install binaries + plugins
-#   just install-bin     just the native binaries
-#   just install-wasm    just the WASM plugin .wasm files
-#   just uninstall       remove everything we'd install
+# Source installation. Build as the login user; elevate only the native install.
+# Provider plugins stay under the user's XDG data directory.
 # ---------------------------------------------------------------------------
 
-# Resolved install directories.
-_bin_dir := env_var_or_default("XDG_BIN_HOME", env_var_or_default("HOME", "") + "/.local/bin")
 _data_dir := env_var_or_default("XDG_DATA_HOME", env_var_or_default("HOME", "") + "/.local/share")
 _plugin_dir := _data_dir + "/rosec/providers"
-
-# Native binaries we ship.  rosec-pam-unlock comes from the rosec-pam crate.
-_bins := "rosec rosecd rosec-prompt rosec-pam-unlock"
 
 # WASM plugins (manifest-path, lowercase artifact stem).  Kept in lockstep
 # with build-wasm.
@@ -267,27 +253,13 @@ _wasm_crates := "rosec-bitwarden-pm rosec-bitwarden-sm rosec-gnome-keyring rosec
 
 # Full install: binaries + plugins.  Builds first if artifacts are stale.
 install: build-release build-wasm install-bin install-wasm
-  @echo ""
-  @echo "Installed to:"
-  @echo "  binaries: {{ _bin_dir }}"
-  @echo "  plugins:  {{ _plugin_dir }}"
-  @echo ""
-  @echo "Make sure $HOME/.local/bin is on your PATH."
+  @echo "Native binaries installed in /usr/local/bin; plugins in {{ _plugin_dir }}."
+  @echo "For upgrades from ~/.local/bin follow the migration in docs/docs/installation.md."
 
-# Install just the native binaries.
+# Install trusted binaries and the system-bus identity verifier.
 install-bin:
-  #!/usr/bin/env bash
-  set -euo pipefail
-  install -d -m 755 "{{ _bin_dir }}"
-  for bin in {{ _bins }}; do
-    src="target/release/${bin}"
-    if [[ ! -x "$src" ]]; then
-      echo "error: ${src} not found — run 'just build-release' first" >&2
-      exit 1
-    fi
-    install -m 755 "$src" "{{ _bin_dir }}/${bin}"
-    echo "installed: {{ _bin_dir }}/${bin}"
-  done
+  sudo make -C contrib/pam install-cli
+  @echo "Reload the system D-Bus configuration and systemd units before unlocking."
 
 # Install just the WASM plugin .wasm files.
 install-wasm:
@@ -309,10 +281,7 @@ install-wasm:
 uninstall:
   #!/usr/bin/env bash
   set -euo pipefail
-  for bin in {{ _bins }}; do
-    f="{{ _bin_dir }}/${bin}"
-    if [[ -e "$f" ]]; then rm -v -- "$f"; fi
-  done
+  sudo make -C contrib/pam uninstall-cli
   for crate in {{ _wasm_crates }}; do
     stem="${crate//-/_}"
     f="{{ _plugin_dir }}/${stem}.wasm"

@@ -85,7 +85,9 @@ def run_interactive(args, prompts):
         os.close(terminal)
 
 
-if sys.argv[1:]:
+if sys.argv[1:] == ["native-unlock"]:
+    run_interactive(["unlock"], [(b"Unlock password", b"rotated-password")])
+elif sys.argv[1:]:
     # The fake upstream is offline and the enrolled password differs from the
     # Bitwarden master password. Only a local key can unlock this fixture.
     run_interactive(sys.argv[1:], [(b"Unlock password", b"fixture-login")])

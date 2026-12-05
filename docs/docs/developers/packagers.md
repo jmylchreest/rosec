@@ -15,7 +15,7 @@ For a conventional package, the PAM module is built against the distro's PAM hea
 
 **An upgrade can affect packages that split the helper and daemon across prefixes.** The helper looks for `/usr/bin/rosecd` and for `bin/rosecd` in its own installation prefix. For example, the community Nix package puts the helper in `libexec/rosec` and the daemon in `bin` under the same store output. Both paths resolve without a packaging override. Helpers under `bin` or `lib/rosec` are also supported.
 
-If your layout puts the daemon elsewhere, `ROSEC_PAM_DAEMON_PATH` is the build-time override for the Rust helper and enrollment CLI. It replaces the default list. For example, a package that supports two daemon locations can build the helper with:
+If your layout puts the daemon elsewhere, `ROSEC_PAM_DAEMON_PATH` is the build-time override for the Rust helper and CLI. It replaces the default list. For example, a package that supports two daemon locations can build the helper with:
 
 ```sh
 ROSEC_PAM_DAEMON_PATH=/opt/rosec/bin/rosecd,/usr/bin/rosecd \
@@ -24,7 +24,7 @@ ROSEC_PAM_DAEMON_PATH=/opt/rosec/bin/rosecd,/usr/bin/rosecd \
 
 Root-started PAM unlock and password changes use a private verification worker forked by the module. Install the module with `make -C contrib/pam install` and ship the ordinary unprivileged helper. This works with rosec's embedded bus and requires no system-wide service.
 
-To support cached-provider enrollment from the CLI and helpers invoked directly as a normal user with a hardened daemon, also run `make -C contrib/pam install-identity`. It installs D-Bus activation and policy files plus a systemd unit for systems that use it. Both install targets accept `DESTDIR`, `PREFIX`, and `ROSEC_PAM_UNLOCK_PATH`. The AUR packages include standalone support.
+For every interactive CLI unlock of a hardened daemon, cached-provider enrollment, and helpers invoked directly as an ordinary user, also run `make -C contrib/pam install-identity`. It installs D-Bus activation and policy files plus a systemd unit for systems that use it. Both install targets accept `DESTDIR`, `PREFIX`, and `ROSEC_PAM_UNLOCK_PATH`. The AUR packages include standalone support.
 
 For a custom prefix, set `ROSEC_PAM_VERIFY_LOGIN_PATH` to the absolute installed verifier path when building `rosecd`. The PAM Makefile installs the verifier at `$(PREFIX)/lib/rosec/rosec-verify-login` by default and accepts the same variable for split layouts. For example:
 

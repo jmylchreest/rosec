@@ -166,15 +166,11 @@ When Linux lets the helper inspect the executable directly, it completes the che
 | Screen unlock through a user-run locker such as swaylock | The locker runs its PAM stack as the desktop user. The helper asks `org.rosec.PamIdentity1` on the system bus to verify the process. If verification fails, a correct password still unlocks the screen and the vault stays locked. |
 | A user unit launches `rosec-pam-unlock` directly after auto-login | The helper has no privileged PAM parent and uses the same system-bus verifier as swaylock. |
 
-Both verifiers check the process owner and return the executable’s device and inode. The password travels separately to the verified daemon. If verification fails, the helper withholds the password. For example, a standalone user helper can reach the embedded bus with no system bus present, but cannot verify a hardened daemon in that setup. You can still unlock the vault manually.
+Both verifiers check the process owner and return the executable’s device and inode. The password travels separately to the verified daemon. If verification fails, the helper withholds the password. For example, a standalone user helper can reach the embedded bus with no system bus present, but cannot verify a hardened daemon in that setup. Interactive CLI unlock of a hardened daemon also requires the system-bus verifier. Root-started PAM can still unlock through its private verification worker.
 
 ### On-demand activation of the system verifier
 
-The AUR packages ship the D-Bus activation file, system-bus policy, and `rosec-pam-identity.service`. For a source install that needs the user-run paths above, run this from the repository root.
-
-```sh
-sudo make -C contrib/pam install-identity
-```
+The AUR packages and the source installer (`just install`) install the verifier, its activation file and system-bus policy. Custom packages must install those files for ordinary CLI unlock. [Packager instructions](developers/packagers.md)
 
 Installing the activation file registers the name `org.rosec.PamIdentity1`. On the first request, D-Bus launches `rosec-pam-unlock --identity-service` directly or asks systemd to start `rosec-pam-identity.service`. There is no `systemctl enable` or manual start step. On Arch, package hooks reload the system bus and systemd after installation. For a manual install into a running system, reload the system-bus configuration and, if using systemd activation, run `sudo systemctl daemon-reload`. The verifier begins shutting down as soon as it sends a successful reply. An activation with no successful request starts shutting down after two seconds. Configuring the locker’s PAM stack is a separate [setup step](#setup).
 
