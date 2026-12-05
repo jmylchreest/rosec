@@ -9,8 +9,9 @@ description = "WASM plugin host for rosec providers (Extism-based)"
 
 [dependencies]
 rosec-core = { path = "../rosec-core" }
-extism = "=1.41.0"
-wasmtime = { version = "49", default-features = false }
+# Extism 1.40 uses the security-maintained Wasmtime 48 LTS line.
+extism = { git = "https://github.com/extism/extism", rev = "d5da29759bba88645f886d9e12d3f4e4376df7b3" }
+wasmtime = { version = "48.0.11", default-features = false }
 anyhow = { workspace = true }
 thiserror = { workspace = true }
 serde = { workspace = true }
@@ -32,7 +33,7 @@ hmac = { workspace = true }
 block-padding = { workspace = true }
 rand = { workspace = true }
 ureq = { version = "3", features = ["platform-verifier"] }
-extism-manifest = "=1.41.0"
+extism-manifest = { git = "https://github.com/extism/extism", rev = "d5da29759bba88645f886d9e12d3f4e4376df7b3" }
 url = "2"
 glob = "0.3"
 libc = { workspace = true }
