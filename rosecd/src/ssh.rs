@@ -283,12 +283,7 @@ impl SshManager {
 
         self.gate.publish(epoch, || {
             match self.store.write() {
-                Ok(mut guard) => {
-                    guard.clear();
-                    for entry in new_entries {
-                        guard.insert(entry);
-                    }
-                }
+                Ok(mut guard) => guard.replace_snapshot(new_entries),
                 Err(e) => {
                     warn!("SSH key store lock poisoned during rebuild: {e}");
                     return;

@@ -8,13 +8,11 @@ use std::sync::{Arc, RwLock};
 
 use anyhow::Context as _;
 use signature::Signer as _;
-use ssh_agent_lib::agent::{Session, listen};
-use ssh_agent_lib::error::AgentError;
-use ssh_agent_lib::proto::{Identity, Request, Response, SignRequest};
-use ssh_key::{HashAlg, Signature};
+use ssh_key::{HashAlg, PublicKey, Signature};
 use tracing::{debug, info, warn};
 
 use crate::keystore::KeyStore;
+use crate::protocol::{self, Backend, Identity, RSA_SHA2_256, RSA_SHA2_512, SignRequest};
 
 /// Callback invoked when an SSH key with `require_confirm` is used in a sign
 /// request.  Receives the key fingerprint and the vault item name.
@@ -23,7 +21,7 @@ use crate::keystore::KeyStore;
 pub type ConfirmCallback =
     Arc<dyn Fn(String, String) -> Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync>;
 
-/// Top-level SSH agent.  Cloned per incoming connection by `ssh_agent_lib`.
+/// Rosec policy adapter for the Unix SSH agent server.
 #[derive(Clone)]
 pub struct SshAgent {
     store: Arc<RwLock<KeyStore>>,
@@ -31,8 +29,7 @@ pub struct SshAgent {
     /// Optional callback for interactive sign confirmation.
     ///
     /// When set and a key has `require_confirm = true`, the agent calls this
-    /// before signing.  When `None`, confirmable keys are allowed with a
-    /// warning (preserving headless / fallback behaviour).
+    /// before signing. Without a callback, requests for confirmable keys fail.
     confirm: Option<ConfirmCallback>,
 }
 
@@ -48,15 +45,16 @@ impl std::fmt::Debug for SshAgent {
 impl SshAgent {
     /// Look up a key entry by fingerprint and project its identity fields.
     /// Drops the read lock before returning so callers can safely await.
-    fn read_identity(&self, fingerprint: &str) -> Result<KeyIdentity, AgentError> {
+    fn read_identity(&self, fingerprint: &str) -> Result<KeyIdentity, io::Error> {
         let store = self
             .store
             .read()
             .map_err(|_| other_err("key store lock poisoned"))?;
-        let entry = store
-            .get_by_fingerprint(fingerprint)
+        let (entry, generation) = store
+            .signing_key(fingerprint)
             .ok_or_else(|| other_err("key not found"))?;
         Ok(KeyIdentity {
+            generation,
             require_confirm: entry.require_confirm,
             provider_id: entry.provider_id.clone(),
             item_id: entry.item_id.clone(),
@@ -75,16 +73,18 @@ impl SshAgent {
         fingerprint: &str,
         expected: &KeyIdentity,
         data: &[u8],
-    ) -> Result<Signature, AgentError> {
+        flags: u32,
+    ) -> Result<Signature, io::Error> {
         let store = self
             .store
             .read()
             .map_err(|_| other_err("key store lock poisoned"))?;
-        let entry = store
-            .get_by_fingerprint(fingerprint)
+        let (entry, generation) = store
+            .signing_key(fingerprint)
             .ok_or_else(|| other_err("key removed during confirmation"))?;
 
-        if entry.require_confirm != expected.require_confirm
+        if generation != expected.generation
+            || entry.require_confirm != expected.require_confirm
             || entry.provider_id != expected.provider_id
             || entry.item_id != expected.item_id
         {
@@ -101,10 +101,13 @@ impl SshAgent {
             ));
         }
 
-        entry
-            .private_key
-            .try_sign(data)
-            .map_err(|e| other_err(format!("signing failed: {e}")))
+        let signature = match (entry.private_key.key_data().rsa(), flags) {
+            (Some(rsa), 0 | RSA_SHA2_512) => (rsa, Some(HashAlg::Sha512)).try_sign(data),
+            (Some(rsa), RSA_SHA2_256) => (rsa, Some(HashAlg::Sha256)).try_sign(data),
+            (None, 0) => entry.private_key.try_sign(data),
+            _ => return Err(other_err("unsupported SSH agent signature flags")),
+        };
+        signature.map_err(|e| other_err(format!("signing failed: {e}")))
     }
 
     pub fn new(store: Arc<RwLock<KeyStore>>, socket_path: PathBuf) -> Self {
@@ -133,12 +136,14 @@ impl SshAgent {
         crate::sandbox::lock_socket_perms(&self.socket_path)
             .with_context(|| format!("chmod 0600 {:?}", self.socket_path))?;
 
-        listen(listener, self).await.context("SSH agent listener")
+        protocol::serve(listener, self, protocol::Limits::default())
+            .await
+            .context("SSH agent listener")
     }
 }
 
-fn other_err(msg: impl Into<String>) -> AgentError {
-    AgentError::other(io::Error::other(msg.into()))
+fn other_err(msg: impl Into<String>) -> io::Error {
+    io::Error::other(msg.into())
 }
 
 /// Identity captured at the first lookup of a sign request, used to detect a
@@ -146,38 +151,51 @@ fn other_err(msg: impl Into<String>) -> AgentError {
 /// callback. If any field differs on the second lookup the sign is refused.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct KeyIdentity {
+    generation: u64,
     require_confirm: bool,
     provider_id: String,
     item_id: String,
     item_name: String,
 }
 
-#[ssh_agent_lib::async_trait]
-impl Session for SshAgent {
-    async fn request_identities(&mut self) -> Result<Vec<Identity>, AgentError> {
+impl Backend for SshAgent {
+    async fn identities(&self) -> Result<Vec<Identity>, io::Error> {
         let store = self
             .store
             .read()
             .map_err(|_| other_err("key store lock poisoned"))?;
 
-        let identities: Vec<Identity> = store
+        let identities = store
             .unique_keys()
-            .map(|entry| Identity {
-                credential: entry.private_key.public_key().key_data().clone().into(),
-                comment: entry.item_name.clone(),
+            .map(|entry| {
+                Ok(Identity {
+                    key_blob: entry
+                        .private_key
+                        .public_key()
+                        .to_bytes()
+                        .map_err(io::Error::other)?,
+                    comment: entry.item_name.clone(),
+                })
             })
-            .collect();
+            .collect::<io::Result<Vec<_>>>()?;
 
         debug!(count = identities.len(), "request_identities");
         Ok(identities)
     }
 
-    async fn sign(&mut self, request: SignRequest) -> Result<Signature, AgentError> {
-        let fingerprint = request
-            .credential
-            .key_data()
-            .fingerprint(HashAlg::Sha256)
-            .to_string();
+    async fn sign(&self, request: SignRequest<'_>) -> io::Result<Vec<u8>> {
+        let public = PublicKey::from_bytes(request.key_blob).map_err(io::Error::other)?;
+        let key_data = public.key_data();
+        let key_data = key_data
+            .certificate()
+            .map_or(key_data, |cert| cert.public_key());
+        let fingerprint = key_data.fingerprint(HashAlg::Sha256).to_string();
+        if !matches!(
+            (key_data.rsa().is_some(), request.flags),
+            (_, 0) | (true, RSA_SHA2_256 | RSA_SHA2_512)
+        ) {
+            return Err(other_err("unsupported SSH agent signature flags"));
+        }
 
         // First-pass lookup: capture identity for the confirm dialog and the
         // post-callback identity check. Lock is released before any await.
@@ -226,33 +244,9 @@ impl Session for SshAgent {
         // Second-pass: re-fetch under the lock and verify identity is unchanged
         // before signing. Refuses if a different vault item has taken over the
         // slot during the async confirmation gap.
-        self.check_identity_and_sign(&fingerprint, &identity, &request.data)
-    }
-
-    /// Override the default `handle()` to intercept extension requests.
-    ///
-    /// The default `Session::extension()` returns `Err(UnsupportedCommand)`,
-    /// which `handle_socket()` in `ssh_agent_lib` logs at ERROR level.
-    /// Extension probes (command 27 = `SSH_AGENTC_EXTENSION`) are normal —
-    /// SSH clients and forwarding tools send them to discover capabilities.
-    /// We return `SSH_AGENT_FAILURE` directly, bypassing the error log path.
-    async fn handle(&mut self, message: Request) -> Result<Response, AgentError> {
-        match message {
-            Request::Extension(ext) => {
-                debug!(
-                    extension = %ext.name,
-                    "extension request (unsupported, returning failure)"
-                );
-                Ok(Response::Failure)
-            }
-            Request::RequestIdentities => {
-                Ok(Response::IdentitiesAnswer(self.request_identities().await?))
-            }
-            Request::SignRequest(request) => Ok(Response::SignResponse(self.sign(request).await?)),
-            _ => Err(AgentError::from(
-                ssh_agent_lib::proto::ProtoError::UnsupportedCommand { command: 0 },
-            )),
-        }
+        let signature =
+            self.check_identity_and_sign(&fingerprint, &identity, request.data, request.flags)?;
+        Vec::try_from(signature).map_err(io::Error::other)
     }
 }
 
@@ -290,16 +284,17 @@ mod tests {
         }
         let mut agent = SshAgent::new(store, PathBuf::new())
             .with_confirm(Arc::new(|_, _| Box::pin(async { false })));
-        let mut identities = agent.request_identities().await.unwrap();
+        let identities = agent.identities().await.unwrap();
         assert_eq!(identities.len(), 1);
-        let request = SignRequest {
-            credential: identities.remove(0).credential,
-            data: b"dependency migration regression".to_vec(),
+        let request = || SignRequest {
+            key_blob: &identities[0].key_blob,
+            data: b"dependency migration regression",
             flags: 0,
         };
-        assert!(agent.sign(request.clone()).await.is_err());
+        assert!(agent.sign(request()).await.is_err());
         agent = agent.with_confirm(Arc::new(|_, _| Box::pin(async { true })));
-        let signature = agent.sign(request.clone()).await.unwrap();
-        Verifier::verify(&public_key, &request.data, &signature).unwrap();
+        let signature = agent.sign(request()).await.unwrap();
+        let signature = Signature::try_from(signature.as_slice()).unwrap();
+        Verifier::verify(&public_key, request().data, &signature).unwrap();
     }
 }

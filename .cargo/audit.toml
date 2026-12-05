@@ -11,29 +11,8 @@
 # exemption, and stale exemptions are how the next real advisory gets waved
 # through. Run `just audit-stale` to check locally.
 
-# CI applies the version-specific Dalek exception separately through
-# contrib/audit-ssh-lockfile.sh for the workspace lockfile.
-# Tracking: https://github.com/jmylchreest/rosec/pull/177
-
 [advisories]
 ignore = [
-    # --- Limited by SSH dependencies -------------------------------------------
-    # rsa 0.9.x "Marvin Attack" timing side-channel. The ssh-key stack
-    # still depends on this version.
-    # Reachability here is low (local SSH key handling, not a network oracle).
-    "RUSTSEC-2023-0071",
-
-    # --- Transitive, capped below the fixed version --------------------------
-    # crypto-bigint 0.5.5 timing variability in secret integer arithmetic.
-    # ssh-key 0.6 / ssh-agent-lib 0.6 require elliptic-curve 0.13 and cannot
-    # use the fixed crypto-bigint >=0.7.6. The compatible 0.7 dependency is
-    # already patched. Temporarily accepted by the maintainer on 2026-10-24;
-    # this does not establish that SSH signing is unaffected by the advisory.
-    # Remove when the SSH stack can migrate or receives a compatible backport.
-    # Tracking: https://github.com/jmylchreest/rosec/pull/69
-    # Upstream fix: https://github.com/RustCrypto/crypto-bigint/pull/1365
-    "RUSTSEC-2026-0387",
-
     # --- Unmaintained, transitive -------------------------------------------
     # ttf-parser 0.25.x unmaintained. Pulled via iced's font stack
     # (cosmic-text) in rosec-prompt; no action available to us and no

@@ -61,7 +61,7 @@ jobs:
       # Root workspace (rosecd, rosec CLI, libraries). Ignore-list and
       # rationale live in .cargo/audit.toml.
       - name: Audit workspace
-        run: ./contrib/audit-ssh-lockfile.sh workspace
+        run: cargo audit
 
       # Excluded WASM provider crates carry their own lockfiles.
       - name: Audit WASM provider crates

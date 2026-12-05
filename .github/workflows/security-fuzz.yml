@@ -8,7 +8,7 @@ permissions:
 
 jobs:
   fuzz:
-    name: Fuzz WASM policy parser
+    name: Fuzz WASM policy and SSH agent parsers
     runs-on: ${{ github.event_name != 'pull_request' && 'rosec-linux' || 'ubuntu-24.04' }}
     timeout-minutes: 30
     env:
@@ -33,3 +33,6 @@ jobs:
 
       - name: Fuzz policy parsing and permission resolution
         run: cargo fuzz run policy -- -max_total_time=60 -print_final_stats=1
+
+      - name: Fuzz SSH agent request framing and decoding
+        run: cargo fuzz run ssh_agent --no-default-features --features ssh-agent -- -max_total_time=60 -print_final_stats=1

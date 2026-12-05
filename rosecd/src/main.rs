@@ -27,7 +27,7 @@ fn init_tracing() {
     use tracing_subscriber::prelude::*;
 
     let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| "info,fuser=warn,ssh_agent_lib=warn,extism::plugin=warn".into());
+        .unwrap_or_else(|_| "info,fuser=warn,extism::plugin=warn".into());
 
     let registry = tracing_subscriber::registry()
         .with(tracing_subscriber::fmt::layer().with_filter(env_filter));

@@ -10,14 +10,29 @@ cargo-fuzz = true
 [workspace]
 members = ["."]
 
+[features]
+default = ["policy"]
+policy = ["dep:rosec-wasm", "dep:serde_json"]
+ssh-agent = ["dep:rosec-ssh-agent"]
+
 [dependencies]
 libfuzzer-sys = "0.4"
-serde_json = "1"
-rosec-wasm = { path = "../rosec-wasm" }
+serde_json = { version = "1", optional = true }
+rosec-ssh-agent = { path = "../rosec-ssh-agent", optional = true }
+rosec-wasm = { path = "../rosec-wasm", optional = true }
 
 [[bin]]
 name = "policy"
 path = "fuzz_targets/policy.rs"
+required-features = ["policy"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ssh_agent"
+path = "fuzz_targets/ssh_agent.rs"
+required-features = ["ssh-agent"]
 test = false
 doc = false
 bench = false
