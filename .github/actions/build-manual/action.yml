@@ -4,6 +4,9 @@ runs:
   using: composite
   steps:
     - uses: dtolnay/rust-toolchain@stable
+    - uses: actions/setup-python@v6
+      with:
+        python-version: '3.12'
     - uses: jmylchreest/colophon@73aacee7922aaf37dfb7a04c7973d7939562e6d0
       with:
         version: v0.0.37
