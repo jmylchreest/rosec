@@ -97,7 +97,7 @@ fn prepare(mut cli: Cli) -> Result<Prepared, clap::Error> {
             value if explicit.is_some() => {
                 let _ = value;
                 return Err(error(
-                    "--id requires an instance operation: status, unlock, sync or password",
+                    "--id requires an instance operation: status, unlock, sync, purge-legacy-cache or password",
                 ));
             }
             Some(ProviderCommands::RestoreSnapshot {

@@ -7,6 +7,21 @@ use anyhow::{Result, bail};
 pub async fn run(request: ProviderRequest) -> Result<()> {
     let id = request.id;
     match request.operation {
+        ProviderOperation::PurgeLegacyCache { yes } => {
+            let path = rosec_wasm::cache::legacy_vault_path(&id)?;
+            if !yes {
+                bail!(
+                    "Pass --yes to delete {}. All configurations using this ID share the legacy snapshot.",
+                    path.display()
+                );
+            }
+            if rosec_wasm::cache::delete_cache_file(&id)? {
+                println!("Removed {}", path.display());
+            } else {
+                println!("No legacy snapshot at {}", path.display());
+            }
+            Ok(())
+        }
         ProviderOperation::Unlock { force } => {
             super::auth::run(&ProviderAuthArgs { id, force }).await
         }

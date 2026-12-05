@@ -526,3 +526,35 @@ async fn hardware_removal_preflight_is_independent_of_an_unreadable_login_passwo
     let unknown = run(&bus, &["provider", "work", "password", "remove", "other"]).await;
     assert!(String::from_utf8_lossy(&unknown.stderr).contains("Malformed login-password wrapper"));
 }
+
+#[test]
+fn purge_legacy_cache_only_removes_the_confirmed_unscoped_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("rosec");
+    let legacy = base.join("cache/work.bin");
+    let other = base.join("cache/other.bin");
+    let scoped = base.join("scoped/cache/0123456789abcdef0123456789abcdef.bin");
+    for path in [&legacy, &other, &scoped] {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b"snapshot").unwrap();
+    }
+    let run = |id: &str, flags: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_rosec"))
+            .args(["provider", "--id", id, "purge-legacy-cache"])
+            .args(flags)
+            .env("XDG_DATA_HOME", dir.path())
+            .output()
+            .unwrap()
+            .status
+            .success()
+    };
+    assert!(!run("work", &[]));
+    assert!(!run("scoped:0123456789abcdef0123456789abcdef", &["--yes"]));
+    assert!(!run("../work", &["--yes"]));
+    assert!(legacy.exists());
+    assert!(run("work", &["--yes"]));
+    assert!(run("work", &["--yes"]));
+    assert!(!legacy.exists());
+    assert!(other.exists());
+    assert!(scoped.exists());
+}

@@ -94,6 +94,18 @@ pub fn prepare_daemon_cache_policy<'a>(
     {
         return Ok(HashSet::new());
     }
+    // Old snapshots have no config or account identity. Only their owner can
+    // decide whether a namesake in another configuration still needs the file.
+    for entry in &config.provider {
+        if !entry.offline_cache_enabled()
+            && crate::login_slot_policy::configured_binding(entry).is_some()
+            && let Ok(path) = cache::legacy_vault_path(&entry.id)
+            && path.is_file()
+        {
+            tracing::warn!(provider = %entry.id, path = %path.display(),
+                "legacy offline snapshot remains; confirm its ownership and use the provider purge-legacy-cache operation");
+        }
+    }
     let result = record_cache_revocations_with_policies(root, config, policy_for);
     let recorded = result.is_ok();
     match recover(root, config, policy_for, running, result) {

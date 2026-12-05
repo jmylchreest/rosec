@@ -416,6 +416,16 @@ pub(crate) fn delete_store_file(provider_id: &str, kind: StoreKind) -> Result<bo
     Ok(removed)
 }
 
+/// Resolve an unscoped v0.1.0 vault snapshot; reject scoped IDs and paths.
+pub fn legacy_vault_path(provider_id: &str) -> Result<PathBuf, ProviderError> {
+    if !fits_legacy_filename(provider_id, ".bin") {
+        return Err(ProviderError::InvalidInput(
+            "Invalid legacy provider ID".into(),
+        ));
+    }
+    store_file_path(provider_id, StoreKind::Vault)
+}
+
 /// Return the path to the cache file for a provider.
 #[cfg(test)]
 fn cache_file_path(provider_id: &str) -> Result<PathBuf, ProviderError> {

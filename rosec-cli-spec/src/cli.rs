@@ -86,7 +86,7 @@ pub enum Commands {
     /// Manage providers
     #[command(
         alias = "providers",
-        after_help = "Instance operations:\n  <id> status\n  <id> unlock [--force]\n  <id> sync\n  <id> password <add|remove|list|change>\n\nUse --id <id> before an operation for IDs that match management command names."
+        after_help = "Instance operations:\n  <id> status\n  <id> unlock [--force]\n  <id> sync\n  <id> purge-legacy-cache --yes\n  <id> password <add|remove|list|change>\n\nUse --id <id> before an operation for IDs that match management command names."
     )]
     Provider {
         /// Explicit provider ID, including names which collide with commands
@@ -838,6 +838,12 @@ pub enum ProviderOperation {
     },
     /// Sync this provider
     Sync,
+    /// Delete the v0.1.0 offline snapshot shared by configurations using this ID
+    PurgeLegacyCache {
+        /// Confirm deletion of the unscoped snapshot
+        #[arg(long)]
+        yes: bool,
+    },
     /// Manage this provider's unlock passwords
     Password {
         #[command(subcommand)]

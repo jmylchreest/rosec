@@ -161,3 +161,24 @@ enrolled snapshot that opened it. Interactive local success refreshes the local
 item inventory. Background sync can later use a provider session according to
 its configured schedule. PAM uses its own local unlock method and never
 submits the entered Linux password to a provider for online authentication.
+
+## Removing a v0.1.0 offline provider snapshot
+
+v0.1.0 stored offline vault snapshots at
+`$XDG_DATA_HOME/rosec/cache/<provider-id>.bin` (by default
+`~/.local/share/rosec/cache/<provider-id>.bin`). The file records no configuration
+path or account identity. Disabling offline caching for a managed provider
+removes its current, account-scoped snapshot. If a matching legacy file exists,
+the daemon logs its path for review.
+
+Before deleting it, check all configurations and older rosec installations that
+use this data directory and provider ID, including custom plugins. Once the
+snapshot is no longer needed, run the following command as its owning user.
+The command also works after a provider has been removed.
+
+```sh
+rosec provider --id work purge-legacy-cache --yes
+```
+
+This removes only the legacy vault snapshot for `work`. It leaves enrollment,
+remembered authentication, and current account-scoped snapshots intact.
