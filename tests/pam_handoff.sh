@@ -121,7 +121,8 @@ wait_locked() {
     echo "Timed out waiting for provider locked=$1" >&2
     return 1
 }
-wait_locked true
+# Startup discovers the installed WASM even for a local-only configuration.
+wait_locked true pam-test 120
 [[ $(stat -c %u "/proc/$daemon") == 1000 ]]
 if as_user stat -L "/proc/$daemon/exe" >/dev/null 2>&1; then
     echo 'The fixture requires a non-dumpable daemon' >&2
