@@ -1,8 +1,45 @@
-const toggle=document.querySelector('#nav-toggle'), sidebar=document.querySelector('#chapters');
-function menu(open){document.body.classList.toggle('nav-open',open);toggle.setAttribute('aria-expanded',String(open));}
-toggle.onclick=()=>menu(toggle.getAttribute('aria-expanded')!=='true');
-document.addEventListener('keydown',e=>{if(e.key==='Escape'&&document.body.classList.contains('nav-open')){menu(false);toggle.focus()}});
-document.addEventListener('click',e=>{if(!sidebar.contains(e.target)&&!toggle.contains(e.target)) menu(false)});
+const toggle = document.querySelector('#nav-toggle');
+const sidebar = document.querySelector('#chapters');
+const mobile = matchMedia('(max-width: 780px)');
+const searchPanel = document.querySelector('#searchpanel');
+const page = document.documentElement;
+const main = document.querySelector('main');
+
+function menu(open, restoreFocus = false) {
+  page.classList.toggle('nav-open', open);
+  toggle.setAttribute('aria-expanded', String(open));
+  main.inert = open;
+  if (open) {
+    const active = sidebar.querySelector('[aria-current=page]') || sidebar.querySelector("a");
+    active?.focus({ preventScroll: true });
+    active?.scrollIntoView({ block: 'nearest' });
+  } else if (restoreFocus) {
+    toggle.focus();
+  }
+}
+
+toggle.addEventListener('click', () => menu(!page.classList.contains('nav-open')));
+document.querySelector('.nav-backdrop').addEventListener('click', () => menu(false, true));
+document.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape' && page.classList.contains('nav-open')) menu(false, true);
+});
+document.addEventListener('click', (event) => {
+  if (page.classList.contains('nav-open') && !sidebar.contains(event.target) && !toggle.contains(event.target)) {
+    menu(false);
+  }
+});
+searchPanel.addEventListener('focusin', () => menu(false));
+mobile.addEventListener('change', () => menu(false));
+window.addEventListener('pagehide', () => menu(false));
+
+if (window.visualViewport) {
+  const updateSearchHeight = () => {
+    searchPanel.style.setProperty('--reader-visible-height', window.visualViewport.height + 'px');
+  };
+  window.visualViewport.addEventListener('resize', updateSearchHeight);
+  updateSearchHeight();
+}
+
 document.querySelector('#edition').onchange=e=>location.assign(e.target.value);
 for(const heading of document.querySelectorAll('article :is(h2,h3,h4)[id]')){
  const a=document.createElement('a');a.className='anchor';a.href='#'+heading.id;a.setAttribute('aria-label','Permalink to '+heading.textContent);a.textContent='#';heading.append(a);
