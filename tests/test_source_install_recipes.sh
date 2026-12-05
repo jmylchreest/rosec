@@ -49,7 +49,7 @@ done
 cat > tools/cargo <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
-if [[ $1 == run && " $* " == *" -p rosec-stage "* ]]; then
+if [[ $1 == run && " $* " == *" -p rosec-tools "* ]]; then
     cd "$ROSEC_TEST_REPO"
     exec "$ROSEC_TEST_REAL_CARGO" "$@"
 fi

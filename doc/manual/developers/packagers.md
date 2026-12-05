@@ -47,7 +47,7 @@ A provider ships as a WASM file and its matching policy sidecar. The usual syste
 **Building the host and providers together.** This is how `rosec-git` works. It builds the providers first, then records the SHA-256 hashes of each WASM file and policy alongside the final install path. `ROSEC_PACKAGED_PROVIDERS` tells the host build where to find that manifest. The host can then trust those exact packages without a distributor signing key. A package store can use its output paths in the same way.
 
 ```sh
-cargo run --quiet --locked --target host-tuple -p rosec-stage -- manifest \
+cargo run --quiet --locked --target host-tuple -p rosec-tools --no-default-features --bin rosec-package-wasm -- manifest \
   --bundle build/example.wasm example.wasm.policy.toml \
   /usr/lib/rosec/providers/example.wasm > packaged-providers.json
 ROSEC_PACKAGED_PROVIDERS="$PWD/packaged-providers.json" \

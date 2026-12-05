@@ -14,7 +14,6 @@ members = [
     "rosec-wasm",
     "rosec-tools",
     "rosec-tools/gendoc",
-    "rosec-tools/stage",
     "rosec-cli-spec",
     "rosec-uhid",
 ]

@@ -11,12 +11,24 @@ description = "Author-side tooling for rosec WASM provider plugins (packaging, s
 name = "rosec-package-wasm"
 path = "src/main.rs"
 
+[[example]]
+name = "stage-source-binaries"
+test = true
+
+[features]
+default = ["signing"]
+signing = ["dep:rosec-wasm", "dep:minisign", "dep:rpassword"]
+
 [dependencies]
-rosec-wasm = { path = "../rosec-wasm", features = ["sign"] }
+sha2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+data-encoding.workspace = true
+rosec-wasm = { path = "../rosec-wasm", features = ["sign"], optional = true }
 anyhow = { workspace = true }
 clap = { workspace = true }
-minisign = { workspace = true }
-rpassword = { workspace = true }
+minisign = { workspace = true, optional = true }
+rpassword = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

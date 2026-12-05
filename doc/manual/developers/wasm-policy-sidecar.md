@@ -264,7 +264,7 @@ vulnerability window for too little gain.
 
 ### `rosec-package-wasm` (plugin authors)
 
-Built from the `rosec-tools` crate (`cargo build -p rosec-tools`).
+Built from the `rosec-tools` crate (`cargo build -p rosec-tools`). The `manifest` subcommand records installed paths and hashes for [source-built packages](../packagers/).
 Replaces the ad-hoc rsign invocation for downstream plugin authors —
 the policy schema is validated *before* anything is signed, so a typo'd
 sidecar fails at packaging time rather than at every user's daemon
