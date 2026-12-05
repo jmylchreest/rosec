@@ -674,3 +674,151 @@ mod revocation_tests {
         drop(manager); // unmount before deleting the temporary directory
     }
 }
+
+#[cfg(test)]
+mod keepassxc_tests {
+    use super::*;
+    use std::{fs, path::Path, process::Stdio};
+
+    use rosec_core::{UnlockInput, config::TlsMode};
+    use rosec_wasm::{WasmProvider, WasmProviderConfig};
+    use serde_json::json;
+    use tokio::{net::UnixStream, process::Command, time::timeout};
+    use zeroize::Zeroizing;
+
+    fn agent_command(program: &str, socket: &Path) -> Command {
+        let mut command = Command::new(program);
+        command
+            .env("SSH_AUTH_SOCK", socket)
+            .env_remove("SSH_AGENT_PID")
+            .env("SSH_ASKPASS_REQUIRE", "never")
+            .stdin(Stdio::null())
+            .kill_on_drop(true);
+        command
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the KeePassXC WASM guest, synthetic fixture and OpenSSH tools"]
+    async fn keepassxc_encrypted_ssh_roundtrip() {
+        let fixture = PathBuf::from(
+            std::env::var_os("ROSEC_KEEPASSXC_SSH_FIXTURE").expect("SSH fixture directory"),
+        );
+        let wasm = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../rosec-keepassxc-file/target/wasm32-wasip1/release/rosec_keepassxc_file.wasm");
+        let database = fixture.join("ssh.kdbx").canonicalize().unwrap();
+        let provider: Arc<dyn Provider> = Arc::new(
+            WasmProvider::new(WasmProviderConfig {
+                id: "keepassxc-ssh-fixture".into(),
+                name: "KeePassXC SSH fixture".into(),
+                kind: "keepassxc-file".into(),
+                wasm_path: wasm.display().to_string(),
+                wasm_bytes: Arc::new(fs::read(wasm).unwrap()),
+                allowed_hosts: vec![],
+                wasm_memory_limit_mib: Default::default(),
+                allowed_paths: vec![],
+                allowed_files: vec![database.clone()],
+                options: [("path".into(), json!(database))].into(),
+                offline_cache: false,
+                cache: Default::default(),
+                tls_mode: TlsMode::Bundled,
+                tls_mode_probe: TlsMode::Bundled,
+                unlock_timeout_secs: 30,
+            })
+            .unwrap(),
+        );
+        provider
+            .unlock(UnlockInput::Password(Zeroizing::new(
+                "test-password".into(),
+            )))
+            .await
+            .unwrap();
+
+        let temp = tempfile::tempdir().unwrap();
+        let socket = temp.path().join("agent.sock");
+        let manager = SshManager {
+            gate: Default::default(),
+            store: KeyStore::new(),
+            fuse: Mutex::new(MountState {
+                handle: None,
+                last_attempt: Some(Instant::now()),
+            }),
+            ssh_dir: temp.path().join("ssh"),
+            agent_sock: socket.clone(),
+        };
+        manager.register_provider(&provider);
+        assert_eq!(provider.list_ssh_keys().await.unwrap().len(), 2);
+        // A partial rebuild publishes the usable key even when decryption fails for another entry.
+        assert!(!manager.rebuild(std::slice::from_ref(&provider)).await);
+
+        let listener =
+            tokio::spawn(SshAgent::new(Arc::clone(&manager.store), socket.clone()).listen());
+        timeout(Duration::from_secs(5), async {
+            while UnixStream::connect(&socket).await.is_err() {
+                assert!(
+                    !listener.is_finished(),
+                    "SSH agent listener exited before binding"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("SSH agent socket ready");
+
+        let public = fixture.join("matching.pub");
+        let rejected = fixture.join("mismatched.pub");
+        let expected = fs::read_to_string(&public).unwrap();
+        let listing = agent_command("ssh-add", &socket)
+            .arg("-L")
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            listing.status.success(),
+            "{}",
+            String::from_utf8_lossy(&listing.stderr)
+        );
+        let listed = String::from_utf8(listing.stdout).unwrap();
+        assert_eq!(listed.lines().count(), 1);
+        assert_eq!(
+            listed.split_whitespace().take(2).collect::<Vec<_>>(),
+            expected.split_whitespace().take(2).collect::<Vec<_>>()
+        );
+
+        let message = temp.path().join("message");
+        fs::write(&message, b"rosec KeePassXC SSH round trip").unwrap();
+        let sign = |key: &Path| {
+            let mut command = agent_command("ssh-keygen", &socket);
+            command
+                .args(["-Y", "sign", "-n", "rosec", "-f"])
+                .arg(key)
+                .arg(&message);
+            command
+        };
+        assert!(!sign(&rejected).output().await.unwrap().status.success());
+        let signed = sign(&public).output().await.unwrap();
+        assert!(
+            signed.status.success(),
+            "{}",
+            String::from_utf8_lossy(&signed.stderr)
+        );
+
+        let allowed = temp.path().join("allowed_signers");
+        fs::write(&allowed, format!("fixture {}", expected.trim_end())).unwrap();
+        let verified = agent_command("ssh-keygen", &socket)
+            .args(["-Y", "verify", "-n", "rosec", "-I", "fixture", "-f"])
+            .arg(allowed)
+            .arg("-s")
+            .arg(message.with_extension("sig"))
+            .stdin(Stdio::from(fs::File::open(message).unwrap()))
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            verified.status.success(),
+            "{}",
+            String::from_utf8_lossy(&verified.stderr)
+        );
+
+        listener.abort();
+    }
+}
