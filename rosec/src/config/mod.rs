@@ -24,20 +24,20 @@ pub fn dispatch(action: Option<ConfigCommands>) -> Result<()> {
 pub(super) fn validate_config_value(key: &str, value: &str) -> Result<()> {
     match key {
         "service.dedup_strategy" if !matches!(value, "newest" | "priority") => {
-            anyhow::bail!("invalid value '{value}': must be 'newest' or 'priority'");
+            anyhow::bail!("{key}: expected 'newest' or 'priority'");
         }
         "service.dedup_time_fallback" if !matches!(value, "created" | "none") => {
-            anyhow::bail!("invalid value '{value}': must be 'created' or 'none'");
+            anyhow::bail!("{key}: expected 'created' or 'none'");
         }
         "autolock.on_logout" | "autolock.on_session_lock" if !matches!(value, "true" | "false") => {
-            anyhow::bail!("invalid value '{value}': must be 'true' or 'false'");
+            anyhow::bail!("{key}: expected 'true' or 'false'");
         }
         "service.refresh_interval_secs"
         | "autolock.idle_timeout_minutes"
         | "autolock.max_unlocked_minutes" => {
-            value.parse::<u64>().map_err(|_| {
-                anyhow::anyhow!("invalid value '{value}': must be a non-negative integer")
-            })?;
+            value
+                .parse::<u64>()
+                .map_err(|_| anyhow::anyhow!("{key}: expected a non-negative integer"))?;
         }
         _ => {}
     }

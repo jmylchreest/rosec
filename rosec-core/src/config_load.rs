@@ -41,12 +41,8 @@ pub fn load(path: &Path) -> Result<LoadedConfig> {
     let mut loader = Loader::default();
     let mut value = Value::Table(toml::Table::new());
     loader.file(&path, true, &mut value)?;
-    let config = value.try_into().map_err(|_| {
-        anyhow::anyhow!(
-            "invalid configuration in {} (values omitted)",
-            path.display()
-        )
-    })?;
+    let config = serde_path_to_error::deserialize(value)
+        .map_err(|error| crate::config_diagnostic::typed_error(&path, error.path()))?;
     Ok(LoadedConfig {
         config,
         watch_dirs: loader.watch_dirs,
@@ -99,31 +95,29 @@ impl Loader {
         }
         // Parser diagnostics can echo credentials from the source line.
         let mut document: toml::Table = toml::from_str(&text)
-            .map_err(|_| anyhow::anyhow!("invalid TOML in {} (values omitted)", path.display()))?;
+            .map_err(|error| crate::config_diagnostic::syntax_error(path, &text, error.span()))?;
         let includes = match document.remove("include") {
             None => Vec::new(),
             Some(Value::Array(entries)) => entries
                 .into_iter()
-                .map(|entry| match entry {
+                .enumerate()
+                .map(|(index, entry)| match entry {
                     Value::String(path) if !path.is_empty() => Ok(path),
-                    _ => bail!(
-                        "include must contain nonempty file paths in {}",
-                        path.display()
-                    ),
+                    _ => Err(crate::config_diagnostic::include_error(path, Some(index))),
                 })
                 .collect::<Result<Vec<_>>>()?,
-            Some(_) => bail!(
-                "include must be an array of file paths in {}",
-                path.display()
-            ),
+            Some(_) => return Err(crate::config_diagnostic::include_error(path, None)),
         };
         // Validate every layer, even if a later file overrides the invalid value.
-        let _: Config = toml::from_str(&text).map_err(|_| {
-            anyhow::anyhow!(
-                "invalid configuration in {} (values omitted)",
-                path.display()
-            )
-        })?;
+        let parser = toml::de::Deserializer::parse(&text)
+            .map_err(|error| crate::config_diagnostic::syntax_error(path, &text, error.span()))?;
+        if let Err(first) = serde_path_to_error::deserialize::<_, Config>(parser) {
+            return Err(crate::config_diagnostic::document_error(
+                path,
+                document,
+                first.path(),
+            ));
+        }
         self.stack.push(canonical);
         for include in includes {
             let parent = path.parent().context("config path has no parent")?;
@@ -165,6 +159,82 @@ mod tests {
     use super::*;
     use std::fs;
     use tempfile::tempdir;
+
+    #[test]
+    fn included_config_reports_aligned_paths_without_values() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("config.toml");
+        let fragment = dir.path().join("bad.toml");
+        fs::write(&root, "include = ['bad.toml']").unwrap();
+        fs::write(
+            &fragment,
+            r#"
+[service]
+pam_allowed_providers = "secret_policy"
+dedup_strategy = "secret_enum"
+ssh_fuse = "secret_boolean"
+[[provider]]
+id = "secret_id"
+kind = "local"
+[[provider]]
+id = "another_secret_id"
+kind = "local"
+tls_mode_probe = "secret_mode"
+"#,
+        )
+        .unwrap();
+        let message = format!("{:#}", load(&root).unwrap_err());
+        let mut lines = message.lines();
+        assert!(lines.next().unwrap().contains(fragment.to_str().unwrap()));
+        let expected = [
+            (
+                "[provider][1].tls_mode_probe",
+                "valid values: bundled, system, disabled",
+            ),
+            ("[service].dedup_strategy", "valid values: newest, priority"),
+            (
+                "[service].pam_allowed_providers",
+                "expected an array of native-vault, local, remote, enrolled",
+            ),
+            ("[service].ssh_fuse", "expected true or false"),
+        ];
+        let width = expected.iter().map(|(key, _)| key.len()).max().unwrap();
+        for (key, hint) in expected {
+            assert_eq!(
+                lines.next(),
+                Some(format!("   {key:<width$}  {hint}").as_str()),
+                "{message}"
+            );
+        }
+        assert!(lines.next().is_none());
+        assert!(!message.contains("secret"));
+    }
+
+    #[test]
+    fn syntax_and_config_edit_errors_omit_raw_parser_causes() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("config.toml");
+        fs::write(&file, "[service]\nssh_fuse = secret_value").unwrap();
+        for error in [
+            load(&file).unwrap_err(),
+            crate::config_edit::set_value(&file, "service.ssh_fuse", "true").unwrap_err(),
+        ] {
+            let message = format!("{error:#}");
+            assert!(message.contains("line 2, column"), "{message}");
+            assert!(!format!("{error:?}").contains("secret_value"));
+        }
+        fs::write(&file, "[service]").unwrap();
+        for bad in ["['secret_variant']", "secret_syntax"] {
+            let error = crate::config_edit::set_value(&file, "service.pam_allowed_providers", bad)
+                .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("[service].pam_allowed_providers")
+            );
+            assert!(!format!("{error:?}").contains("secret"));
+        }
+    }
 
     #[test]
     fn secrets_manager_offline_cache_requires_opt_in() {
@@ -295,13 +365,15 @@ kinds = ["custom"]
         fs::write(&main, "include = ['config.toml']").unwrap();
         assert!(load(&main).unwrap_err().to_string().contains("cycle"));
         for content in [
-            "[service]\nwasm_verify = 'TOP_SECRET'",
-            "password = 'TOP_SECRET",
-            "include = 'TOP_SECRET'",
+            "[service]\nwasm_verify = 'secret_canary'",
+            "password = 'secret_canary",
+            "include = 'secret_canary'",
+            "[service]\npam_allowed_providers = [{ secret_canary = {} }]",
+            "[[provider]]\nid='vault'\nkind='local'\n[provider.cache]\nsecret_canary = 1",
         ] {
             fs::write(&main, content).unwrap();
             let error = format!("{:#}", load(&main).unwrap_err());
-            assert!(!error.contains("TOP_SECRET"));
+            assert!(!error.contains("secret_canary"));
         }
     }
 
