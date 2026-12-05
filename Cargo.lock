@@ -4804,9 +4804,13 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "data-encoding",
  "minisign",
  "rosec-wasm",
  "rpassword",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
  "tempfile",
 ]
 

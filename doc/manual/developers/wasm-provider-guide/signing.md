@@ -5,8 +5,7 @@ title: "Package and sign a provider"
 
 ## Packaging, signing, and distribution
 
-Writing the plugin is half the job; rosec only loads it once it is a signed
-**bundle** of three files sitting together in a provider directory:
+For independent distribution, install the following three files together. A distributor building the host and providers together can also [embed the provider hashes during the host build](../../packagers/#source-install-build-order).
 
 | File | What it is |
 |------|------------|
@@ -14,9 +13,13 @@ Writing the plugin is half the job; rosec only loads it once it is a signed
 | `foo.wasm.policy.toml` | the policy sidecar declaring your network/filesystem needs and options — see the [WASM policy sidecar](../../wasm-policy-sidecar/) |
 | `foo.wasm.minisig` | one minisign signature over `(wasm_bytes || policy_bytes)` — substituting either file invalidates it |
 
-`rosec-package-wasm` (from the `rosec-tools` crate,
-`cargo build -p rosec-tools` in the rosec repo) produces and checks these
-bundles. It has three subcommands:
+Build the native packaging tool from the repository root. With the default Cargo target directory, the executable is `target/release/rosec-package-wasm`. The examples below assume it is on your PATH.
+
+```sh
+cargo build --locked --release -p rosec-tools --bin rosec-package-wasm
+```
+
+The default build provides `keygen`, `sign`, `verify`, and `manifest`. Use the first three for signed bundles. Use `manifest` to record exact install paths and SHA-256 hashes for a source-built host. The [packagers’ guide](../../packagers/#how-provider-packages-establish-trust) gives the manifest-only build command and its inputs.
 
 ### `keygen` — create your signing keypair (once)
 
