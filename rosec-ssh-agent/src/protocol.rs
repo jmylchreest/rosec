@@ -174,21 +174,18 @@ async fn serve_connection(
     limits: Limits,
 ) -> io::Result<()> {
     loop {
+        let mut header = [0; 4];
+        if stream.read(&mut header[..1]).await? == 0 {
+            return Ok(());
+        }
         let frame = timeout(limits.io_timeout, async {
-            let mut header = [0; 4];
-            if stream.read(&mut header[..1]).await? == 0 {
-                return Ok::<_, io::Error>(None);
-            }
             stream.read_exact(&mut header[1..]).await?;
             let length = frame_length(header, limits.max_frame.get())?;
             let mut frame = Zeroizing::new(vec![0; length]);
             stream.read_exact(&mut frame).await?;
-            Ok(Some(frame))
+            Ok::<_, io::Error>(frame)
         })
         .await??;
-        let Some(frame) = frame else {
-            return Ok(());
-        };
         let request = decode(&frame)?;
         let response = timeout(
             limits.backend_timeout,
@@ -259,6 +256,53 @@ fn put_string(response: &mut Vec<u8>, field: &[u8], max_frame: usize) -> io::Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_connection_survives_but_partial_frame_times_out() {
+        struct EmptyAgent;
+
+        impl Backend for EmptyAgent {
+            async fn identities(&self) -> io::Result<Vec<Identity>> {
+                Ok(Vec::new())
+            }
+
+            async fn sign(&self, _: SignRequest<'_>) -> io::Result<Vec<u8>> {
+                Err(invalid_frame())
+            }
+        }
+
+        async fn list(stream: &mut UnixStream) {
+            stream
+                .write_all(&[0, 0, 0, 1, REQUEST_IDENTITIES])
+                .await
+                .unwrap();
+            let mut reply = [0; 9];
+            stream.read_exact(&mut reply).await.unwrap();
+            assert_eq!(reply, [0, 0, 0, 5, IDENTITIES_ANSWER, 0, 0, 0, 0]);
+        }
+
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let limits = Limits {
+            io_timeout: Duration::from_secs(1),
+            ..Limits::default()
+        };
+        let task = tokio::spawn(async move {
+            serve_connection(server, &EmptyAgent, &Semaphore::new(1), limits).await
+        });
+        list(&mut client).await;
+        tokio::time::advance(limits.io_timeout * 2).await;
+        list(&mut client).await;
+
+        client
+            .write_all(&[0, 0, 0, 2, REQUEST_IDENTITIES])
+            .await
+            .unwrap();
+        assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+        assert_eq!(
+            task.await.unwrap().unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+    }
 
     #[test]
     fn decodes_sign_fields_and_requires_complete_payload() {

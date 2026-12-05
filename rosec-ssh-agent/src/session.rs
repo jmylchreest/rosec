@@ -50,11 +50,11 @@ impl SshAgent {
             .store
             .read()
             .map_err(|_| other_err("key store lock poisoned"))?;
-        let entry = store
-            .get_by_fingerprint(fingerprint)
+        let (entry, generation) = store
+            .signing_key(fingerprint)
             .ok_or_else(|| other_err("key not found"))?;
         Ok(KeyIdentity {
-            generation: store.generation(),
+            generation,
             require_confirm: entry.require_confirm,
             provider_id: entry.provider_id.clone(),
             item_id: entry.item_id.clone(),
@@ -79,11 +79,11 @@ impl SshAgent {
             .store
             .read()
             .map_err(|_| other_err("key store lock poisoned"))?;
-        let entry = store
-            .get_by_fingerprint(fingerprint)
+        let (entry, generation) = store
+            .signing_key(fingerprint)
             .ok_or_else(|| other_err("key removed during confirmation"))?;
 
-        if store.generation() != expected.generation
+        if generation != expected.generation
             || entry.require_confirm != expected.require_confirm
             || entry.provider_id != expected.provider_id
             || entry.item_id != expected.item_id

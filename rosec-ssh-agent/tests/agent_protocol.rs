@@ -398,3 +398,34 @@ async fn stalled_and_malformed_clients_do_not_interrupt_healthy_client() {
         0
     );
 }
+
+#[tokio::test]
+async fn unchanged_identity_survives_unrelated_snapshot_refresh() {
+    let store = KeyStore::new();
+    let public = add_key(&store, Algorithm::Ed25519, true);
+    let refreshed = KeyStore::new();
+    add_key(&refreshed, Algorithm::Ed25519, false);
+    let mut unrelated = refreshed.read().unwrap().iter().next().unwrap().clone();
+    unrelated.provider_id = "other-provider".into();
+    unrelated.item_id = "other-item".into();
+    let confirm: ConfirmCallback = {
+        let store = Arc::clone(&store);
+        Arc::new(move |_, _| {
+            let mut store = store.write().unwrap();
+            let entries = store
+                .iter()
+                .chain(std::iter::once(&unrelated))
+                .cloned()
+                .collect();
+            store.replace_snapshot(entries);
+            Box::pin(async { true })
+        })
+    };
+    let agent = Agent::start(&store, Some(confirm));
+    let mut socket = agent.connect().await;
+    let reply = request(&mut socket, &sign_request(&public, 0)).await;
+    assert_eq!(reply[0], 14);
+    let signature = Signature::try_from(&reply[5..]).unwrap();
+    Verifier::verify(&public, DATA, &signature).unwrap();
+    assert_eq!(store.read().unwrap().unique_count(), 2);
+}

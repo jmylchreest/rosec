@@ -105,8 +105,23 @@ pub struct KeyStore {
     /// Each fingerprint maps to one or more vault items that share that key.
     /// The first entry in each Vec is used for signing (key material is
     /// identical across entries with the same fingerprint).
-    entries: HashMap<String, Vec<KeyEntry>>,
+    entries: HashMap<String, KeyGroup>,
+    next_generation: u64,
+}
+
+#[derive(Debug)]
+struct KeyGroup {
+    entries: Vec<KeyEntry>,
     generation: u64,
+}
+
+impl KeyGroup {
+    fn signing_entry(&self) -> Option<&KeyEntry> {
+        self.entries
+            .iter()
+            .find(|entry| entry.require_confirm)
+            .or_else(|| self.entries.first())
+    }
 }
 
 impl KeyStore {
@@ -118,40 +133,75 @@ impl KeyStore {
     /// Insert a key entry, appending to any existing entries with the same
     /// fingerprint.
     pub fn insert(&mut self, entry: KeyEntry) {
-        self.generation = self.generation.wrapping_add(1);
+        self.next_generation = self.next_generation.wrapping_add(1);
         debug!(
             fingerprint = %entry.fingerprint,
             item = %entry.item_name,
             "keystore: adding key"
         );
-        self.entries
+        let group = self
+            .entries
             .entry(entry.fingerprint.clone())
-            .or_default()
-            .push(entry);
+            .or_insert_with(|| KeyGroup {
+                entries: Vec::new(),
+                generation: self.next_generation,
+            });
+        group.generation = self.next_generation;
+        group.entries.push(entry);
+    }
+
+    /// Replace the provider snapshot, retaining the signing generation for
+    /// identities that stayed available under the same item and policy.
+    pub fn replace_snapshot(&mut self, entries: Vec<KeyEntry>) {
+        let mut replacement = Self {
+            entries: HashMap::new(),
+            next_generation: self.next_generation,
+        };
+        for entry in entries {
+            replacement.insert(entry);
+        }
+        for (fingerprint, group) in &mut replacement.entries {
+            let Some(previous) = self.entries.get(fingerprint) else {
+                continue;
+            };
+            if let (Some(old), Some(new)) = (previous.signing_entry(), group.signing_entry())
+                && old.provider_id == new.provider_id
+                && old.item_id == new.item_id
+                && old.item_name == new.item_name
+                && old.require_confirm == new.require_confirm
+            {
+                group.generation = previous.generation;
+            }
+        }
+        *self = replacement;
     }
 
     /// Remove all keys belonging to a specific provider.
     pub fn remove_provider(&mut self, provider_id: &str) {
-        let before: usize = self.entries.values().map(|v| v.len()).sum();
-        for group in self.entries.values_mut() {
-            group.retain(|e| e.provider_id != provider_id);
-        }
-        self.entries.retain(|_, v| !v.is_empty());
-        let after: usize = self.entries.values().map(|v| v.len()).sum();
-        let removed = before - after;
-        if removed != 0 {
-            self.generation = self.generation.wrapping_add(1);
-        }
+        let mut removed = 0;
+        self.entries.retain(|_, group| {
+            let before = group.entries.len();
+            group
+                .entries
+                .retain(|entry| entry.provider_id != provider_id);
+            let removed_from_group = before - group.entries.len();
+            if removed_from_group != 0 {
+                self.next_generation = self.next_generation.wrapping_add(1);
+                group.generation = self.next_generation;
+                removed += removed_from_group;
+            }
+            !group.entries.is_empty()
+        });
         debug!(provider = %provider_id, removed, "keystore: removed keys for provider");
     }
 
     pub fn clear(&mut self) {
         self.entries.clear();
-        self.generation = self.generation.wrapping_add(1);
     }
 
-    pub(crate) fn generation(&self) -> u64 {
-        self.generation
+    pub(crate) fn signing_key(&self, fingerprint: &str) -> Option<(&KeyEntry, u64)> {
+        let group = self.entries.get(fingerprint)?;
+        Some((group.signing_entry()?, group.generation))
     }
 
     /// Look up a key by its SHA-256 fingerprint string.
@@ -159,11 +209,7 @@ impl KeyStore {
     /// Prefer an entry that requires confirmation so any active copy's
     /// policy applies to the shared signing key.
     pub fn get_by_fingerprint(&self, fingerprint: &str) -> Option<&KeyEntry> {
-        let group = self.entries.get(fingerprint)?;
-        group
-            .iter()
-            .find(|entry| entry.require_confirm)
-            .or_else(|| group.first())
+        self.signing_key(fingerprint).map(|(entry, _)| entry)
     }
 
     /// Iterate **all** entries (including multiple vault items that share the
@@ -172,7 +218,7 @@ impl KeyStore {
     /// Used by the FUSE snapshot builder and config snippet generator, which
     /// need per-item metadata even when key material is duplicated.
     pub fn iter(&self) -> impl Iterator<Item = &KeyEntry> {
-        self.entries.values().flatten()
+        self.entries.values().flat_map(|group| &group.entries)
     }
 
     /// Iterate one entry per unique fingerprint.
@@ -181,12 +227,14 @@ impl KeyStore {
     /// identifies keys by public key, so advertising the same key twice is
     /// redundant.
     pub fn unique_keys(&self) -> impl Iterator<Item = &KeyEntry> {
-        self.entries.values().filter_map(|v| v.first())
+        self.entries
+            .values()
+            .filter_map(|group| group.entries.first())
     }
 
     /// Total number of entries (including duplicates across vault items).
     pub fn len(&self) -> usize {
-        self.entries.values().map(|v| v.len()).sum()
+        self.entries.values().map(|group| group.entries.len()).sum()
     }
 
     /// Number of unique fingerprints.
