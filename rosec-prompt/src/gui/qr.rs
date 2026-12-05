@@ -43,8 +43,8 @@ pub(super) fn run(request: PromptRequest) -> Result<()> {
     use iced::application;
     use iced::window::settings::PlatformSpecific;
 
-    let initial_status = "Position the QR code on your screen, then click Scan";
-    let initial_size = derive_window_size(&request.title, initial_status, &request.theme);
+    let initial_status = crate::i18n::tr("qr.initial");
+    let initial_size = derive_window_size(&request.title, &initial_status, &request.theme);
 
     // iced 0.14: boot fn is the first arg to `application()`; title moved to
     // `.title()`; `.run_with()` → `.run()`.
@@ -56,7 +56,7 @@ pub(super) fn run(request: PromptRequest) -> Result<()> {
         update,
         view,
     )
-    .title("rosec prompt")
+    .title(|_: &QrApp| crate::i18n::tr("window.title"))
     .subscription(subscription)
     .window(iced::window::Settings {
         size: initial_size,
@@ -123,7 +123,7 @@ impl QrApp {
         let font = font_from_string(&req.theme.font_family);
         Self {
             title: req.title.clone(),
-            status: "Position the QR code on your screen, then click Scan".to_string(),
+            status: crate::i18n::tr("qr.initial"),
             scanning: false,
             theme: req.theme.clone(),
             fg,
@@ -244,7 +244,7 @@ fn update(state: &mut QrApp, message: QrMessage) -> iced::Task<QrMessage> {
     match message {
         QrMessage::Scan => {
             state.scanning = true;
-            state.status = "Scanning...".to_string();
+            state.status = crate::i18n::tr("qr.scanning");
             iced::window::oldest().and_then(|id| {
                 iced::window::minimize(id, true).chain(iced::Task::done(QrMessage::WindowHidden))
             })
@@ -261,20 +261,18 @@ fn update(state: &mut QrApp, message: QrMessage) -> iced::Task<QrMessage> {
                 let bytes = match captured {
                     Ok(Ok(Ok(b))) => b,
                     Ok(Ok(Err(msg))) => {
-                        return Err(format!(
-                            "Screenshot failed: {msg}. Ensure xdg-desktop-portal is running."
-                        ));
+                        return Err(crate::i18n::tr("qr.error.screenshot").replace("{error}", &msg));
                     }
                     Ok(Err(_)) => {
-                        return Err("Screenshot helper panicked.".to_string());
+                        return Err(crate::i18n::tr("qr.error.helper"));
                     }
                     Err(_) => {
-                        return Err("Screenshot timed out. Portal may be unresponsive.".to_string());
+                        return Err(crate::i18n::tr("qr.error.timeout"));
                     }
                 };
                 match decode_qr_from_bytes(&bytes) {
                     Some(uri) => Ok(uri),
-                    None => Err("No otpauth:// QR code found on screen. Try again.".to_string()),
+                    None => Err(crate::i18n::tr("qr.error.not_found")),
                 }
             },
             QrMessage::ScanResult,
@@ -339,7 +337,7 @@ fn view(state: &QrApp) -> iced::Element<'_, QrMessage> {
         .into();
 
     let scan_btn = button(
-        text("Scan")
+        text(crate::i18n::tr("action.scan"))
             .size(font_size)
             .width(Length::Fill)
             .align_x(iced::alignment::Horizontal::Center)
@@ -363,7 +361,7 @@ fn view(state: &QrApp) -> iced::Element<'_, QrMessage> {
     });
 
     let cancel_btn = button(
-        text("Cancel")
+        text(crate::i18n::tr("action.cancel"))
             .size(font_size)
             .width(Length::Fill)
             .align_x(iced::alignment::Horizontal::Center)
