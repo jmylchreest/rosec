@@ -137,3 +137,18 @@ Active development. The `local`, `bitwarden`, `bitwarden-sm`, and `gnome-keyring
 ## Licence
 
 The host is [MIT](LICENSE). The Proton Pass WASM provider is [GPL-3.0-or-later](rosec-protonpass/LICENSE), with its own [provenance and distribution notices](rosec-protonpass/UPSTREAM.txt).
+
+### Regenerating the manual reference
+
+The workspace includes `rosec-gendoc`. From the repository root, run:
+
+```sh
+cargo run --locked -p rosec-gendoc -- --out docs/docs/generated
+cargo run --locked -p rosec-gendoc -- --out docs/docs/generated --check
+```
+
+The first command writes Markdown. The second checks for missing, outdated or obsolete pages without writing. The documentation site's `npm start` and `npm run build` run generation automatically. Generated files are build artifacts. Keep setup instructions and worked examples in authored pages alongside them.
+
+Change command names and help in `rosec-cli-spec`, configuration and protocol declarations in their Rust modules, and plugin options in each provider's policy sidecar. Each bundled WASM provider reads its own `capabilities.json` into its runtime response. The generator discovers the same file alongside the policy and builds a page and comparison entry for that provider. Local vault capabilities come from its Rust implementation. The scoped-cache list is included separately when a provider supplies it.
+
+For a Colophon build, run the generator from the Rosec revision being documented and use `--pretty-links --out manual/generated`. This emits documentation frontmatter and edition-relative directory links. For Colophon's Git-backed editions, generated files must be present in the Git tree it reads. Generating files only in the working directory does not add them to an existing release tag.

@@ -146,6 +146,9 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
+      - name: Install Rust for the reference generator
+        uses: dtolnay/rust-toolchain@stable
+
       - name: Setup Node.js
         uses: actions/setup-node@v7
         with:
@@ -191,7 +194,7 @@ jobs:
           else
             echo 'providers=false' >> "$GITHUB_OUTPUT"
           fi
-          if grep -Eq '^(docs/|\.github/workflows/)' "$RUNNER_TEMP/changed-files"; then
+          if grep -Eq '^(docs/|contrib/|rosec[^/]*/|Cargo\.|build_info\.rs$|\.github/workflows/)' "$RUNNER_TEMP/changed-files"; then
             echo 'docs=true' >> "$GITHUB_OUTPUT"
           else
             echo 'docs=false' >> "$GITHUB_OUTPUT"

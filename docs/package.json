@@ -15,8 +15,9 @@
     "typecheck": "tsc",
     "postinstall": "patch-package --error-on-fail",
     "test:dependencies": "node --test tests/dependency-security.test.cjs",
-    "prebuild": "npm run test:dependencies",
-    "prestart": "npm run test:dependencies"
+    "prebuild": "npm run test:dependencies && npm run generate:reference",
+    "prestart": "npm run test:dependencies && npm run generate:reference",
+    "generate:reference": "cargo run --locked -p rosec-gendoc -- --out docs/generated"
   },
   "dependencies": {
     "@cmfcmf/docusaurus-search-local": "^2.0.1",

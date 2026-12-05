@@ -635,9 +635,8 @@ pub fn get_secret_attr(Json(req): Json<SecretAttrRequest>) -> FnResult<Json<Secr
 
 #[cfg_attr(target_family = "wasm", plugin_fn)]
 pub fn capabilities(_: ()) -> FnResult<Json<CapabilitiesResponse>> {
-    // Read-only: no Sync, no Write, no SSH, no KeyWrapping, no PasswordChange.
     Ok(Json(CapabilitiesResponse {
-        capabilities: vec![],
+        capabilities: serde_json::from_str(include_str!("../capabilities.json"))?,
     }))
 }
 

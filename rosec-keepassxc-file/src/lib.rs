@@ -710,10 +710,8 @@ pub fn get_fido2_key(Json(req): Json<Fido2KeyRequest>) -> FnResult<Json<Fido2Key
 
 #[cfg_attr(target_family = "wasm", plugin_fn)]
 pub fn capabilities(_: ()) -> FnResult<Json<CapabilitiesResponse>> {
-    // Phase 1: read-only, sync via mtime polling.
-    // Ssh: SSH key extraction from KeeAgent.settings + binary attachments.
     Ok(Json(CapabilitiesResponse {
-        capabilities: vec!["Sync".into(), "Ssh".into(), "Fido2".into(), "Totp".into()],
+        capabilities: serde_json::from_str(include_str!("../capabilities.json"))?,
     }))
 }
 

@@ -13,3 +13,5 @@ yarn-error.log*
 .DS_Store
 .env.local
 .env.*.local
+
+/docs/generated/

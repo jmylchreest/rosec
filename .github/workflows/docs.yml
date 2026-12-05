@@ -6,6 +6,10 @@ on:
       - main
     paths:
       - 'docs/**'
+      - 'rosec*/**'
+      - 'contrib/**'
+      - 'Cargo.*'
+      - 'build_info.rs'
       - '.github/workflows/docs.yml'
 
   workflow_dispatch:
@@ -42,6 +46,9 @@ jobs:
         with:
           fetch-depth: 0
           ref: ${{ inputs.ref || github.sha }}
+
+      - name: Install Rust for the reference generator
+        uses: dtolnay/rust-toolchain@stable
 
       - name: Setup Node.js
         uses: actions/setup-node@v7
