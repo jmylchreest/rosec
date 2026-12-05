@@ -7,7 +7,7 @@ title: "Supported operations and limits"
 
 | Feature | Current behavior |
 |---|---|
-| Sync | Full sync of direct vault shares, including nested folders. Any failure locks the provider. |
+| Sync | Full sync of direct vault shares, including nested folders. A temporary outage can leave a fresh encrypted snapshot readable. A confirmed authentication rejection locks the provider. See [sync recovery](../recovery/#sync-recovery). |
 | Login | Username, email and first URL are public; password, notes and primary TOTP are sensitive. |
 | TOTP | Primary and additional custom TOTP fields work with `rosec totp get`; additional fields appear as separate entries. |
 | Note | Note contents are sensitive. |

@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, ensure};
 use clap::{CommandFactory, Parser};
-use rosec_cli_spec::cli::{Cli, InstanceCli};
+use rosec_cli_spec::{cli::InstanceCli, cli_compat};
 use std::{
     collections::BTreeMap,
     fs,
@@ -36,12 +36,22 @@ fn page(title: &str) -> String {
 }
 
 fn prose(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('{', "&#123;")
-        .replace('}', "&#125;")
-        .replace('|', "&#124;")
+    // Colophon escapes code spans when rendering Markdown. Escape HTML only
+    // outside them so examples and command placeholders remain copyable.
+    s.split('`')
+        .enumerate()
+        .map(|(i, part)| {
+            if i % 2 == 0 {
+                part.replace('&', "&amp;")
+                    .replace('<', "&lt;")
+                    .replace('>', "&gt;")
+            } else {
+                part.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("`")
+        .replace('|', "\\|")
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
@@ -66,7 +76,11 @@ fn commands(cmd: &clap::Command, name: &str, out: &mut String) {
             .get_help()
             .map(|v| prose(&v.to_string()))
             .unwrap_or_default();
-        out.push_str(&format!("- `{arg}` {help}"));
+        if let (Some(short), Some(_)) = (arg.get_short(), arg.get_long()) {
+            out.push_str(&format!("- `-{short}`, `{arg}` {help}"));
+        } else {
+            out.push_str(&format!("- `{arg}` {help}"));
+        }
         let defaults = arg
             .get_default_values()
             .iter()
@@ -102,11 +116,24 @@ fn shipped_files(root: &Path, dir: &Path, files: &mut BTreeMap<String, String>) 
             let purpose = content
                 .lines()
                 .find_map(|line| line.strip_prefix("Description="))
+                .map(str::to_owned)
+                .or_else(|| {
+                    let name = content
+                        .lines()
+                        .find_map(|line| line.strip_prefix("Name="))?;
+                    let exec = content
+                        .lines()
+                        .find_map(|line| line.strip_prefix("Exec="))?;
+                    Some(format!("D-Bus activation for `{name}` with `{exec}`."))
+                })
+                .or_else(|| {
+                    content
+                        .lines()
+                        .find_map(|line| line.strip_prefix("# "))
+                        .map(str::to_owned)
+                })
                 .unwrap_or_default();
-            files.insert(
-                path.strip_prefix(root)?.display().to_string(),
-                purpose.into(),
-            );
+            files.insert(path.strip_prefix(root)?.display().to_string(), purpose);
         }
     }
     Ok(())
@@ -115,7 +142,7 @@ fn shipped_files(root: &Path, dir: &Path, files: &mut BTreeMap<String, String>) 
 fn generate(root: &Path, pretty_links: bool) -> Result<Pages> {
     let mut pages = Pages::new();
     let mut cli = page("Command reference");
-    let mut app = Cli::command();
+    let mut app = cli_compat::command();
     app.build();
     commands(&app, "rosec", &mut cli);
     let mut instances = InstanceCli::command().bin_name("rosec provider <id>");
@@ -215,6 +242,35 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reference_documents_runtime_syntax() -> Result<()> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let pages = generate(&root, true)?;
+        let commands = &pages["commands.md"];
+        assert!(commands.contains("Deprecated; use: rosec provider &lt;id&gt; password add"));
+        assert!(commands.contains("`-c`, `--config <CONFIG>`"));
+        let config = &pages["config.md"];
+        assert!(config.contains("`{name}`"));
+        assert!(config.contains("## AutoLockPolicy"));
+        assert!(config.contains("## WasmTrustedKey"));
+        assert!(config.contains("| `bundled`"));
+        let protocol = &pages["protocol.md"];
+        let lock = protocol
+            .split("## LockResponse\n")
+            .nth(1)
+            .unwrap()
+            .split("## ")
+            .next()
+            .unwrap();
+        assert!(lock.contains("| `ok`"));
+        assert!(!lock.contains("| `result`"));
+        assert!(protocol.contains("Set `kind` to the variant name"));
+        assert!(protocol.contains("| `http`"));
+        assert!(protocol.contains("| `auth_failed`"));
+        assert!(pages["provider-gnome-keyring.md"].contains("`$home/.local/share/keyrings`"));
+        Ok(())
+    }
 
     #[test]
     fn generated_output_tracks_source_changes_and_protects_authored_pages() -> Result<()> {

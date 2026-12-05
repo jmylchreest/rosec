@@ -7,6 +7,14 @@ title: "Flatpak app secrets (Secret Portal)"
 
 Rosec supplies a per-application secret through the XDG Secret portal. Run `rosec enable` to install the backend registration for your session.
 
+If your desktop already selects another Secret backend, add the following entry to the `[preferred]` section of its active portal configuration:
+
+```ini
+org.freedesktop.impl.portal.Secret=rosec
+```
+
+To create a per-user override, copy the desktop’s active portal configuration to `$XDG_CONFIG_HOME/xdg-desktop-portal/portals.conf` (usually under `~/.config`) before editing it. The broker uses the first matching file, so preserve the existing choices for other portals. Restart your desktop session to apply the selection. See `man 5 portals.conf` for the search order.
+
 ## How it works
 
 Each confined app has a stable **app ID** (for example
