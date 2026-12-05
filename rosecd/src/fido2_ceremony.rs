@@ -4,9 +4,9 @@
 
 use std::sync::Arc;
 
+use crate::prompt::DaemonPrompt;
 use async_trait::async_trait;
 use data_encoding::BASE64URL_NOPAD;
-use rosec_core::config::{PromptConfig, SandboxConfig};
 use rosec_secret_service::ServiceState;
 use rosec_uhid::ctap2::command::Ctap2Status;
 use rosec_uhid::ctap2::cose;
@@ -19,9 +19,6 @@ use tracing::warn;
 use zeroize::Zeroizing;
 
 use crate::fido2::Fido2Registry;
-
-/// How long a passkey ceremony waits for the user's prompt.
-const PROMPT_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// [`PasskeyStore`] backed by the live [`Fido2Registry`] and the providers.
 /// The registry indexes metadata (base64url ids); the engine speaks raw
@@ -140,124 +137,8 @@ fn random_credential_id() -> Vec<u8> {
     rand::random::<[u8; 16]>().to_vec()
 }
 
-/// [`UserGesture`] over rosec-prompt: confirmation for a single credential,
-/// the selection list for several. Both count as user presence + verification.
-pub struct PromptGesture {
-    prompt: String,
-    private_response: bool,
-    sandbox: SandboxConfig,
-    theme: serde_json::Value,
-}
-
-impl PromptGesture {
-    /// Build from the live prompt config (resolving the `rosec-prompt` binary
-    /// beside the daemon; `None` if it can't be found, which fails gestures
-    /// closed).
-    pub fn from_config(cfg: &PromptConfig, sandbox: SandboxConfig) -> Option<Self> {
-        let prompt = crate::ssh::resolve_prompt_binary_for(cfg)?;
-        Some(Self {
-            prompt,
-            private_response: matches!(cfg.backend.as_str(), "builtin" | ""),
-            sandbox,
-            theme: serde_json::to_value(&cfg.theme).unwrap_or_default(),
-        })
-    }
-
-    /// Spawn rosec-prompt with `request` JSON, returning its private response
-    /// on a success exit (`0`), or `None` on denial / failure / timeout.
-    async fn run(&self, request: serde_json::Value) -> Option<zeroize::Zeroizing<String>> {
-        use tokio::io::AsyncWriteExt as _;
-
-        let has_display =
-            std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("DISPLAY").is_some();
-        let has_tty = std::path::Path::new("/dev/tty").exists();
-        if !has_display && !has_tty {
-            warn!("fido2: no display or TTY for the prompt, denying");
-            return None;
-        }
-
-        use std::os::fd::AsRawFd as _;
-
-        let mut response_channel = if self.private_response {
-            Some(rosec_core::prompt::response_socket_pair().ok()?)
-        } else {
-            None
-        };
-        let mut cmd = tokio::process::Command::new(&self.prompt);
-        if let Some((_, child_response)) = &response_channel {
-            rosec_core::prompt::attach_response_fd(cmd.as_std_mut(), child_response.as_raw_fd());
-        }
-        // SAFETY: setsid() is async-signal-safe and runs post-fork in the child.
-        unsafe {
-            cmd.pre_exec(|| {
-                libc::setsid();
-                Ok(())
-            });
-        }
-        cmd.stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::inherit())
-            .kill_on_drop(true);
-        for (k, v) in rosec_core::sandbox::spawn::sandbox_env_for_subprocess(&self.sandbox) {
-            cmd.env(k, v);
-        }
-        if !has_display {
-            cmd.arg("--tty");
-        }
-
-        let mut child = match cmd.spawn() {
-            Ok(c) => c,
-            Err(e) => {
-                warn!(error = %e, "fido2: failed to spawn rosec-prompt, denying");
-                return None;
-            }
-        };
-        let deadline = tokio::time::Instant::now() + PROMPT_TIMEOUT;
-        let private_reader = response_channel.take().map(|(reader, child_response)| {
-            drop(child_response);
-            tokio::task::spawn_blocking(move || rosec_core::prompt::read_reply(reader))
-        });
-        let mut child_stdout = child.stdout.take()?;
-        let stdout_reader = tokio::spawn(async move { read_reply_async(&mut child_stdout).await });
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(request.to_string().as_bytes()).await;
-        }
-
-        let status = match tokio::time::timeout_at(deadline, child.wait()).await {
-            Ok(Ok(s)) => s,
-            _ => {
-                let _ = child.kill().await;
-                return None;
-            }
-        };
-        if !status.success() {
-            return None;
-        }
-
-        // A helper that exits 0 without writing a reply still approves a
-        // confirmation: for custom helpers the exit status is the contract.
-        // Account selection keeps requiring a valid `selected` reply below.
-        let mut reply = zeroize::Zeroizing::new(Vec::new());
-        if let Some(reader) = private_reader
-            && let Ok(Ok(Ok(private))) = tokio::time::timeout_at(deadline, reader).await
-            && !private.is_empty()
-        {
-            reply = private;
-            stdout_reader.abort();
-        }
-        if reply.is_empty()
-            && let Ok(Ok(Ok(stdout))) = tokio::time::timeout_at(deadline, stdout_reader).await
-            && !stdout.is_empty()
-        {
-            reply = stdout;
-        }
-        let response = String::from_utf8(std::mem::take(&mut *reply)).ok()?;
-        Some(zeroize::Zeroizing::new(response))
-    }
-}
-
 #[async_trait]
-impl UserGesture for PromptGesture {
+impl UserGesture for DaemonPrompt {
     async fn confirm(&self, action: ConfirmAction, rp_id: &str, account: &str) -> bool {
         let message = match action {
             ConfirmAction::Register => format!("Create a passkey for {account} on {rp_id}?"),
@@ -271,9 +152,8 @@ impl UserGesture for PromptGesture {
             "cancel_label": "Deny",
             "fields": [],
             "confirm_mode": true,
-            "theme": self.theme,
         });
-        self.run(request).await.is_some()
+        self.confirm_request(request).await
     }
 
     async fn select(&self, rp_id: &str, accounts: &[String]) -> Option<usize> {
@@ -286,10 +166,9 @@ impl UserGesture for PromptGesture {
             "title": "Choose a passkey",
             "message": format!("Select an account for {rp_id}"),
             "select": { "options": options },
-            "theme": self.theme,
         });
-        let out = self.run(request).await?;
-        let parsed: serde_json::Value = serde_json::from_str(out.trim()).ok()?;
+        let out = self.reply(request).await?;
+        let parsed: serde_json::Value = serde_json::from_slice(&out).ok()?;
         let id = parsed.get("selected")?.as_str()?;
         let idx: usize = id.parse().ok()?;
         (idx < accounts.len()).then_some(idx)
@@ -512,9 +391,9 @@ async fn handle_cbor(
 
 /// Build a prompt gesture from the live config (picks up hot-reloaded prompt
 /// settings each ceremony); `None` if no prompt binary can be resolved.
-fn build_gesture(state: &Arc<ServiceState>) -> Option<PromptGesture> {
+fn build_gesture(state: &Arc<ServiceState>) -> Option<DaemonPrompt> {
     let cfg = state.live_config();
-    PromptGesture::from_config(&cfg.prompt, cfg.sandbox.clone())
+    DaemonPrompt::from_config(&cfg.prompt, cfg.sandbox.clone())
 }
 
 /// Drive `fut` while emitting a CTAPHID keepalive every 100 ms, so the browser
@@ -533,35 +412,6 @@ async fn with_keepalive<F: std::future::Future>(
             _ = tick.tick() => {
                 send_report(async_fd, &keepalive_report(cid, KEEPALIVE_UPNEEDED)).await;
             }
-        }
-    }
-}
-
-/// Read one newline-terminated prompt reply, bounded so a stuck descendant
-/// cannot stream unbounded data into the daemon.
-async fn read_reply_async(
-    reader: &mut (impl tokio::io::AsyncRead + Unpin),
-) -> std::io::Result<zeroize::Zeroizing<Vec<u8>>> {
-    use tokio::io::AsyncReadExt as _;
-
-    let mut reply = zeroize::Zeroizing::new(Vec::new());
-    let mut chunk = zeroize::Zeroizing::new([0u8; 4096]);
-    loop {
-        let read = reader.read(&mut chunk[..]).await?;
-        if read == 0 {
-            return Ok(reply);
-        }
-        let newline = chunk[..read].iter().position(|byte| *byte == b'\n');
-        let take = newline.map_or(read, |position| position + 1);
-        if reply.len() + take > rosec_core::prompt::MAX_PROMPT_RESPONSE_BYTES {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "prompt reply exceeded the maximum size",
-            ));
-        }
-        reply.extend_from_slice(&chunk[..take]);
-        if newline.is_some() {
-            return Ok(reply);
         }
     }
 }
@@ -614,15 +464,6 @@ fn set_nonblocking(f: &File) -> std::io::Result<()> {
 mod tests {
     use super::*;
 
-    fn custom_gesture(prompt: &std::path::Path) -> PromptGesture {
-        PromptGesture {
-            prompt: prompt.to_string_lossy().into_owned(),
-            private_response: false,
-            sandbox: SandboxConfig::default(),
-            theme: serde_json::json!({}),
-        }
-    }
-
     #[tokio::test]
     async fn custom_helper_exit_status_approves_a_confirmation() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -633,7 +474,11 @@ mod tests {
         std::fs::write(&helper, "#!/bin/sh\ncat >/dev/null\nexit 0\n").unwrap();
         std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        let gesture = custom_gesture(&helper);
+        let config = rosec_core::config::PromptConfig {
+            backend: helper.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let gesture = DaemonPrompt::from_config(&config, Default::default()).unwrap();
         assert!(
             gesture
                 .confirm(ConfirmAction::Authenticate, "example.com", "alice")
