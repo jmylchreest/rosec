@@ -895,7 +895,6 @@ mod tests {
                 id: id.into(),
                 providers: vec!["vault".into()],
                 write_provider: None,
-                pam_enrolled_only: false,
                 aliases,
             };
             let error =
