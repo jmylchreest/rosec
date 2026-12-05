@@ -91,6 +91,10 @@ fn error_kind(message: &str) -> &'static str {
     }
 }
 
+// Proton's NOT_ALLOWED_ERROR and invalid refresh token response codes.
+const NOT_ALLOWED: u64 = 2011;
+const INVALID_REFRESH_TOKEN: u64 = 10013;
+
 enum RequestStage {
     SignIn,
     Refresh,
@@ -105,17 +109,21 @@ impl RequestStage {
         }
     }
 
-    fn check(&self, status: u16) -> Result<(), &'static str> {
-        match (status, self) {
-            (200..=299, _) => Ok(()),
-            (0 | 408 | 429 | 500..=599, _) => Err(self.unavailable()),
-            (401 | 403, Self::SignIn) => Err(PAT_REJECTED),
-            (400 | 401 | 403, Self::Refresh) => Err(REFRESH_REJECTED),
-            (401, Self::Vault) => Err(UNAUTHORIZED),
-            (403, Self::Vault) => Err(DENIED),
-            (_, Self::SignIn) => Err("Proton token sign-in failed"),
-            (_, Self::Refresh) => Err("Proton session refresh failed"),
-            (_, Self::Vault) => Err("Proton vault fetch failed"),
+    fn check(&self, status: u16, api_code: Option<u64>) -> Result<(), &'static str> {
+        match (status, api_code, self) {
+            (200..=299, _, _) => Ok(()),
+            (0 | 408 | 429 | 500..=599, _, _) => Err(self.unavailable()),
+            (401, Some(401), Self::SignIn) | (403, Some(403 | NOT_ALLOWED), Self::SignIn) => {
+                Err(PAT_REJECTED)
+            }
+            (400 | 401 | 403 | 422, Some(INVALID_REFRESH_TOKEN), Self::Refresh)
+            | (401, Some(401), Self::Refresh)
+            | (403, Some(403 | NOT_ALLOWED), Self::Refresh) => Err(REFRESH_REJECTED),
+            (401, Some(401), Self::Vault) => Err(UNAUTHORIZED),
+            (403, Some(403 | NOT_ALLOWED), Self::Vault) => Err(DENIED),
+            (_, _, Self::SignIn) => Err("Proton token sign-in failed"),
+            (_, _, Self::Refresh) => Err("Proton session refresh failed"),
+            (_, _, Self::Vault) => Err("Proton vault fetch failed"),
         }
     }
 }
@@ -217,7 +225,23 @@ fn request_once(
     let response = http::request::<&[u8]>(&req, body).map_err(|_| stage.unavailable())?;
     let code = response.status_code();
     let memory = WipedResponse(ManagedMemory::new(response.into_memory()));
-    stage.check(code)?;
+    // Only a recognized Proton rejection can retire a durable login slot.
+    // A proxy or a malformed request can return the same HTTP status.
+    let api_code = if matches!(code, 400 | 401 | 403 | 422) && memory.0.len() <= 16 * 1024 {
+        let bytes = Zeroizing::new(memory.0.0.to_vec());
+        serde_json::from_slice(&bytes)
+            .ok()
+            .map(SensitiveJson)
+            .and_then(|body| {
+                body.get("Error")?
+                    .as_str()
+                    .filter(|message| !message.is_empty())?;
+                body.get("Code")?.as_u64()
+            })
+    } else {
+        None
+    };
+    stage.check(code, api_code)?;
     // Check the host response allocation before making a second guest copy.
     if memory.0.len() > 8 * 1024 * 1024 {
         return Err("Response too large");

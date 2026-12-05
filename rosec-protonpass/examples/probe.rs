@@ -193,24 +193,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .nth(1)
                     .unwrap();
                 let current = mode.load(Ordering::SeqCst);
+                if current == 23 && path == "/account/v4/personal-access-token/session" {
+                    let body = "<html>proxy access denied</html>";
+                    write!(stream, "HTTP/1.1 403 Forbidden\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                    continue;
+                }
                 let (status, body) = if path == "/core/v4/auth" {
                     assert!(text.starts_with("DELETE "));
                     (200, json!({"Code":1000}))
                 } else if current == 10 {
-                    (403, json!({"Error":"synthetic permission denial"}))
+                    (
+                        403,
+                        json!({"Code":2011,"Error":"synthetic permission denial"}),
+                    )
                 } else if current == 16 && path == "/auth/v4/refresh" {
                     (503, json!({}))
-                } else if current == 16 || current == 17 && path != "/auth/v4/refresh" {
-                    (401, json!({}))
+                } else if current == 21 && path == "/auth/v4/refresh" {
+                    (400, json!({"Code":2000,"Error":"bad request"}))
+                } else if current == 22 {
+                    (403, json!({"message":"gateway policy"}))
+                } else if current == 16 || matches!(current, 17 | 21) && path != "/auth/v4/refresh"
+                {
+                    (401, json!({"Code":401,"Error":"synthetic expiry"}))
                 } else if current == 17 {
-                    (403, json!({}))
+                    (422, json!({"Code":10013,"Error":"invalid refresh token"}))
                 } else if current == 18 && path.contains("&Since=") {
                     (429, json!({}))
                 } else if current == 20 && path.contains("/item?") {
                     drop(stream);
                     continue;
                 } else if current == 19 && path.contains("/item?") {
-                    (403, json!({}))
+                    (403, json!({"Code":403,"Error":"synthetic denial"}))
                 } else if current == 11 {
                     (503, json!({"Error":"synthetic outage"}))
                 } else if path == "/account/v4/personal-access-token/session" {
@@ -223,7 +236,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         },
                     )
                 } else if current == 2 {
-                    (401, json!({"Error":"synthetic revocation"}))
+                    (401, json!({"Code":401,"Error":"synthetic revocation"}))
                 } else if path == "/auth/v4/refresh" {
                     assert_eq!(current, 9);
                     assert!(text.contains("synthetic-refresh"));
@@ -234,7 +247,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         json!({"UID":"synthetic-uid", "AccessToken":"rotated-access", "RefreshToken":"rotated-refresh"}),
                     )
                 } else if current == 9 {
-                    (401, json!({"Error":"synthetic expiry"}))
+                    (401, json!({"Code":401,"Error":"synthetic expiry"}))
                 } else if path == "/pass/v1/share" {
                     (
                         200,
@@ -1035,6 +1048,20 @@ fn host_cache_probe(
             .map(|entry| entry.path())
             .find(|path| path.extension().is_some_and(|ext| ext == "login-slots"))
             .expect("fixture has an enrolled slot");
+        for ambiguous in [21, 22] {
+            mode.store(ambiguous, Ordering::SeqCst);
+            assert!(matches!(
+                provider.sync().await.unwrap_err().kind(),
+                rosec_core::ProviderError::InvalidInput(_)
+            ));
+            assert!(provider.status().await?.locked);
+            assert!(provider.list_items().await.is_err());
+            assert!(slot_path.is_file() && snapshot.is_file());
+            mode.store(0, Ordering::SeqCst);
+            provider.unlock_with_login_password(login()).await?;
+            provider.lock().await?;
+            provider.unlock(password()).await?;
+        }
         let retired_slot = std::fs::read(&slot_path)?;
         mode.store(19, Ordering::SeqCst);
         assert!(
@@ -1111,6 +1138,14 @@ fn host_cache_probe(
                 .unlock(UnlockInput::Password("wrong".to_owned().into()))
                 .await,
             Err(rosec_core::ProviderError::AuthFailed)
+        ));
+        replacement.unlock_with_login_password(login()).await?;
+        replacement.lock().await?;
+
+        mode.store(23, Ordering::SeqCst);
+        assert!(matches!(
+            replacement.unlock(password()).await.unwrap_err().kind(),
+            rosec_core::ProviderError::InvalidInput(_)
         ));
         replacement.unlock_with_login_password(login()).await?;
         replacement.lock().await?;
