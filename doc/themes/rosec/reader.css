@@ -101,3 +101,5 @@ article h1 { border-bottom:1px solid var(--line); padding-bottom:.48em }
 .source-note a { color:inherit }
 .outline details summary { padding:5px 10px; color:var(--soft) }
 .outline details ul { padding-left:10px }
+
+.nav-section .branch > a { padding-right: 32px }
