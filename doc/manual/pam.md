@@ -42,7 +42,7 @@ rosec config set service.pam_allowed_providers '["native-vault", "local", "enrol
 
 With `"remote"` in the array, each eligible unenrolled remote provider can use your Linux password for online authentication. A provider that requests another factor stays locked for interactive unlock. In every enabled mode, a provider with an enrolled slot uses that slot exclusively, including when its snapshot is unusable or the password fails.
 
-Upgrade the daemon and PAM helper together. Replace scalar policies with arrays when upgrading. A native vault password labeled `pam` is an ordinary vault password. These settings govern login and screen unlock. Password changes use the separate PAM password-change hook.
+Upgrade the daemon and PAM helper together. If you used a development snapshot that accepted a scalar policy, replace it with an array. For example, the old `"enrolled-only"` becomes `["enrolled"]`, and the old `"local"` becomes `["native-vault", "local", "enrolled"]`. Users upgrading directly from v0.1.0 can omit this setting to use the new default. A native vault password labeled `pam` is an ordinary vault password. These settings govern login and screen unlock. Password changes use the separate PAM password-change hook.
 
 ### Common configurations
 

@@ -8,6 +8,8 @@ dedup_strategy = "newest"       # "newest" (default) or "priority"
 dedup_time_fallback = "created" # "created" (default) or "none"
 refresh_interval_secs = 60      # background sync interval (default: 60)
 ssh_fuse = true                 # mount SSH FUSE at $XDG_RUNTIME_DIR/rosec/ssh/ (default: true)
+# PAM checks any matching class. Add "local" for GNOME Keyring or use [] to disable PAM unlock.
+# Enroll a cached provider online: rosec provider <id> password add --login-password --label pam
 pam_allowed_providers = ["native-vault", "enrolled"]
 totp_fuse = true                # mount TOTP FUSE at $XDG_RUNTIME_DIR/rosec/totp/ (default: true)
 

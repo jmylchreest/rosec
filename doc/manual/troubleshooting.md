@@ -159,5 +159,7 @@ Use `rosec unlock --local-only` to skip all online authentication attempts.
 Each successful result identifies the local key, file-provider password, or
 enrolled snapshot that opened it. Interactive local success refreshes the local
 item inventory. Background sync can later use a provider session according to
-its configured schedule. PAM uses its own local unlock method and never
-submits the entered Linux password to a provider for online authentication.
+its configured schedule. PAM follows `service.pam_allowed_providers`. Its default
+uses native vault passwords and enrolled snapshots locally. Adding `"remote"`
+allows an unenrolled remote provider to use the Linux password online.
+See [PAM provider selection](../pam/#choose-which-providers-pam-may-unlock).

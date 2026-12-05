@@ -38,6 +38,13 @@ rosec provider local unlock
 
 [Follow the quickstart](../quickstart/) to store and read your first item.
 
+## Upgrading from v0.1.0
+
+- Upgrade the daemon, CLI, prompt, and PAM helper together, then restart the daemon. For an older user-local source install, follow the [activation and identity-verifier migration](from-source/#upgrade-from-a-user-local-installation).
+- Preserve the original 32-byte `machine-key` in the Rosec data directory (normally `~/.local/share/rosec`). Rosec requires a user-owned real directory and key file and uses permissions `0700` and `0600` respectively. If either was symlinked, move the original data into place before restarting. Existing encrypted provider credentials depend on that key.
+- Authenticate online once to refresh old provider snapshots before depending on offline unlock. For PAM, enroll each eligible cached provider using the [quickstart](../quickstart/). Native vaults with a matching login password work under the default policy.
+- Before enrolling a USB security key, read the [vault format and downgrade guidance](../providers/local/#unlock-with-a-usb-security-key). Disabling an offline cache also affects enrolled credentials. [Offline cache settings](../configuration/)
+
 ## Optional packages
 
 - `rosec-provider-bitwarden-pm-bin`
