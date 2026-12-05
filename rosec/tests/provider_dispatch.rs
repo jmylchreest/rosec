@@ -137,6 +137,8 @@ async fn unlock_rejects_unverified_owner_before_provider_discovery_or_prompt() {
         .await
         .unwrap();
     for args in [
+        vec!["provider", "work", "unlock"],
+        vec!["provider", "auth", "work"],
         vec!["unlock"],
         vec!["unlock", "--gui"],
         vec!["unlock", "--gui", "--fido2"],

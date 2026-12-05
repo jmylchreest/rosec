@@ -231,26 +231,11 @@ fn assertion_secret(output: &[u8], challenge: &str) -> Result<Zeroizing<[u8; 32]
     Ok(secret)
 }
 
-pub(super) async fn verified_proxy(conn: zbus::Connection) -> Result<zbus::Proxy<'static>> {
-    // Wake an activatable daemon without sending credentials to the well-known name.
-    conn.call_method(
-        Some("org.freedesktop.secrets"),
-        "/org/rosec/Daemon",
-        Some("org.freedesktop.DBus.Peer"),
-        "Ping",
-        &(),
-    )
-    .await?;
-    rosec_pam::verified_daemon_proxy(conn, rosec_pam::system_identity::identify)
-        .await
-        .context("verify rosecd before unlock or security key enrollment")
-}
-
 pub async fn enroll(id: &str, device: Option<&Path>, label: Option<String>) -> Result<()> {
     let tty = crate::open_tty_owned_fd().context("enrollment requires a terminal")?;
     let candidates = devices(device)?;
     let device = select_device(&candidates, false).await?;
-    let proxy = verified_proxy(crate::conn().await?).await?;
+    let proxy = crate::verified_proxy(crate::conn().await?).await?;
     // Check support and vault state before asking for a PIN or creating a credential.
     let enrolled = entries(&proxy, id).await?;
     let management = proxy
@@ -401,7 +386,7 @@ fn entry_label(entry: &Entry) -> String {
 }
 
 pub async fn unlock(id: &str, device: Option<&Path>, entry: Option<&str>, gui: bool) -> Result<()> {
-    let proxy = verified_proxy(crate::conn().await?).await?;
+    let proxy = crate::verified_proxy(crate::conn().await?).await?;
     let rows = entries(&proxy, id).await?;
     let selected = if let Some(entry) = entry {
         rows.iter()

@@ -21,7 +21,7 @@ pub async fn run(
     prefer_fido: bool,
     device: Option<&std::path::Path>,
 ) -> Result<()> {
-    let proxy = crate::hardware::verified_proxy(conn().await?).await?;
+    let proxy = crate::verified_proxy(conn().await?).await?;
     let providers = provider_status_entries(&proxy).await?;
     let devices = if !password_only && hardware_providers(&providers).next().is_some() {
         crate::hardware::sweep_devices(device)?

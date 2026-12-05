@@ -2,7 +2,7 @@
 
 use anyhow::Result;
 
-use crate::{ProviderEntry, conn, open_tty_owned_fd};
+use crate::{ProviderEntry, conn};
 
 pub async fn run() -> Result<()> {
     let conn = conn().await?;
@@ -29,12 +29,7 @@ pub async fn run() -> Result<()> {
                 // Daemon says this provider needs credentials first.
                 let provider_id = crate::extract_locked_provider(error).unwrap();
                 eprintln!(" locked");
-                let tty_fd = open_tty_owned_fd()?;
-                // force=false: don't re-register if creds already stored;
-                // sync's lazy unlock just wants normal auth.
-                let _: () = proxy
-                    .call("AuthProviderWithTty", &(provider_id, tty_fd, false))
-                    .await?;
+                crate::provider::auth::authenticate(conn.clone(), &provider_id, false).await?;
                 eprint!("Syncing '{id}' (retrying)...");
                 match proxy.call::<_, _, u32>("SyncProvider", &(id,)).await {
                     Ok(count) => println!(" {count} items"),
