@@ -4,7 +4,7 @@ Locally built WASM bytes are not authenticated by upstream's release signatures.
 Generating a public/shared signing key in a derivation would not authenticate
 the publisher, and putting a private release key in a derivation is unsafe.
 
-Instead, build the providers first. `contrib/packaged-providers.py`
+Instead, build the providers first. `rosec-stage manifest`
 hashes their final WASM and policy bytes and records their exact install paths.
 `ROSEC_PACKAGED_PROVIDERS` points to this JSON **at host compile time**. The Rust
 build script embeds it in the host; there is no runtime manifest or environment
@@ -39,7 +39,7 @@ The existing signed-release workflow and third-party signing keys remain support
 Example for another packager:
 
 ```sh
-python3 contrib/packaged-providers.py \
+cargo run --quiet --locked --target host-tuple -p rosec-stage -- manifest \
   --bundle build/example.wasm example.wasm.policy.toml \
     /usr/lib/rosec/providers/example.wasm > packaged-providers.json
 ROSEC_PACKAGED_PROVIDERS="$PWD/packaged-providers.json" cargo build --release --locked

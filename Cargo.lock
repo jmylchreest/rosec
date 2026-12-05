@@ -4799,6 +4799,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "rosec-stage"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "data-encoding",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tempfile",
+]
+
+[[package]]
 name = "rosec-tools"
 version = "0.1.0"
 dependencies = [

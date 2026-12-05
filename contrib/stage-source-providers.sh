@@ -15,11 +15,11 @@ for crate in "$@"; do
     bundles+=(--bundle "$module" "$module.policy.toml" "$destination/$name")
 done
 # Hash the canonical manifest before adding the generation to its paths.
-python3 contrib/packaged-providers.py "${bundles[@]}" > "$stage/bundles.json"
+cargo run --quiet --locked --target host-tuple -p rosec-stage -- manifest "${bundles[@]}" > "$stage/bundles.json"
 digest=$(sha256sum "$stage/bundles.json")
 generation="$destination/${digest%% *}"
 for ((i=3; i<${#bundles[@]}; i+=4)); do
     bundles[i]="$generation/${bundles[i]##*/}"
 done
-python3 contrib/packaged-providers.py "${bundles[@]}" > "$stage/manifest.json"
+cargo run --quiet --locked --target host-tuple -p rosec-stage -- manifest "${bundles[@]}" > "$stage/manifest.json"
 printf '%s\n' "$generation"

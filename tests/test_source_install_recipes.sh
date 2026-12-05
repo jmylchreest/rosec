@@ -12,9 +12,10 @@ export CARGO_TARGET_DIR="$fixture/custom target"
 export DESTDIR="$fixture/installed"
 cp "$repo/Justfile" .
 cp -r "$repo/contrib/pam" contrib/
-cp "$repo"/contrib/{stage-source-providers.sh,stage-source-binaries.py,cargo-target-dir.sh,packaged-providers.py} contrib/
+cp "$repo"/contrib/{stage-source-providers.sh,cargo-target-dir.sh} contrib/
 printf '#!/bin/sh\nexec "$@"\n' > tools/sudo
 chmod +x tools/sudo
+export ROSEC_TEST_REPO="$repo"
 export ROSEC_TEST_REAL_CARGO=$(command -v cargo)
 export ROSEC_TEST_SHARED_TARGET="$CARGO_TARGET_DIR"
 export ROSEC_TEST_WASM_OUTPUT="$fixture/built-wasm"
@@ -22,7 +23,7 @@ mkdir -p "$ROSEC_TEST_WASM_OUTPUT" "$CARGO_TARGET_DIR/wasm32-wasip1/release"
 export PATH="$fixture/tools:$PATH"
 
 package() {
-    printf '[package]\nname = "%s"\nversion = "0.1.0"\nedition = "2021"\n' "$1"
+    printf '[workspace]\n[package]\nname = "%s"\nversion = "0.1.0"\nedition = "2021"\n' "$1"
 }
 package rosecd > Cargo.toml
 for name in rosecd rosec rosec-pam-unlock rosec-prompt; do
@@ -48,6 +49,10 @@ done
 cat > tools/cargo <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
+if [[ $1 == run && " $* " == *" -p rosec-stage "* ]]; then
+    cd "$ROSEC_TEST_REPO"
+    exec "$ROSEC_TEST_REAL_CARGO" "$@"
+fi
 "$ROSEC_TEST_REAL_CARGO" "$@"
 if [[ $1 == build && " $* " == *" --target wasm32-wasip1 "* ]]; then
     [[ "$CARGO_TARGET_DIR" != "$ROSEC_TEST_SHARED_TARGET" ]]
