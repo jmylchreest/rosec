@@ -200,7 +200,9 @@ fn to_wasm_item(
 // Export the Extism ABI only on WASM; native unit tests have no Extism host.
 #[cfg_attr(target_family = "wasm", plugin_fn)]
 pub fn plugin_manifest(_: ()) -> FnResult<Json<PluginManifest>> {
-    Ok(Json(serde_json::from_str(include_str!("../manifest.json"))?))
+    Ok(Json(serde_json::from_str(include_str!(
+        "../manifest.json"
+    ))?))
 }
 
 // ── init ──────────────────────────────────────────────────────────────────────
