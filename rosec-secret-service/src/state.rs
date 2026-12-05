@@ -55,22 +55,10 @@ fn wait_with_timeout(child: &mut Child) -> std::io::Result<ExitStatus> {
     }
 }
 
-#[cfg(unix)]
-fn start_response_readers(
-    child: &mut Child,
-    private_reader: std::os::unix::net::UnixStream,
-) -> std::io::Result<rosec_core::prompt::PromptResponseReaders> {
-    let stdout = child.stdout.take().ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "prompt stdout pipe is required for transport compatibility",
-        )
-    })?;
-    rosec_core::prompt::read_response_channels(private_reader, stdout)
-}
-
 use rosec_core::changes::{ChangesSince, Inventory, RefreshOutcome};
 use rosec_core::config::{Config, PromptConfig};
+#[cfg(unix)]
+use rosec_core::prompt::start_response_readers;
 
 use crate::item_cache::ItemCache;
 use crate::lock_policy::LockPolicy;

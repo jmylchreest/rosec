@@ -87,6 +87,30 @@ pub struct PromptResponseReaders {
     workers: Vec<std::thread::JoinHandle<()>>,
 }
 
+/// Start the response readers for a spawned helper. If setup fails, stop and
+/// reap the helper before returning the setup error.
+#[cfg(unix)]
+pub fn start_response_readers(
+    child: &mut std::process::Child,
+    private_reader: UnixStream,
+) -> std::io::Result<PromptResponseReaders> {
+    let result = child
+        .stdout
+        .take()
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "prompt stdout pipe is required for transport compatibility",
+            )
+        })
+        .and_then(|stdout| read_response_channels(private_reader, stdout));
+    if result.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    result
+}
+
 #[cfg(unix)]
 pub fn read_response_channels(
     private_reader: UnixStream,
@@ -455,6 +479,21 @@ mod tests {
             started.elapsed() < std::time::Duration::from_secs(2),
             "the reader waited for a channel the helper had already answered"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn response_reader_setup_failure_stops_the_helper() {
+        let (reader, _writer) = UnixStream::pair().unwrap();
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+
+        let error = start_response_readers(&mut child, reader).err().unwrap();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(child.try_wait().unwrap().is_some());
     }
 
     #[cfg(unix)]
