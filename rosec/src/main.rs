@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::io::{self, BufRead};
 use std::path::PathBuf;
 
-use anyhow::{Result, bail};
+use anyhow::{Context as _, Result, bail};
 use zbus::Connection;
 use zbus::OwnedObjectPath;
 use zeroize::Zeroizing;
@@ -351,6 +351,21 @@ pub(crate) async fn trigger_unlock(conn: &Connection) -> Result<()> {
     let _: Result<u32, _> = daemon_proxy.call("Refresh", &()).await;
 
     Ok(())
+}
+
+async fn verified_proxy(conn: zbus::Connection) -> Result<zbus::Proxy<'static>> {
+    // Wake an activatable daemon without sending credentials to the well-known name.
+    conn.call_method(
+        Some("org.freedesktop.secrets"),
+        "/org/rosec/Daemon",
+        Some("org.freedesktop.DBus.Peer"),
+        "Ping",
+        &(),
+    )
+    .await?;
+    rosec_pam::verified_daemon_proxy(conn, rosec_pam::system_identity::identify)
+        .await
+        .context("verify rosecd before sending credentials")
 }
 
 /// Open `/dev/tty` and return it as a `zbus::OwnedFd` for D-Bus fd-passing.

@@ -49,7 +49,7 @@ sudo systemctl daemon-reload
 sudo busctl --system call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus ReloadConfig
 ```
 
-Interactive `rosec unlock` needs a trusted, root-owned daemon. With the standard hardened daemon it also needs a running system bus, an activated identity verifier, and a session or embedded bus that supplies the process file descriptor. This applies to password-only unlock too. On a host without systemd, reload the system D-Bus configuration using the host's service manager. The verifier supports direct D-Bus activation.
+Interactive `rosec unlock` needs a trusted, root-owned daemon. With the standard hardened daemon it also needs a running system bus, an activated identity verifier, and a session or embedded bus that supplies the process file descriptor. The same checks apply to password-only unlock and whenever provider authentication needs a terminal, including after adding a provider or syncing a locked provider. On a host without systemd, reload the system D-Bus configuration using the host's service manager. The verifier supports direct D-Bus activation.
 
 `just uninstall` removes system files recorded by the source installer. It preserves modified and replaced files. If installation reports an unmanaged file, check which package or earlier installation owns it and move it aside or uninstall that package before retrying.
 

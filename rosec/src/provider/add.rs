@@ -5,7 +5,7 @@ use anyhow::{Result, bail};
 use rosec_core::config_edit;
 
 use crate::cli::ProviderAddArgs;
-use crate::{config_path, load_config, open_tty_owned_fd};
+use crate::{config_path, load_config};
 
 use super::{
     OptionScope, collect_option_prompts, derive_provider_id, ensure_local_vault_path,
@@ -145,10 +145,7 @@ pub async fn run(args: ProviderAddArgs) -> Result<()> {
 
     if let Some(proxy) = wait_for_daemon_reload(&id).await {
         println!("rosecd picked up the new provider — starting authentication.");
-        let tty_fd = open_tty_owned_fd()?;
-        let _: () = proxy
-            .call("AuthProviderWithTty", &(id.as_str(), tty_fd, false))
-            .await?;
+        super::auth::authenticate(proxy.connection().clone(), &id, false).await?;
         println!("Provider '{id}' authenticated.");
     } else {
         println!("rosecd will hot-reload the config automatically if it is running.");

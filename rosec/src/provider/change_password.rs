@@ -10,6 +10,7 @@ use crate::{password_to_pipe_fd, prompt_field};
 
 pub async fn run(vault_id: &str) -> Result<()> {
     let proxy = super::password_proxy(vault_id, rosec_core::Capability::PasswordChange).await?;
+    let proxy = crate::verified_proxy(proxy.connection().clone()).await?;
     let old_pw = prompt_field("Current password", "", "password").await?;
     if old_pw.is_empty() {
         bail!("current password cannot be empty");
