@@ -698,24 +698,27 @@ impl RosecManagement {
                 let provider = state.provider_by_id(&provider_id).ok_or_else(|| {
                     FdoError::Failed(format!("provider '{provider_id}' not found"))
                 })?;
-                let native = supports_native_local_password(provider.as_ref());
-                if !native
-                    && (!provider.capabilities().contains(&Capability::LoginPassword)
-                        || provider
-                            .login_password_slot()
-                            .map_err(local_password_error)?
-                            .is_none())
-                {
+                let enrolled_only = state.live_config().service.pam_enrolled_only;
+                let enrolled = provider.capabilities().contains(&Capability::LoginPassword)
+                    && provider
+                        .login_password_slot()
+                        .map_err(local_password_error)?
+                        .is_some();
+                let primary = !enrolled_only
+                    && (supports_native_local_password(provider.as_ref())
+                        || (provider.primary_unlock_is_local()
+                            && !provider.needs_new_password_confirmation()));
+                if !enrolled && !primary {
                     return Ok(false);
                 }
                 let password =
                     read_pipe_password(pipe_fd, "local unlock", PIPE_READ_TIMEOUT).await?;
-                if native {
+                if enrolled {
+                    provider.unlock_with_login_password(password).await
+                } else {
                     provider
                         .unlock(rosec_core::UnlockInput::Password(password))
                         .await
-                } else {
-                    provider.unlock_with_login_password(password).await
                 }
                 .map_err(local_password_error)?;
                 state

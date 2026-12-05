@@ -29,7 +29,9 @@ pub(super) fn validate_config_value(key: &str, value: &str) -> Result<()> {
         "service.dedup_time_fallback" if !matches!(value, "created" | "none") => {
             anyhow::bail!("invalid value '{value}': must be 'created' or 'none'");
         }
-        "autolock.on_logout" | "autolock.on_session_lock" if !matches!(value, "true" | "false") => {
+        "service.pam_enrolled_only" | "autolock.on_logout" | "autolock.on_session_lock"
+            if !matches!(value, "true" | "false") =>
+        {
             anyhow::bail!("invalid value '{value}': must be 'true' or 'false'");
         }
         "service.refresh_interval_secs"
