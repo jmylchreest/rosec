@@ -66,11 +66,7 @@ fn start_response_readers(
             "prompt stdout pipe is required for transport compatibility",
         )
     })?;
-    Ok(rosec_core::prompt::read_response_channels(
-        private_reader,
-        stdout,
-        Instant::now() + PROMPT_WAIT_TIMEOUT,
-    ))
+    rosec_core::prompt::read_response_channels(private_reader, stdout)
 }
 
 use rosec_core::changes::{ChangesSince, Inventory, RefreshOutcome};
@@ -1252,6 +1248,7 @@ impl ServiceState {
 
             match cmd.spawn() {
                 Ok(mut child) => {
+                    let response_started = Instant::now();
                     let response_readers =
                         if let Some((reader, child_response)) = response_channel.take() {
                             drop(child_response);
@@ -1305,9 +1302,11 @@ impl ServiceState {
                     let mut map: HashMap<String, Zeroizing<String>> = if let Some(readers) =
                         response_readers
                     {
-                        let response = readers.read().map_err(|e| {
-                            FdoError::Failed(format!("rosec-prompt response read: {e}"))
-                        })?;
+                        let response = readers
+                            .read(PROMPT_WAIT_TIMEOUT.saturating_sub(response_started.elapsed()))
+                            .map_err(|e| {
+                                FdoError::Failed(format!("rosec-prompt response read: {e}"))
+                            })?;
                         serde_json::from_slice(&response).map_err(|e| {
                             FdoError::Failed(format!("rosec-prompt JSON parse: {e}"))
                         })?
@@ -1477,6 +1476,7 @@ impl ServiceState {
         let mut child = cmd
             .spawn()
             .map_err(|e| FdoError::Failed(format!("rosec-prompt failed to launch: {e}")))?;
+        let response_started = Instant::now();
         let response_readers =
             if let Some((reader, child_response)) = response_channel.take() {
                 drop(child_response);
@@ -1529,7 +1529,7 @@ impl ServiceState {
 
         let result: HashMap<String, Zeroizing<String>> = if let Some(readers) = response_readers {
             let response = readers
-                .read()
+                .read(PROMPT_WAIT_TIMEOUT.saturating_sub(response_started.elapsed()))
                 .map_err(|e| FdoError::Failed(format!("rosec-prompt response read: {e}")))?;
             serde_json::from_slice(&response)
                 .map_err(|e| FdoError::Failed(format!("rosec-prompt JSON parse: {e}")))?

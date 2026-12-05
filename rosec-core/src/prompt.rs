@@ -76,48 +76,107 @@ enum ResponseChannel {
 /// [`MAX_PROMPT_RESPONSE_BYTES`]), so a descendant that keeps a write descriptor
 /// open cannot make the caller wait once the helper has replied. The private
 /// channel is preferred; the stdout fallback is used only when the private
-/// channel closes without a reply.
+/// channel closes without a reply or its grace period expires.
 #[cfg(unix)]
 pub struct PromptResponseReaders {
     responses: std::sync::mpsc::Receiver<(
         ResponseChannel,
         std::io::Result<zeroize::Zeroizing<Vec<u8>>>,
     )>,
-    deadline: std::time::Instant,
+    cancel: UnixStream,
+    workers: Vec<std::thread::JoinHandle<()>>,
 }
 
 #[cfg(unix)]
 pub fn read_response_channels(
     private_reader: UnixStream,
-    stdout: impl std::io::Read + Send + 'static,
-    deadline: std::time::Instant,
-) -> PromptResponseReaders {
+    stdout: impl std::io::Read + std::os::fd::AsFd + Send + 'static,
+) -> std::io::Result<PromptResponseReaders> {
     let (sender, responses) = std::sync::mpsc::channel();
-    let private_sender = sender.clone();
-    std::thread::spawn(move || {
-        let _ = private_sender.send((ResponseChannel::Private, read_reply(private_reader)));
-    });
-    std::thread::spawn(move || {
-        let _ = sender.send((ResponseChannel::Stdout, read_reply(stdout)));
-    });
-    PromptResponseReaders {
+    let (cancel, watch) = UnixStream::pair()?;
+    let mut readers = PromptResponseReaders {
         responses,
-        deadline,
+        cancel,
+        workers: Vec::with_capacity(2),
+    };
+    let private_sender = sender.clone();
+    let private_watch = watch.try_clone()?;
+    readers
+        .workers
+        .push(std::thread::Builder::new().spawn(move || {
+            let reply = read_reply(CancellableReader(private_reader, private_watch));
+            let _ = private_sender.send((ResponseChannel::Private, reply));
+        })?);
+    readers
+        .workers
+        .push(std::thread::Builder::new().spawn(move || {
+            let reply = read_reply(CancellableReader(stdout, watch));
+            let _ = sender.send((ResponseChannel::Stdout, reply));
+        })?);
+    Ok(readers)
+}
+
+#[cfg(unix)]
+struct CancellableReader<R>(R, UnixStream);
+
+#[cfg(unix)]
+impl<R: std::io::Read + std::os::fd::AsFd> std::io::Read for CancellableReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        use std::os::fd::AsRawFd as _;
+
+        let mut descriptors = [
+            libc::pollfd {
+                fd: self.0.as_fd().as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: self.1.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        loop {
+            // SAFETY: both descriptors stay open and poll has a valid two-entry buffer.
+            if unsafe { libc::poll(descriptors.as_mut_ptr(), 2, -1) } >= 0 {
+                if descriptors[1].revents != 0 {
+                    return Err(std::io::Error::other("prompt response reader stopped"));
+                }
+                return self.0.read(buf);
+            }
+            let error = std::io::Error::last_os_error();
+            if error.kind() != std::io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for PromptResponseReaders {
+    fn drop(&mut self) {
+        let _ = self.cancel.shutdown(std::net::Shutdown::Write);
+        // A helper descendant may still hold a writer to either response channel.
+        for worker in self.workers.drain(..) {
+            let _ = worker.join();
+        }
     }
 }
 
 #[cfg(unix)]
 impl PromptResponseReaders {
-    pub fn read(self) -> std::io::Result<zeroize::Zeroizing<Vec<u8>>> {
+    pub fn read(
+        self,
+        timeout: std::time::Duration,
+    ) -> std::io::Result<zeroize::Zeroizing<Vec<u8>>> {
         let mut stdout_reply = None;
         let mut private_closed = false;
-        let mut deadline = self.deadline;
+        let mut deadline = std::time::Instant::now() + timeout;
         loop {
-            let now = std::time::Instant::now();
-            if now >= deadline {
-                return stdout_reply.take().unwrap_or_else(|| Err(no_reply()));
-            }
-            match self.responses.recv_timeout(deadline - now) {
+            match self
+                .responses
+                .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+            {
                 Ok((ResponseChannel::Private, result)) => match result {
                     Ok(reply) if !reply.is_empty() => return Ok(reply),
                     _ => {
@@ -340,10 +399,9 @@ mod tests {
         let mut child = command.spawn().unwrap();
         drop(child_socket);
         let stdout = child.stdout.take().unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        let readers = read_response_channels(reader, stdout, deadline);
+        let readers = read_response_channels(reader, stdout).unwrap();
         let status = child.wait().unwrap();
-        let response = readers.read().unwrap();
+        let response = readers.read(PROMPT_RESPONSE_TIMEOUT).unwrap();
         assert!(status.success());
         assert_eq!(&*response, b"private");
 
@@ -360,10 +418,9 @@ mod tests {
         let mut child = command.spawn().unwrap();
         drop(child_socket);
         let stdout = child.stdout.take().unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        let readers = read_response_channels(reader, stdout, deadline);
+        let readers = read_response_channels(reader, stdout).unwrap();
         let status = child.wait().unwrap();
-        let response = readers.read().unwrap();
+        let response = readers.read(PROMPT_RESPONSE_TIMEOUT).unwrap();
         assert!(status.success());
         assert_eq!(&*response, b"legacy");
     }
@@ -387,18 +444,51 @@ mod tests {
         let mut child = command.spawn().unwrap();
         drop(child_socket);
         let stdout = child.stdout.take().unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        let readers = read_response_channels(reader, stdout, deadline);
+        let readers = read_response_channels(reader, stdout).unwrap();
         let status = child.wait().unwrap();
 
         let started = std::time::Instant::now();
-        let response = readers.read().unwrap();
+        let response = readers.read(PROMPT_RESPONSE_TIMEOUT).unwrap();
         assert!(status.success());
         assert_eq!(&*response, b"{\"private\":\"reply\"}\n");
         assert!(
             started.elapsed() < std::time::Duration::from_secs(2),
             "the reader waited for a channel the helper had already answered"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn response_budget_starts_when_waiting_for_the_reply() {
+        use std::io::Write as _;
+        use std::time::Duration;
+
+        let (private, mut helper) = UnixStream::pair().unwrap();
+        let (stdout, _held_open) = UnixStream::pair().unwrap();
+        let timeout = Duration::from_millis(50);
+        let readers = read_response_channels(private, stdout).unwrap();
+        std::thread::sleep(timeout * 2);
+        helper.write_all(b"reply\n").unwrap();
+        assert_eq!(&*readers.read(timeout).unwrap(), b"reply\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn response_timeout_closes_both_readers() {
+        use std::io::Read as _;
+        use std::time::Duration;
+
+        let (private, mut helper) = UnixStream::pair().unwrap();
+        let (stdout, mut legacy_helper) = UnixStream::pair().unwrap();
+        let readers = read_response_channels(private, stdout).unwrap();
+        let error = readers.read(Duration::from_millis(10)).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        for writer in [&mut helper, &mut legacy_helper] {
+            writer
+                .set_read_timeout(Some(Duration::from_secs(1)))
+                .unwrap();
+            assert_eq!(writer.read(&mut [0]).unwrap(), 0);
+        }
     }
 
     #[test]

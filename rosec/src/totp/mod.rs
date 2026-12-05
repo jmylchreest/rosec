@@ -98,11 +98,7 @@ pub(super) fn collect_totp_seed_prompt() -> Result<zeroize::Zeroizing<String>> {
             .stdout
             .take()
             .ok_or_else(|| anyhow::anyhow!("prompt stdout pipe is unavailable"))?;
-        let readers = rosec_core::prompt::read_response_channels(
-            response_reader,
-            stdout,
-            std::time::Instant::now() + rosec_core::prompt::PROMPT_RESPONSE_TIMEOUT,
-        );
+        let readers = rosec_core::prompt::read_response_channels(response_reader, stdout)?;
 
         if let Some(mut stdin) = child.stdin.take() {
             use std::io::Write;
@@ -112,7 +108,7 @@ pub(super) fn collect_totp_seed_prompt() -> Result<zeroize::Zeroizing<String>> {
         if !child.wait()?.success() {
             bail!("cancelled");
         }
-        let response_bytes = readers.read()?;
+        let response_bytes = readers.read(rosec_core::prompt::PROMPT_RESPONSE_TIMEOUT)?;
         let mut result: HashMap<String, zeroize::Zeroizing<String>> =
             serde_json::from_slice(&response_bytes)?;
         let seed = result
@@ -157,11 +153,7 @@ pub(super) fn collect_totp_seed_qr() -> Result<zeroize::Zeroizing<String>> {
         .stdout
         .take()
         .ok_or_else(|| anyhow::anyhow!("prompt stdout pipe is unavailable"))?;
-    let readers = rosec_core::prompt::read_response_channels(
-        response_reader,
-        stdout,
-        std::time::Instant::now() + rosec_core::prompt::PROMPT_RESPONSE_TIMEOUT,
-    );
+    let readers = rosec_core::prompt::read_response_channels(response_reader, stdout)?;
 
     if let Some(mut stdin) = child.stdin.take() {
         use std::io::Write;
@@ -171,7 +163,7 @@ pub(super) fn collect_totp_seed_qr() -> Result<zeroize::Zeroizing<String>> {
     if !child.wait()?.success() {
         bail!("QR scan cancelled");
     }
-    let response_bytes = readers.read()?;
+    let response_bytes = readers.read(rosec_core::prompt::PROMPT_RESPONSE_TIMEOUT)?;
     let mut result: HashMap<String, zeroize::Zeroizing<String>> =
         serde_json::from_slice(&response_bytes)?;
     let uri = result
