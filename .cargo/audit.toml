@@ -12,7 +12,7 @@
 # through. Run `just audit-stale` to check locally.
 
 # CI applies the version-specific Dalek exception separately through
-# contrib/audit-ssh-lockfile.sh for the workspace and KeePassXC lockfiles.
+# contrib/audit-ssh-lockfile.sh for the workspace lockfile.
 # Tracking: https://github.com/jmylchreest/rosec/pull/177
 
 [advisories]
