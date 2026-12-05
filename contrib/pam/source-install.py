@@ -21,12 +21,34 @@ def identity(path):
     return [st.st_dev, st.st_ino, st.st_mode, st.st_uid, st.st_gid, digest.hexdigest()]
 
 
+def sync_directory(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def ensure_directory(path, mode=0o755):
+    if path == path.parent:
+        return
+    ensure_directory(path.parent)
+    path.mkdir(mode=mode, exist_ok=True)
+    # Sync existing entries too: a previous interrupted attempt may have created them.
+    sync_directory(path.parent)
+
+
 def save(path, records):
     with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as file:
-        json.dump(records, file)
-        file.flush()
-        os.fsync(file.fileno())
-    os.replace(file.name, path)
+        staged = Path(file.name)
+        try:
+            json.dump(records, file)
+            file.flush()
+            os.fsync(file.fileno())
+            os.replace(staged, path)
+            sync_directory(path.parent)
+        finally:
+            staged.unlink(missing_ok=True)
 
 
 def install_files(build, bindir, services, bundles, plugindir):
@@ -59,7 +81,7 @@ def main(root, statedir, operation, *args):
     receipt = state / "files.json"
     if operation == "uninstall" and not state.exists():
         return
-    state.mkdir(mode=0o700, parents=True, exist_ok=True)
+    ensure_directory(state, mode=0o700)
     # Lock the directory inode so replacing the receipt never changes the lock.
     lock = os.open(state, os.O_RDONLY | os.O_DIRECTORY)
     try:
@@ -69,12 +91,16 @@ def main(root, statedir, operation, *args):
             for path, owned in records.items():
                 target = dest(path)
                 if not os.path.lexists(target):
+                    if target.parent.is_dir():
+                        sync_directory(target.parent)
                     continue
                 if identity(target) in owned:
                     target.unlink()
+                    sync_directory(target.parent)
                 else:
                     print(f"Preserving replaced file: {target}", file=sys.stderr)
             receipt.unlink(missing_ok=True)
+            sync_directory(state)
             return
         files = install_files(*args)
         for path, (source, _) in files.items():
@@ -85,7 +111,7 @@ def main(root, statedir, operation, *args):
                 raise SystemExit(f"Refusing to overwrite unmanaged or modified file: {target}")
         for path, (source, mode) in files.items():
             target = dest(path)
-            target.parent.mkdir(parents=True, exist_ok=True)
+            ensure_directory(target.parent)
             with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as file:
                 staged = Path(file.name)
             try:
@@ -94,6 +120,8 @@ def main(root, statedir, operation, *args):
                 new = identity(staged)
                 previous = identity(target) if target.exists() else None
                 if previous and previous[2:] == new[2:]:
+                    # A retry may observe a replacement before its rename was synced.
+                    sync_directory(target.parent)
                     continue
                 with staged.open("rb") as file:
                     os.fsync(file.fileno())
@@ -101,11 +129,7 @@ def main(root, statedir, operation, *args):
                 records[str(path)] = [previous, new] if previous else [new]
                 save(receipt, records)
                 os.replace(staged, target)
-                directory = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY)
-                try:
-                    os.fsync(directory)
-                finally:
-                    os.close(directory)
+                sync_directory(target.parent)
                 records[str(path)] = [new]
             finally:
                 staged.unlink(missing_ok=True)

@@ -9,7 +9,7 @@ where
     C: AsRef<str>,
 {
     let mut table = Table::new();
-    table.load_preset(NOTHING);
+    table.load_style(NOTHING);
     if !headers.is_empty() {
         table.set_header(headers.iter().copied());
     }

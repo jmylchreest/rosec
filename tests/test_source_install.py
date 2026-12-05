@@ -51,7 +51,36 @@ class SourceInstallTest(unittest.TestCase):
             self.assertEqual(installed_bundle("old").read_text(), "old")
             self.assertEqual(installed_bundle("old").with_suffix(".wasm.policy.toml").read_text(), "old")
 
-            install_generation("new")
+            events = []
+            sync_directory = install.__globals__["sync_directory"]
+            receipt_dir = root / "var/lib/rosec"
+            bundle = installed_bundle("new")
+            policy = bundle.with_suffix(".wasm.policy.toml")
+
+            def record_sync(directory):
+                sync_directory(directory)
+                events.append(("sync", directory))
+
+            def record_replace(source, destination):
+                replace(source, destination)
+                events.append(("replace", destination))
+
+            with patch.dict(install.__globals__, sync_directory=record_sync):
+                with patch("os.replace", side_effect=record_replace):
+                    install_generation("new")
+
+            # Even on a retry, persist the generation entry in its parent and
+            # the bundle contents before the daemon that depends on them.
+            policy_replace = events.index(("replace", policy))
+            daemon_replace = events.index(("replace", daemon))
+            self.assertIn(("sync", bundle.parent.parent), events[:policy_replace])
+            self.assertIn(("sync", bundle.parent), events[policy_replace:daemon_replace])
+            for index in (policy_replace, daemon_replace):
+                self.assertEqual(events[index - 2:index], [
+                    ("replace", receipt_dir / "files.json"),
+                    ("sync", receipt_dir),
+                ])
+
             self.assertEqual(daemon.read_text(), "new")
             self.assertEqual(installed_bundle("new").read_text(), "new")
             self.assertEqual(installed_bundle("new").with_suffix(".wasm.policy.toml").read_text(), "new")
