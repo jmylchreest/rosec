@@ -115,6 +115,10 @@ build-wasm:
 test:
   cargo test --workspace --locked
 
+# Test a disposable review worktree without writing incremental compilation caches.
+review-test:
+  CARGO_INCREMENTAL=0 just test
+
 # profile-build emits target/profiling/rosecd: release-optimised with
 # line-table debug info, suitable for samply / perf / heaptrack. Runtime
 # cost vs the plain `release` profile is unmeasurable.

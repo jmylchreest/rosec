@@ -112,6 +112,13 @@ $ cat "$XDG_RUNTIME_DIR/rosec/totp/by-name/github"
 
 To print a code from the CLI, run `rosec totp get --stdout name=GitHub`.
 
+## Review worktrees
+
+Run `just review-test` for a one-off workspace test. It runs `just test` with
+incremental compilation disabled. For several checks in a fresh worktree,
+`export CARGO_INCREMENTAL=0` in its shell before the first build. This saves
+disk space at the cost of slower recompilation after edits.
+
 ## FAQ
 
 Full set on the [docs FAQ](https://jmylchreest.github.io/rosec/faq).
