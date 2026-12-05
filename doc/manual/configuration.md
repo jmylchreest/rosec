@@ -359,6 +359,7 @@ dedup_strategy        = "newest"
 dedup_time_fallback   = "created"
 refresh_interval_secs = 60
 ssh_fuse              = true
+pam_enrolled_only     = false # true limits PAM unlock to explicit login-password enrollments
 totp_fuse             = true
 fido2                 = false
 

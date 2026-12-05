@@ -65,6 +65,7 @@ __rosec_item_ids() {
 # gendoc keys
 __rosec_config_keys=(
     service.refresh_interval_secs
+    service.pam_enrolled_only
     service.dedup_strategy
     service.dedup_time_fallback
     autolock.on_logout

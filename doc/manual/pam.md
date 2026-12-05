@@ -3,7 +3,7 @@ type: documentation
 title: "PAM Auto-Unlock"
 ---
 
-Use your Linux password to unlock a local vault or an enrolled offline provider when you log in or unlock your screen. Set up the provider first and confirm that you can unlock it with Rosec.
+When you log in or unlock your screen, Rosec tries your Linux password against locked vaults that can check it locally. For online providers, PAM can unlock a local snapshot using an enrolled login password. Set up the provider first and confirm that you can unlock it with Rosec.
 
 ## Setup
 
@@ -18,7 +18,18 @@ For a source build, follow the [PAM installation steps](../installation/from-sou
 **Prepare your provider.** Replace `<id>` with the ID from `rosec provider list`.
 
 - **Local vault:** If your vault password matches your login password, the vault is ready. Otherwise run `rosec provider <id> password add --label pam` and add your login password as another unlock password.
+- **GNOME Keyring:** If the keyring password matches your Linux password, PAM can unlock it directly.
 - **Cached provider:** Enable offline caching on a [provider that supports enrollment](../providers/capabilities/). Run `rosec provider <id> password add --login-password --label pam` while online. Rosec checks your provider credentials, refreshes its snapshot, and verifies your Linux password through `/etc/pam.d/rosec-enroll`. The shipped verifier uses `pam_unix`; directory-backed accounts need a verifier for their password.
+
+### Restrict unlock to enrolled providers
+
+To allow only providers with an explicit login-password enrollment, run:
+
+```sh
+rosec config set service.pam_enrolled_only true
+```
+
+This skips GNOME Keyring and native vaults, including native vaults with a password labeled `pam`. Set the value to `false` to restore the default. This setting applies to login and screen unlock. The PAM password-change hook keeps its existing rotation behavior.
 
 ### Common configurations
 

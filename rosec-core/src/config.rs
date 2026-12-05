@@ -157,6 +157,9 @@ pub struct ServiceConfig {
     pub dedup_time_fallback: DedupTimeFallback,
     #[serde(default)]
     pub refresh_interval_secs: Option<u64>,
+    /// Restrict PAM auto-unlock to providers with an explicit login-password slot.
+    #[serde(default)]
+    pub pam_enrolled_only: bool,
     /// Provider ID for write operations (create_item, update_item, delete_item).
     /// If not set, defaults to the first provider that supports writes.
     #[serde(default)]
@@ -218,6 +221,7 @@ impl Default for ServiceConfig {
             dedup_time_fallback: default_dedup_time_fallback(),
             refresh_interval_secs: None,
             write_provider: None,
+            pam_enrolled_only: false,
 
             wasm_prefer: WasmPreference::default(),
             wasm_verify: WasmVerify::default(),
@@ -891,6 +895,7 @@ mod tests {
                 id: id.into(),
                 providers: vec!["vault".into()],
                 write_provider: None,
+                pam_enrolled_only: false,
                 aliases,
             };
             let error =

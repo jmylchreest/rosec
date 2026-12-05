@@ -3927,6 +3927,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pam_pipe_enforces_live_enrollment_policy() {
+        use std::io::Write as _;
+
+        let mut providers: Vec<Arc<dyn Provider>> = Vec::new();
+        let mut controls = HashMap::new();
+        for (id, native, file_local, caps) in [
+            ("keyring", false, true, &[][..]),
+            ("native", true, false, &[Capability::KeyWrapping][..]),
+            ("remote", false, false, &[][..]),
+            ("enrolled", false, false, &[Capability::LoginPassword][..]),
+        ] {
+            let sync = Arc::new(MockSync {
+                native,
+                file_local,
+                ..Default::default()
+            });
+            controls.insert(id, Arc::clone(&sync));
+            providers.push(Arc::new(MockProvider {
+                sync: Some(sync),
+                ..MockProvider::configured(id, caps)
+            }));
+        }
+        let state = state_with(providers).await;
+        let server = state.conn();
+        let path = "/org/rosec/Daemon";
+        server
+            .object_server()
+            .at(
+                path,
+                crate::daemon::RosecManagement::new(Arc::clone(&state)),
+            )
+            .await
+            .unwrap();
+        let client = Connection::session().await.unwrap();
+        let proxy = zbus::Proxy::new(
+            &client,
+            server.unique_name().unwrap(),
+            path,
+            "org.rosec.Daemon",
+        )
+        .await
+        .unwrap();
+
+        for strict in [false, true] {
+            if strict {
+                let mut config = state.live_config();
+                config.service.pam_enrolled_only = true;
+                state.update_live_config(config);
+            }
+            for id in ["keyring", "native", "remote", "enrolled"] {
+                let provider = state.provider_by_id(id).unwrap();
+                controls[id].locked.store(true, Ordering::SeqCst);
+                *controls[id].interactive_local_result.lock().unwrap() = Some(Ok(()));
+                let (read, mut write) = std::io::pipe().unwrap();
+                write.write_all(b"entered").unwrap();
+                drop(write);
+                let fd = zbus::OwnedFd::from(std::os::fd::OwnedFd::from(read));
+                let unlocked: bool = proxy.call("UnlockLocalFromPipe", &(id, fd)).await.unwrap();
+                let expected = id == "enrolled" || (!strict && id != "remote");
+                assert_eq!(unlocked, expected, "{id}, enrolled_only={strict}");
+                assert_eq!(!provider.status().await.unwrap().locked, expected);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn pam_restore_publishes_only_the_unlocked_provider_without_waiting_for_global_refresh() {
         let provider: Arc<dyn Provider> = Arc::new(MockProvider {
             caps: &[Capability::LoginPassword],

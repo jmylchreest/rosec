@@ -63,6 +63,7 @@ __rosec_config_keys() {
 # gendoc keys
     local -a keys=(
         'service.refresh_interval_secs:Vault re-sync interval in seconds (minimum effective interval is 5 seconds)'
+        'service.pam_enrolled_only:Restrict PAM auto-unlock to providers with an explicit login-password enrollment'
         'service.dedup_strategy:Deduplication strategy\: newest | priority'
         'service.dedup_time_fallback:Tie-break field when strategy=newest\: created | none'
         'autolock.on_logout:Lock vault when the session ends (true | false)'

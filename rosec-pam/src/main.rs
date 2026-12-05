@@ -463,28 +463,20 @@ async fn unlock_vaults_async(password: &[u8]) -> Result<()> {
 
     debug_log(&format!("unlocking {} providers in parallel", locked.len()));
 
-    // Spawn all unlock attempts concurrently.  Each gets its own pipe
-    // and D-Bus call — the daemon handles them in parallel.
-    let mut handles = Vec::with_capacity(locked.len());
-    for (id, name, kind, ..) in &locked {
-        if kind != "local" {
-            match has_login_password(&proxy, id).await {
-                Ok(true) => {}
-                Ok(false) => continue,
-                Err(error) => {
-                    debug_log(&format!(
-                        "local unlock status unavailable for {id}: {error:#}"
-                    ));
-                    continue;
-                }
-            }
+    // The verified daemon chooses the local unlock method and enforces its live policy.
+    // Bound concurrent calls so a large provider list cannot exhaust its pipe permits.
+    let mut handles = tokio::task::JoinSet::new();
+    let mut any_unlocked = false;
+    for (id, name, ..) in &locked {
+        if handles.len() >= 8 {
+            any_unlocked |= matches!(handles.join_next().await, Some(Ok(true)));
         }
         let pipe_fd = make_password_pipe(password).context("create password pipe")?;
 
         let proxy = proxy.clone();
         let id = id.clone();
         let name = name.clone();
-        handles.push(tokio::spawn(async move {
+        handles.spawn(async move {
             debug_log(&format!("attempting to unlock provider {name} ({id})"));
             let result: Result<bool, zbus::Error> = proxy
                 .call("UnlockLocalFromPipe", &(id.as_str(), pipe_fd))
@@ -503,14 +495,11 @@ async fn unlock_vaults_async(password: &[u8]) -> Result<()> {
                     false
                 }
             }
-        }));
+        });
     }
 
-    let mut any_unlocked = false;
-    for handle in handles {
-        if let Ok(true) = handle.await {
-            any_unlocked = true;
-        }
+    while let Some(result) = handles.join_next().await {
+        any_unlocked |= matches!(result, Ok(true));
     }
 
     if any_unlocked {
