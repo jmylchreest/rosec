@@ -1,0 +1,12 @@
+sites:
+  - id: rosec
+    title: rosec
+    theme: rosec
+    base_url: http://127.0.0.1:4292
+    search: lexical
+    documentation:
+      directory: manual
+      git:
+        tag_prefix: v
+        branches:
+          - {name: dev, ref: main}
