@@ -260,7 +260,9 @@ install: build-wasm
   stage=$(mktemp -d)
   trap 'rm -rf -- "$stage"' EXIT
   provider_dir=$(bash contrib/stage-source-providers.sh "$stage" /usr/local/lib/rosec/providers {{ _wasm_crates }})
-  ROSEC_PACKAGED_PROVIDERS="$stage/manifest.json" just build-release json-render-diagnostics > "$stage/artifacts.jsonl"
+  # A build in the shared Cargo target can replace executables after Cargo reports them.
+  CARGO_TARGET_DIR="$stage/native-target" ROSEC_PACKAGED_PROVIDERS="$stage/manifest.json" \
+    just build-release json-render-diagnostics > "$stage/artifacts.jsonl"
   python3 contrib/stage-source-binaries.py "$stage/bin" {{ _native_bins }} < "$stage/artifacts.jsonl"
   sudo make -C contrib/pam install-cli CLI_BUILD_DIR="$stage/bin" CLI_BUNDLE_DIR="$stage/providers" CLI_PROVIDER_DIR="$provider_dir"
   echo "Installed the native binaries, verified providers and system-bus identity verifier."

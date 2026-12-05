@@ -15,6 +15,8 @@ cp -r "$repo/contrib/pam" contrib/
 cp "$repo"/contrib/{stage-source-providers.sh,stage-source-binaries.py,cargo-target-dir.sh,packaged-providers.py} contrib/
 printf '#!/bin/sh\nexec "$@"\n' > tools/sudo
 chmod +x tools/sudo
+export ROSEC_TEST_REAL_CARGO=$(command -v cargo)
+export ROSEC_TEST_SHARED_TARGET="$CARGO_TARGET_DIR"
 export PATH="$fixture/tools:$PATH"
 
 package() {
@@ -38,16 +40,30 @@ for crate in "${crates[@]}"; do
     cargo generate-lockfile --manifest-path "$crate/Cargo.toml"
 done
 
+# Rebuild the shared executable after Cargo has reported the paired executable
+# and before the install recipe can stage it.
+cat > tools/cargo <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+"$ROSEC_TEST_REAL_CARGO" "$@"
+if [[ -n ${ROSEC_PACKAGED_PROVIDERS:-} && $1 == build ]]; then
+    env -u ROSEC_PACKAGED_PROVIDERS CARGO_TARGET_DIR="$ROSEC_TEST_SHARED_TARGET" \
+        "$ROSEC_TEST_REAL_CARGO" "$@" >/dev/null
+fi
+EOF
+chmod +x tools/cargo
+
 unset CARGO_BUILD_TARGET
 just install
-just build-release
 [[ $("$CARGO_TARGET_DIR/release/rosecd") == false ]]
-# Leave the unpaired executables in release/ and build fresh paired ones under the triple.
+[[ $("$DESTDIR/usr/local/bin/rosecd") == true ]]
+
+# Exercise Cargo's target-triple output layout with the same interleaved build.
 CARGO_BUILD_TARGET=$(rustc -vV | sed -n 's/^host: //p')
 export CARGO_BUILD_TARGET
 just install-bin
-for name in rosec rosecd rosec-prompt rosec-pam-unlock; do
-    cmp "$CARGO_TARGET_DIR/$CARGO_BUILD_TARGET/release/$name" "$DESTDIR/usr/local/bin/$name"
+for name in rosec rosecd rosec-pam-unlock rosec-prompt; do
+    [[ $("$CARGO_TARGET_DIR/$CARGO_BUILD_TARGET/release/$name") == false ]]
     [[ $("$DESTDIR/usr/local/bin/$name") == true ]]
 done
 for crate in "${crates[@]}"; do
