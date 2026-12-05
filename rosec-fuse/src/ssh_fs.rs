@@ -517,3 +517,65 @@ pub fn mount(mountpoint: &Path, agent_sock: PathBuf) -> anyhow::Result<MountHand
         agent_sock,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rosec_ssh_agent::keystore::build_entry;
+    use ssh_key::{PrivateKey, private::Ed25519Keypair};
+
+    #[test]
+    fn snapshot_exports_public_keys_config_and_allowed_signers() {
+        let key = PrivateKey::from(Ed25519Keypair::from_seed(&[42; 32]));
+        let entry = build_entry(
+            key,
+            "item-id".into(),
+            "fixture".into(),
+            "provider".into(),
+            vec!["example.test".into()],
+            vec!["fixture@example.test".into()],
+            Some("fixture-user".into()),
+            false,
+            None,
+        )
+        .unwrap();
+        let socket = Path::new("/run/user/1000/rosec/agent.sock");
+        let by_name = Path::new("/run/user/1000/rosec/ssh/keys/by-name");
+        let snapshot = Snapshot::build(&[&entry], socket, by_name);
+        for dir in [INO_BY_NAME, INO_BY_FINGERPRINT, INO_BY_HOST] {
+            let children = &snapshot.dir_children[&dir];
+            assert_eq!(children.len(), 1);
+            assert!(!children[0].2);
+            assert_eq!(
+                snapshot.files[&children[0].1].content,
+                entry.public_key_openssh.as_bytes()
+            );
+        }
+        let config_entries = &snapshot.dir_children[&INO_CONFIG_D];
+        assert_eq!(config_entries.len(), 1);
+        let config = std::str::from_utf8(&snapshot.files[&config_entries[0].1].content).unwrap();
+        assert!(config.contains("Host example.test"));
+        assert!(config.contains("User fixture-user"));
+        assert!(config.contains(&format!("IdentityAgent \"{}\"", socket.display())));
+        assert!(config.contains(&format!(
+            "IdentityFile \"{}/fixture.pub\"",
+            by_name.display()
+        )));
+        assert!(config.contains("IdentitiesOnly yes"));
+        assert_eq!(
+            snapshot.files[&INO_ALLOWED_SIGNERS].content,
+            format!(
+                "fixture@example.test namespaces=\"git\" {}\n",
+                entry.public_key_openssh
+            )
+            .as_bytes()
+        );
+
+        let cleared = Snapshot::build(&[], socket, by_name);
+        for dir in [INO_BY_NAME, INO_BY_FINGERPRINT, INO_BY_HOST, INO_CONFIG_D] {
+            assert!(cleared.dir_children[&dir].is_empty());
+        }
+        let allowed = std::str::from_utf8(&cleared.files[&INO_ALLOWED_SIGNERS].content).unwrap();
+        assert!(allowed.lines().all(|line| line.starts_with('#')));
+    }
+}

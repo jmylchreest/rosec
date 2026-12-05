@@ -4699,6 +4699,7 @@ dependencies = [
  "libc",
  "rosec-core",
  "rosec-ssh-agent",
+ "ssh-key",
  "tracing",
  "zeroize",
 ]
@@ -4793,6 +4794,7 @@ dependencies = [
  "signature 2.2.0",
  "ssh-agent-lib",
  "ssh-key",
+ "tempfile",
  "tokio",
  "tracing",
  "zeroize",

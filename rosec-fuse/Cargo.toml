@@ -21,3 +21,4 @@ fuser = { workspace = true }
 # SSH key parsing (public key serialisation)
 
 [dev-dependencies]
+ssh-key = { workspace = true }
