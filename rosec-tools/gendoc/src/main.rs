@@ -230,18 +230,24 @@ mod tests {
         let policy = plugin.join("new.wasm.policy.toml");
         fs::write(&policy, "name='New provider'\nkind='new'")?;
         fs::write(plugin.join("capabilities.json"), r#"["sync"]"#)?;
-        let mut pages = Pages::new();
-        let mut files = BTreeMap::new();
-        for path in ["contrib", "rosec/src/enable/templates"] {
-            shipped_files(root, &root.join(path), &mut files)?;
+        fs::create_dir_all(root.join("rosec-wasm/src"))?;
+        for path in [
+            "rosec-core/src/config.rs",
+            "rosec-wasm/src/protocol.rs",
+            "rosec-wasm/src/policy.rs",
+        ] {
+            fs::write(root.join(path), "")?;
         }
-        let mut inventory = page("Shipped service and device files");
-        inventory.push_str("| Source file | Purpose |\n| --- | --- |\n");
-        for (path, description) in files {
-            inventory.push_str(&format!("| `{path}` | {} |\n", prose(&description)));
-        }
-        pages.insert("shipped-files.md".into(), inventory);
-        providers::generate(root, &mut pages, false)?;
+        fs::create_dir(root.join("contrib"))?;
+        fs::create_dir_all(root.join("rosec/src/enable/templates"))?;
+        fs::write(root.join("contrib/test.rules"), "# Device rule")?;
+        fs::write(
+            root.join("rosec/src/enable/templates/test.service"),
+            "[Unit]\nDescription=Test service",
+        )?;
+        let pages = generate(root, false)?;
+        assert!(pages["shipped-files.md"].contains("contrib/test.rules"));
+        assert!(pages["shipped-files.md"].contains("Test service"));
         let out = root.join("docs");
         sync(&out, &pages, false)?;
         sync(&out, &pages, true)?;
@@ -249,17 +255,7 @@ mod tests {
             &policy,
             "name='New provider'\nkind='new'\n[options]\nrequired=['client_id']",
         )?;
-        let mut files = BTreeMap::new();
-        for path in ["contrib", "rosec/src/enable/templates"] {
-            shipped_files(root, &root.join(path), &mut files)?;
-        }
-        let mut inventory = page("Shipped service and device files");
-        inventory.push_str("| Source file | Purpose |\n| --- | --- |\n");
-        for (path, description) in files {
-            inventory.push_str(&format!("| `{path}` | {} |\n", prose(&description)));
-        }
-        pages.insert("shipped-files.md".into(), inventory);
-        providers::generate(root, &mut pages, false)?;
+        let mut pages = generate(root, false)?;
         assert!(pages["provider-new.md"].contains("client_id"));
         assert!(sync(&out, &pages, true).is_err());
         sync(&out, &pages, false)?;
