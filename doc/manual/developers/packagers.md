@@ -58,7 +58,7 @@ The manifest describes the final bytes after any packaging transformations. A pr
 
 **Shipping independently updated provider packages.** A distributor-managed Minisign key lets you sign each provider release separately. The `rosec-package-wasm` tool generates keys and signs and verifies bundles. The private key stays in the signing environment. The public key goes in a config fragment that the user explicitly includes under `[[service.wasm_trusted_key]]`, optionally scoped to the provider kinds it signs. [Signing commands and trust configuration](../wasm-provider-guide/signing/)
 
-Provider licenses can differ from the host's. For Proton Pass, the release workflow uses `contrib/package-protonpass.py` to prepare notices and corresponding source for binary distribution and checks that the source rebuilds offline. [Release workflow](https://github.com/jmylchreest/rosec/blob/main/.github/workflows/release.yml)
+Every provider bundle includes a `SOURCE.txt` naming the shared source archive published in the same release. CI builds the modules it signs directly from that archive with an empty Cargo home and network access disabled in Cargo. The host and providers retain their own licences. Proton Pass packages additionally ship the GPL text, upstream provenance, and dependency notices. [Build from a release snapshot](../../installation/from-source/#build-from-a-release-snapshot)
 
 ## Source install build order
 
