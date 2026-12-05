@@ -10,8 +10,9 @@ use crate::output::{emit_empty_and_exit, emit_secret_json};
 use crate::request::{FieldKind, PromptRequest, SelectRequest};
 
 /// Numbered-menu fallback for selection prompts when no display server is
-/// reachable. Prints the options, reads a 1-based index, and emits
-/// `{"selected": "<id>"}`. Empty input or `q` cancels (exit 1).
+/// reachable. Prints the options, reads a 1-based index, and returns the
+/// selected opaque handle over the private response socket. Empty input or
+/// `q` cancels (exit 1).
 fn run_select(request: &PromptRequest, select: &SelectRequest) -> Result<()> {
     use std::collections::HashMap;
 
@@ -76,23 +77,18 @@ fn run_select(request: &PromptRequest, select: &SelectRequest) -> Result<()> {
 /// Collect credentials from a TTY using rpassword (hidden) or plain readline (text).
 ///
 /// In confirm mode (zero fields), prints the title/message and asks for y/N
-/// confirmation.  Exit 0 = confirmed, exit 1 = cancelled.
+/// confirmation. Exit 0 = confirmed, exit 1 = cancelled.
 ///
-/// In TOTP display mode, prints the code and expiry to stderr, emits `{}`
-/// to stdout, and exits immediately (no clipboard in TTY mode).
+/// TOTP display mode is graphical-only; codes are never printed to a terminal.
 pub(crate) fn run(request: PromptRequest) -> Result<()> {
     if request.qr_scan {
         eprintln!("QR scanning requires a display server");
         std::process::exit(1);
     }
 
-    if let Some(totp) = &request.totp_display {
-        if !request.title.is_empty() {
-            eprintln!("{}", request.title);
-        }
-        eprintln!("{}", totp.code);
-        eprintln!("Expires in {}s", totp.remaining);
-        emit_empty_and_exit();
+    if request.totp_display.is_some() {
+        eprintln!("TOTP codes are not displayed in a terminal");
+        std::process::exit(2);
     }
 
     if let Some(select) = &request.select {

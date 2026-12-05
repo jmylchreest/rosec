@@ -1,8 +1,10 @@
 //! TOTP code display window.
 
 use std::time::Duration;
+use zeroize::Zeroize as _;
 
 use anyhow::Result;
+use zeroize::Zeroizing;
 
 use crate::helpers::{button_style, font_from_string, parse_color, pin_box_row};
 use crate::output::emit_empty_and_exit;
@@ -16,10 +18,9 @@ pub(super) enum TotpMessage {
     KeyPressed(iced::keyboard::Key),
 }
 
-#[derive(Debug)]
 pub(super) struct TotpApp {
     title: String,
-    code: String,
+    code: Zeroizing<String>,
     remaining: u32,
     /// When `Some`, this is a confirm dialog (Save/Cancel) instead of copy/close.
     /// The string is the confirm button label.
@@ -53,8 +54,14 @@ pub(super) fn run(request: PromptRequest) -> Result<()> {
     // iced 0.14: boot fn is the first arg to `application()`; title moved to
     // `.title()`; `.run_with()` → `.run()`. The TOTP code is copied only on an
     // explicit Copy-button press — never automatically at open.
+    let request = std::sync::Mutex::new(Some(request));
     application(
         move || {
+            let request = request
+                .lock()
+                .expect("prompt request lock")
+                .take()
+                .expect("prompt request available");
             let state = TotpApp::from_request(&request);
             (state, iced::Task::none())
         },
@@ -234,11 +241,11 @@ fn update(state: &mut TotpApp, message: TotpMessage) -> iced::Task<TotpMessage> 
                 if let Some(ref params) = state.totp_params {
                     let now = std::time::SystemTime::now();
                     if let Ok(code) = rosec_core::totp::generate_code(params, now) {
-                        state.code = code.to_string();
+                        state.code = code;
                     }
                     state.remaining = rosec_core::totp::time_remaining_at(params, now) as u32;
                 } else {
-                    std::process::exit(0);
+                    exit_and_clear(state, 0);
                 }
             }
             iced::Task::none()
@@ -250,20 +257,28 @@ fn update(state: &mut TotpApp, message: TotpMessage) -> iced::Task<TotpMessage> 
             // and leaves the clipboard empty. 400 ms is imperceptible for a
             // click-to-close action but reliably wins the race.
             std::thread::sleep(std::time::Duration::from_millis(400));
+            state.code.zeroize();
+            state.totp_params.take();
             emit_empty_and_exit();
         }
         TotpMessage::AutoDismiss => {
-            std::process::exit(0);
+            exit_and_clear(state, 0);
         }
         TotpMessage::KeyPressed(key) => {
             use iced::keyboard::Key;
             use iced::keyboard::key::Named;
             match key {
-                Key::Named(Named::Escape) => std::process::exit(1),
+                Key::Named(Named::Escape) => exit_and_clear(state, 1),
                 _ => iced::Task::none(),
             }
         }
     }
+}
+
+fn exit_and_clear(state: &mut TotpApp, status: i32) -> ! {
+    state.code.zeroize();
+    state.totp_params.take();
+    std::process::exit(status);
 }
 
 fn subscription(state: &TotpApp) -> iced::Subscription<TotpMessage> {

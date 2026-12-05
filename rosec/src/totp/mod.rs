@@ -65,6 +65,8 @@ pub(super) fn resolve_prompt_binary_cli() -> String {
 
 /// Collect a TOTP seed via the prompter (hidden input).
 pub(super) fn collect_totp_seed_prompt() -> Result<zeroize::Zeroizing<String>> {
+    use std::os::fd::AsRawFd as _;
+
     let prompt_bin = resolve_prompt_binary_cli();
     let display = has_display();
 
@@ -81,7 +83,9 @@ pub(super) fn collect_totp_seed_prompt() -> Result<zeroize::Zeroizing<String>> {
     });
 
     if display {
+        let (response_reader, child_response) = rosec_core::prompt::response_socket_pair()?;
         let mut cmd = std::process::Command::new(&prompt_bin);
+        rosec_core::prompt::attach_response_fd(&mut cmd, child_response.as_raw_fd());
         cmd.stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::inherit());
@@ -89,24 +93,32 @@ pub(super) fn collect_totp_seed_prompt() -> Result<zeroize::Zeroizing<String>> {
         let mut child = cmd
             .spawn()
             .map_err(|e| anyhow::anyhow!("failed to launch rosec-prompt: {e}"))?;
+        drop(child_response);
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("prompt stdout pipe is unavailable"))?;
+        let readers = rosec_core::prompt::read_response_channels(
+            response_reader,
+            stdout,
+            std::time::Instant::now() + rosec_core::prompt::PROMPT_RESPONSE_TIMEOUT,
+        );
 
         if let Some(mut stdin) = child.stdin.take() {
             use std::io::Write;
             let _ = stdin.write_all(json.to_string().as_bytes());
         }
 
-        let output = child.wait_with_output()?;
-        if !output.status.success() {
+        if !child.wait()?.success() {
             bail!("cancelled");
         }
-        let mut response: HashMap<String, String> = serde_json::from_slice(&output.stdout)?;
-        let seed = response
+        let response_bytes = readers.read()?;
+        let mut result: HashMap<String, zeroize::Zeroizing<String>> =
+            serde_json::from_slice(&response_bytes)?;
+        let seed = result
             .remove("seed")
             .ok_or_else(|| anyhow::anyhow!("no seed in response"))?;
-        for v in response.values_mut() {
-            zeroize::Zeroize::zeroize(v);
-        }
-        Ok(zeroize::Zeroizing::new(seed))
+        Ok(seed)
     } else {
         // TTY fallback: use rpassword for hidden input.
         eprint!("TOTP seed or otpauth:// URI: ");
@@ -117,6 +129,8 @@ pub(super) fn collect_totp_seed_prompt() -> Result<zeroize::Zeroizing<String>> {
 
 /// Collect a TOTP seed via QR scanner overlay.
 pub(super) fn collect_totp_seed_qr() -> Result<zeroize::Zeroizing<String>> {
+    use std::os::fd::AsRawFd as _;
+
     let prompt_bin = resolve_prompt_binary_cli();
 
     if !has_display() {
@@ -128,7 +142,9 @@ pub(super) fn collect_totp_seed_qr() -> Result<zeroize::Zeroizing<String>> {
         "qr_scan": true,
     });
 
+    let (response_reader, child_response) = rosec_core::prompt::response_socket_pair()?;
     let mut cmd = std::process::Command::new(&prompt_bin);
+    rosec_core::prompt::attach_response_fd(&mut cmd, child_response.as_raw_fd());
     cmd.stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::inherit());
@@ -136,22 +152,30 @@ pub(super) fn collect_totp_seed_qr() -> Result<zeroize::Zeroizing<String>> {
     let mut child = cmd
         .spawn()
         .map_err(|e| anyhow::anyhow!("failed to launch rosec-prompt: {e}"))?;
+    drop(child_response);
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("prompt stdout pipe is unavailable"))?;
+    let readers = rosec_core::prompt::read_response_channels(
+        response_reader,
+        stdout,
+        std::time::Instant::now() + rosec_core::prompt::PROMPT_RESPONSE_TIMEOUT,
+    );
 
     if let Some(mut stdin) = child.stdin.take() {
         use std::io::Write;
         let _ = stdin.write_all(json.to_string().as_bytes());
     }
 
-    let output = child.wait_with_output()?;
-    if !output.status.success() {
+    if !child.wait()?.success() {
         bail!("QR scan cancelled");
     }
-    let mut response: HashMap<String, String> = serde_json::from_slice(&output.stdout)?;
-    let uri = response
+    let response_bytes = readers.read()?;
+    let mut result: HashMap<String, zeroize::Zeroizing<String>> =
+        serde_json::from_slice(&response_bytes)?;
+    let uri = result
         .remove("otpauth_uri")
         .ok_or_else(|| anyhow::anyhow!("no otpauth URI from QR scanner"))?;
-    for v in response.values_mut() {
-        zeroize::Zeroize::zeroize(v);
-    }
-    Ok(zeroize::Zeroizing::new(uri))
+    Ok(uri)
 }

@@ -176,6 +176,14 @@ Controls the unlock prompt shown when a secret is requested and the vault is loc
 When `backend` is a binary path, rosec spawns it as a subprocess, passes the
 prompt request via stdin as JSON, and reads the response from stdout.
 
+Current built-in callers request a private Unix socket on file descriptor 3.
+They also pipe stdout so older caller and prompt versions can exchange a
+response during a rolling upgrade. The caller prefers a socket response and
+falls back to the stdout pipe when the other binary does not support the
+private descriptor. A prompt only uses stdout when no private transport was
+requested and stdout is a pipe; it refuses to write prompt responses to a
+terminal. The binaries do not need to be upgraded together.
+
 Template placeholders in `args`:
 
 | Placeholder | Value |

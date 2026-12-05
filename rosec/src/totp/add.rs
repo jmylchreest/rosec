@@ -49,30 +49,50 @@ pub async fn run(args: TotpAddArgs) -> Result<()> {
 
     // Show the test code and ask for confirmation via the prompter.
     let now = std::time::SystemTime::now();
-    let test_code = rosec_core::totp::generate_code(&params, now)
-        .map_err(|e| anyhow::anyhow!("TOTP generation failed: {e}"))?;
+    let test_code = zeroize::Zeroizing::new(
+        rosec_core::totp::generate_code(&params, now)
+            .map_err(|e| anyhow::anyhow!("TOTP generation failed: {e}"))?,
+    );
     let remaining = rosec_core::totp::time_remaining_at(&params, now);
     if has_display() {
+        use std::os::fd::AsRawFd as _;
+
         let prompt_bin = resolve_prompt_binary_cli();
-        let json = serde_json::json!({
-            "title": "Confirm TOTP",
-            "totp_display": {
-                "code": &*test_code,
-                "remaining": remaining,
-                "period": params.period,
-                "confirm": "Save",
+        #[derive(serde::Serialize)]
+        struct TotpDisplay<'a> {
+            code: &'a str,
+            remaining: u64,
+            period: u64,
+            confirm: &'a str,
+        }
+        #[derive(serde::Serialize)]
+        struct TotpRequest<'a> {
+            title: &'a str,
+            totp_display: TotpDisplay<'a>,
+        }
+        let request = TotpRequest {
+            title: "Confirm TOTP",
+            totp_display: TotpDisplay {
+                code: &test_code,
+                remaining,
+                period: params.period,
+                confirm: "Save",
             },
-        });
+        };
+        let json = zeroize::Zeroizing::new(serde_json::to_string(&request)?);
+        let (_response_reader, child_response) = rosec_core::prompt::response_socket_pair()?;
         let mut cmd = std::process::Command::new(&prompt_bin);
+        rosec_core::prompt::attach_response_fd(&mut cmd, child_response.as_raw_fd());
         cmd.stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::inherit());
         let mut child = cmd
             .spawn()
             .map_err(|e| anyhow::anyhow!("failed to launch rosec-prompt: {e}"))?;
+        drop(child_response);
         if let Some(mut stdin) = child.stdin.take() {
             use std::io::Write;
-            let _ = stdin.write_all(json.to_string().as_bytes());
+            let _ = stdin.write_all(json.as_bytes());
         }
         let status = child.wait()?;
         if !status.success() {
@@ -121,6 +141,10 @@ pub async fn run(args: TotpAddArgs) -> Result<()> {
             .await?;
         let display_id = path.rsplit('/').next().unwrap_or(&path);
         eprintln!("TOTP seed saved for item {display_id}");
+    }
+    use zeroize::Zeroize as _;
+    for value in secrets.values_mut() {
+        value.zeroize();
     }
     Ok(())
 }
