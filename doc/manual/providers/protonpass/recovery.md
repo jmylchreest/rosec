@@ -13,6 +13,12 @@ maximum age runs from the last successful sync or online unlock, including
 while the daemon is running. Failed attempts do not extend it. With offline
 caching disabled, a failed fetch locks the provider.
 
+A malformed response, a gateway denial, or an unrecognized client error locks
+the current session. Retry online when the service is reachable. The encrypted
+snapshot and Linux login enrollment remain available. A recognized Proton
+credential or vault permission rejection suspends offline access and requires
+online recovery as described below.
+
 ## Unlock the offline cache at Linux login
 
 With offline caching enabled, run:
