@@ -2,7 +2,7 @@ sites:
   - id: rosec
     title: rosec
     theme: rosec
-    base_url: http://127.0.0.1:4292
+    base_url: "{env:ROSEC_DOCS_BASE_URL:-http://127.0.0.1:4292}"
     search: lexical
     documentation:
       directory: manual

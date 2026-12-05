@@ -46,7 +46,7 @@ just install        # builds + installs to ~/.local/bin and ~/.local/share/rosec
 
 (`just build-release` and `just build-wasm` are available individually.)
 
-The optional [FIDO2 passkey](https://jmylchreest.github.io/rosec/fido2-passkeys) broker (`rosec-uhid`) is a privileged system service and is not covered by `just install`. Install it from `contrib/uhid/` following the [installation guide](https://jmylchreest.github.io/rosec/installation#fido2).
+The optional [FIDO2 passkey](https://jmylchreest.github.io/rosec/fido2-passkeys) broker (`rosec-uhid`) is a privileged system service and is not covered by `just install`. Install it from `contrib/uhid/` following the [installation guide](https://jmylchreest.github.io/rosec/docs/branches/dev/installation/passkeys/).
 
 ### Enable
 
@@ -140,17 +140,11 @@ The host is [MIT](LICENSE). The Proton Pass WASM provider is [GPL-3.0-or-later](
 
 ### Regenerating the manual reference
 
-The workspace includes `rosec-gendoc`. From the repository root, run:
+Run `./doc/preview.sh` with Colophon v0.0.37 on your PATH to preview the manual locally. GitHub Pages builds the same site with `doc/build.sh` after documentation inputs change on main. The authored guides live in `doc/manual/` and the theme in `doc/themes/rosec/`.
+
+The build generates reference pages from the shared CLI definitions, configuration and protocol types, bundled provider declarations and shipped service files. It stages these pages alongside the guides in a temporary Git edition so each build describes its own checkout. To inspect the generated Markdown separately:
 
 ```sh
-cargo run --locked -p rosec-gendoc -- --out docs/docs/generated
-cargo run --locked -p rosec-gendoc -- --out docs/docs/generated --check
+cargo run --locked -p rosec-gendoc -- --pretty-links --out target/manual-reference
+cargo run --locked -p rosec-gendoc -- --pretty-links --out target/manual-reference --check
 ```
-
-The first command writes Markdown. The second checks for missing, outdated or obsolete pages without writing. The documentation site's `npm start` and `npm run build` run generation automatically. Generated files are build artifacts. Keep setup instructions and worked examples in authored pages alongside them.
-
-Change command names and help in `rosec-cli-spec`, configuration and protocol declarations in their Rust modules, and plugin options in each provider's policy sidecar. Each bundled WASM provider reads its own `capabilities.json` into its runtime response. The generator discovers the same file alongside the policy and builds a page and comparison entry for that provider. Local vault capabilities come from its Rust implementation. The scoped-cache list is included separately when a provider supplies it.
-
-For a Colophon build, run the generator from the Rosec revision being documented and use `--pretty-links --out manual/generated`. This emits documentation frontmatter and edition-relative directory links. For Colophon's Git-backed editions, generated files must be present in the Git tree it reads. Generating files only in the working directory does not add them to an existing release tag.
-
-Run `./doc/preview.sh` to render the complete development manual with Rosec’s Colophon theme. The script uses the checked-in `doc/colophon.yaml`, `doc/manual/` and `doc/themes/rosec/`, combines the authored guides and generated reference in a disposable dev edition and prints a local server command. Open `/docs/branches/dev/` on that server. The production Pages workflow still deploys Docusaurus.
