@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Run as root (or namespace root with a second mapped UID). Arguments are
-# the host binary directory, repository root, verifier prefix, and staged provider directory.
-# Build the host with the packaged-provider manifest generated for /opt/rosec/lib/rosec/providers.
+# the host binary directory, repository root, verifier prefix, staged provider
+# directory, and the install directory recorded in the host’s provider manifest.
 set -euo pipefail
 if [[ ${1:-} != --inside ]]; then
     binaries=$(realpath "${1:?directory containing rosecd, rosec and rosec-pam-unlock}")
@@ -17,6 +17,7 @@ if [[ ${1:-} != --inside ]]; then
     done
     ln -st "$libdir" -- "${libraries[@]}"
     bundles=$(realpath "${4:?staged providers used to build the host}")
+    provider_dir=${5:?provider install directory recorded in the host manifest}
     # Expose read-only system tools and test inputs. The fixture gets its own
     # root, passwd database, /run, PAM configuration, buses and process tree.
     bwrap --die-with-parent --unshare-pid --unshare-net --unshare-ipc \
@@ -32,7 +33,7 @@ if [[ ${1:-} != --inside ]]; then
         --ro-bind "$binaries/rosecd" /build/rosecd --ro-bind "$binaries/rosec" /build/rosec \
         --ro-bind "$binaries/rosec-prompt" /build/rosec-prompt \
         --ro-bind "$binaries/rosec-pam-unlock" /build/rosec-pam-unlock \
-        --chdir /tmp bash /src/test.sh --inside "${3:-/usr}"
+        --chdir /tmp bash /src/test.sh --inside "${3:-/usr}" "$provider_dir"
     exit
 fi
 
@@ -46,7 +47,7 @@ install -d /etc/pam.d /run/dbus /opt/rosec/{bin,lib/rosec}
 install -d -m700 -o1000 -g1000 /run/user/1000 /home/pamtest
 cp -r /src/pam /tmp/pam
 make -C /tmp/pam PREFIX=/opt/rosec CLI_BINDIR=/opt/rosec/bin CLI_BUILD_DIR=/build \
-    CLI_BUNDLE_DIR=/src/providers CLI_PROVIDER_DIR=/opt/rosec/lib/rosec/providers \
+    CLI_BUNDLE_DIR=/src/providers CLI_PROVIDER_DIR="$3" \
     CLI_STATE_DIR=/opt/rosec/var/lib/source-install install-cli
 helper=/opt/rosec/bin/rosec-pam-unlock
 make -B -C /tmp/pam ROSEC_PAM_UNLOCK_PATH="$helper" pam_rosec.so pam_mock_auth.so rosec-verify-login
