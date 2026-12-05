@@ -117,6 +117,17 @@ change the provider ABI or make the KeePassXC guest depend on the host crate.
 | Decoder and limits | Existing framing and error handling belongs to ssh-agent-lib | Unit tests for split and consecutive frames, malformed and truncated requests, bounds, timeouts and client isolation. Fuzz the replacement parser. |
 | Packaging | Current Rust workspace and release jobs | Rust MSRV, dependency and audit checks, OpenSSH interoperability, and Linux release matrix |
 
+The `ssh_agent` fuzz target exercises the production frame length check and
+request decoder. Its seed corpus includes identity listing, signing and
+remove-all requests. Run it with nightly Rust and cargo-fuzz:
+
+```sh
+cargo +nightly fuzz run ssh_agent --no-default-features --features ssh-agent -- -max_total_time=60 -print_final_stats=1
+```
+
+The security fuzzing workflow runs this target alongside the WASM policy target
+for tagged releases. Client isolation is tested separately at the socket boundary.
+
 Key files for the implementation are the protocol module under
 `rosec-ssh-agent/src/`, the current session and key store, the host manifest
 and lockfile, the CLI key generator, and the audit workflow. Keep tests at

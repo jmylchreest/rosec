@@ -331,3 +331,70 @@ async fn revocation_and_reload_during_confirmation_deny_signing() {
     release.notify_one();
     assert_eq!(sign.await.unwrap(), FAILURE);
 }
+
+#[tokio::test]
+async fn explicit_confirmation_denial_preserves_identity() {
+    let store = KeyStore::new();
+    let public = add_key(&store, Algorithm::Ed25519, true);
+    let prompted = Arc::new(Notify::new());
+    let confirm: ConfirmCallback = {
+        let prompted = Arc::clone(&prompted);
+        Arc::new(move |_, _| {
+            prompted.notify_one();
+            Box::pin(async { false })
+        })
+    };
+    let agent = Agent::start(&store, Some(confirm));
+    let mut socket = agent.connect().await;
+    let identities = request(&mut socket, LIST).await;
+    assert_ne!(identities, EMPTY_LIST);
+    assert_eq!(
+        request(&mut socket, &sign_request(&public, 0)).await,
+        FAILURE
+    );
+    timeout(LIMIT, prompted.notified()).await.unwrap();
+    assert_eq!(request(&mut socket, LIST).await, identities);
+}
+
+#[tokio::test]
+async fn stalled_and_malformed_clients_do_not_interrupt_healthy_client() {
+    let store = KeyStore::new();
+    let public = add_key(&store, Algorithm::Ed25519, false);
+    let agent = Agent::start(&store, None);
+
+    let mut stalled = agent.connect().await;
+    stalled.write_u32(2).await.unwrap();
+    stalled.write_all(LIST).await.unwrap(); // One byte is still outstanding.
+
+    let mut healthy = agent.connect().await;
+    let identities = request(&mut healthy, LIST).await;
+    assert_ne!(identities, EMPTY_LIST);
+
+    let mut malformed = agent.connect().await;
+    // An oversized length must close this connection without waiting for its body.
+    malformed.write_u32(u32::MAX).await.unwrap();
+    let mut byte = [0];
+    assert_eq!(
+        timeout(LIMIT, malformed.read(&mut byte))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+
+    assert_eq!(request(&mut healthy, LIST).await, identities);
+    let reply = request(&mut healthy, &sign_request(&public, 0)).await;
+    assert_eq!(reply[0], 14);
+    let signature = Signature::try_from(&reply[5..]).unwrap();
+    Verifier::verify(&public, DATA, &signature).unwrap();
+
+    // Finish the incomplete request to prove the server kept it isolated.
+    stalled.write_all(&[0]).await.unwrap();
+    assert_eq!(
+        timeout(LIMIT, stalled.read(&mut byte))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+}

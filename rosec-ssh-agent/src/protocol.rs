@@ -148,6 +148,25 @@ fn invalid_frame() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "invalid SSH agent frame")
 }
 
+fn frame_length(header: [u8; 4], max_frame: usize) -> io::Result<usize> {
+    let length = u32::from_be_bytes(header) as usize;
+    if length == 0 || length > max_frame {
+        return Err(invalid_frame());
+    }
+    Ok(length)
+}
+
+/// Exercise the incoming length check and request decoder without a socket.
+#[doc(hidden)]
+pub fn fuzz_request_frame(input: &[u8]) {
+    if let Some((header, body)) = input.split_first_chunk::<4>()
+        && let Ok(length) = frame_length(*header, Limits::default().max_frame.get())
+        && let Some(frame) = body.get(..length)
+    {
+        std::hint::black_box(decode(frame)).ok();
+    }
+}
+
 async fn serve_connection(
     mut stream: UnixStream,
     backend: &impl Backend,
@@ -158,13 +177,10 @@ async fn serve_connection(
         let frame = timeout(limits.io_timeout, async {
             let mut header = [0; 4];
             if stream.read(&mut header[..1]).await? == 0 {
-                return Ok(None);
+                return Ok::<_, io::Error>(None);
             }
             stream.read_exact(&mut header[1..]).await?;
-            let length = u32::from_be_bytes(header) as usize;
-            if length == 0 || length > limits.max_frame.get() {
-                return Err(invalid_frame());
-            }
+            let length = frame_length(header, limits.max_frame.get())?;
             let mut frame = Zeroizing::new(vec![0; length]);
             stream.read_exact(&mut frame).await?;
             Ok(Some(frame))
