@@ -81,17 +81,12 @@ No account credentials, personal vault contents, or live API responses are fixtu
 Distribution
 ============
 
-Release downloads pair rosec-provider-protonpass-VERSION.wasm.tar.gz with
-rosec-provider-protonpass-VERSION.source.tar.gz and checksums for both.
-The source archive contains the committed tree, lockfiles, build scripts,
-vendored dependencies and offline rebuild instructions. The binary archive
-includes the GPL text, provenance and dependency notices. Preserve those
-notices alongside the host's MIT licence.
+The release publishes rosec-VERSION-source.tar.gz alongside all provider
+binaries. The archive contains the committed tree, provider policies, lockfiles,
+vendored Cargo dependencies and offline build instructions. The release builds
+the production WASM from the extracted archive before signing it and the policy.
+The binary archive names the matching source archive in SOURCE.txt and includes
+the GPL text, upstream provenance and dependency notices.
 
-From a clean committed checkout:
-  python3 contrib/package-protonpass.py --version VERSION --output dist/protonpass
-
-The release workflow signs the production WASM and policy sidecar. Never
-ship the test-http feature. Source builds for rosec-git use --notices-only
-to collect dependency notices without producing a release source archive.
-The Rust compiler, WASI standard library and system tools are prerequisites.
+The source-built rosec-git package collects the same notices with
+contrib/protonpass-notices.py. Preserve them alongside the host's MIT licence.

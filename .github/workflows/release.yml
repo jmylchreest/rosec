@@ -282,10 +282,11 @@ jobs:
         with:
           targets: wasm32-wasip1
 
-      - name: Cache Cargo registry and build artifacts
+      - name: Cache Cargo registry for vendoring
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: wasm-providers
+          cache-targets: false
           workspaces: |
             .
             rosec-bitwarden-pm
@@ -294,73 +295,63 @@ jobs:
             rosec-keepassxc-file
             rosec-protonpass
 
-      - name: Build bitwarden-pm provider
-        working-directory: rosec-bitwarden-pm
-        run: cargo build --locked --target wasm32-wasip1 --release
-
-      - name: Build bitwarden-sm provider
-        working-directory: rosec-bitwarden-sm
-        run: cargo build --locked --target wasm32-wasip1 --release
-
-      - name: Build gnome-keyring provider
-        working-directory: rosec-gnome-keyring
-        run: cargo build --locked --target wasm32-wasip1 --release
-
-      - name: Build keepassxc-file provider
-        working-directory: rosec-keepassxc-file
-        run: cargo build --locked --target wasm32-wasip1 --release
-
-      - name: Build Proton Pass provider (production)
-        working-directory: rosec-protonpass
-        run: cargo build --locked --target wasm32-wasip1 --release
-
-      - name: Copy WASM providers + policies
-        run: |
-          mkdir -p dist/providers
-
-          # bitwarden-pm
-          cp rosec-bitwarden-pm/target/wasm32-wasip1/release/rosec_bitwarden_pm.wasm \
-             dist/providers/rosec_bitwarden_pm.wasm
-          cp rosec-bitwarden-pm/rosec_bitwarden_pm.wasm.policy.toml \
-             dist/providers/rosec_bitwarden_pm.wasm.policy.toml
-
-          # bitwarden-sm
-          cp rosec-bitwarden-sm/target/wasm32-wasip1/release/rosec_bitwarden_sm.wasm \
-             dist/providers/rosec_bitwarden_sm.wasm
-          cp rosec-bitwarden-sm/rosec_bitwarden_sm.wasm.policy.toml \
-             dist/providers/rosec_bitwarden_sm.wasm.policy.toml
-
-          # gnome-keyring
-          cp rosec-gnome-keyring/target/wasm32-wasip1/release/rosec_gnome_keyring.wasm \
-             dist/providers/rosec_gnome_keyring.wasm
-          cp rosec-gnome-keyring/rosec_gnome_keyring.wasm.policy.toml \
-             dist/providers/rosec_gnome_keyring.wasm.policy.toml
-
-          # keepassxc-file
-          cp rosec-keepassxc-file/target/wasm32-wasip1/release/rosec_keepassxc_file.wasm \
-             dist/providers/rosec_keepassxc_file.wasm
-          cp rosec-keepassxc-file/rosec_keepassxc_file.wasm.policy.toml \
-             dist/providers/rosec_keepassxc_file.wasm.policy.toml
-
-          # Proton Pass is GPL-3.0-or-later and distributed with source/notices.
-          cp rosec-protonpass/target/wasm32-wasip1/release/rosec_protonpass.wasm dist/providers/
-          cp rosec-protonpass/rosec_protonpass.wasm.policy.toml dist/providers/
-
-      - name: Prepare Proton corresponding source and notices
-        run: |
-          cargo fetch --locked --manifest-path rosec-protonpass/Cargo.toml
-          python3 contrib/package-protonpass.py --version '${{ needs.prepare.outputs.version }}' --output dist/protonpass
-
-      - name: Verify Proton corresponding source rebuilds offline
+      - name: Assemble release source snapshot
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
         run: |
-          mkdir -p dist/protonpass-rebuild
-          tar -xzf "dist/protonpass/rosec-provider-protonpass-${VERSION}.source.tar.gz" -C dist/protonpass-rebuild
-          export CARGO_HOME="$GITHUB_WORKSPACE/dist/protonpass-empty-cargo-home"
-          export CARGO_TARGET_DIR="$GITHUB_WORKSPACE/dist/protonpass-rebuild-target"
-          cd "dist/protonpass-rebuild/rosec-protonpass-source-${VERSION}/rosec-protonpass"
-          cargo build --offline --locked --release --target wasm32-wasip1 --lib
+          set -euo pipefail
+          [[ "$VERSION" =~ ^[0-9][0-9A-Za-z.+_-]*$ ]]
+          base="rosec-${VERSION}-source"
+          mkdir -p dist
+          dist="$PWD/dist"
+          scratch=$(mktemp -d "$RUNNER_TEMP/rosec-source.XXXXXXXX")
+          trap 'rm -rf -- "$scratch"' EXIT
+          git archive --prefix="$base/" "$GITHUB_SHA" | tar -x -C "$scratch"
+          cd "$scratch/$base"
+          manifests=()
+          for policy in rosec-*/*.wasm.policy.toml; do
+            manifests+=(--sync "${policy%/*}/Cargo.toml")
+          done
+          cargo vendor --locked --versioned-dirs "${manifests[@]}" vendor > .cargo/config.toml
+          printf 'Source commit: %s\nArchive: %s.tar.gz\nSee doc/manual/installation/from-source.md for build instructions.\n' \
+            "$GITHUB_SHA" "$base" > SOURCE.txt
+          tar -czf "$dist/$base.tar.gz" -C "$scratch" "$base"
+          cd "$dist"
+          sha256sum "$base.tar.gz" > "$base.tar.gz.sha256"
+
+      - name: Build production providers offline from the release archive
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          dist="$PWD/dist"
+          base="rosec-${VERSION}-source"
+          scratch=$(mktemp -d "$RUNNER_TEMP/rosec-rebuild.XXXXXXXX")
+          trap 'rm -rf -- "$scratch"' EXIT
+          tar -xzf "$dist/$base.tar.gz" -C "$scratch"
+          export CARGO_HOME="$scratch/cargo-home" CARGO_TARGET_DIR="$scratch/target"
+          cd "$scratch/$base"
+          mkdir -p "$dist/providers"
+          cp SOURCE.txt "$dist/providers/"
+          for policy in rosec-*/*.wasm.policy.toml; do
+            manifest="${policy%/*}/Cargo.toml"
+            wasm=$(basename "$policy" .policy.toml)
+            cargo build --frozen --release --target wasm32-wasip1 --lib --manifest-path "$manifest"
+            cp "$CARGO_TARGET_DIR/wasm32-wasip1/release/$wasm" "$policy" "$dist/providers/"
+          done
+
+      - name: Collect Proton Pass binary notices
+        run: python3 contrib/protonpass-notices.py dist/protonpass-notices
+
+      - name: Upload verified source archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: rosec-source
+          retention-days: 1
+          path: |
+            dist/rosec-*-source.tar.gz
+            dist/rosec-*-source.tar.gz.sha256
+          if-no-files-found: error
 
       - name: Upload unsigned WASM inputs
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -370,8 +361,8 @@ jobs:
           path: |
             dist/providers/*.wasm
             dist/providers/*.wasm.policy.toml
-            dist/protonpass/*.source.tar.gz
-            dist/protonpass/notices/
+            dist/providers/SOURCE.txt
+            dist/protonpass-notices/
           if-no-files-found: error
 
   sign-wasm:
@@ -420,16 +411,16 @@ jobs:
         run: ./target/debug/rosec-package-wasm verify dist/providers/
 
       - name: Package signed WASM providers
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
         run: |
-          VERSION=${{ needs.prepare.outputs.version }}
-
           for kind in bitwarden-pm bitwarden-sm gnome-keyring keepassxc-file protonpass; do
             base="rosec_${kind//-/_}"
             ARCHIVE="rosec-provider-${kind}-${VERSION}.wasm.tar.gz"
-            extra=()
+            extra=(SOURCE.txt)
             if [[ "$kind" == protonpass ]]; then
-              cp -r dist/protonpass/notices dist/providers/protonpass-notices
-              extra=(protonpass-notices)
+              cp -r dist/protonpass-notices dist/providers/protonpass-notices
+              extra+=(protonpass-notices)
             fi
             tar -czf "${ARCHIVE}" -C dist/providers "${extra[@]}" \
               "${base}.wasm" \
@@ -437,9 +428,6 @@ jobs:
               "${base}.wasm.minisig"
             sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256"
           done
-
-          cp dist/protonpass/*.source.tar.gz .
-          sha256sum rosec-provider-protonpass-*.source.tar.gz > protonpass-source.sha256
 
       - name: Upload artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -449,8 +437,6 @@ jobs:
           path: |
             rosec-provider-*.wasm.tar.gz
             rosec-provider-*.wasm.tar.gz.sha256
-            rosec-provider-protonpass-*.source.tar.gz
-            protonpass-source.sha256
           if-no-files-found: error
 
   # ---------------------------------------------------------------------------

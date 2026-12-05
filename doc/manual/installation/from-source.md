@@ -9,7 +9,7 @@ For a native Linux source installation, start with the following tools on the bu
 
 | Build step | What you need |
 | --- | --- |
-| Compile Rosec | Rust 1.96 or newer, Cargo, a Linux C/C++ build toolchain with a linker, CMake, Make, and pkg-config for native dependencies. Cargo uses the workspace lockfile and the lockfiles in the standalone provider crates. On a first build it needs access to their registry and Git dependencies, or a populated Cargo cache. |
+| Compile Rosec | Rust 1.96 or newer, Cargo, a Linux C/C++ build toolchain with a linker, CMake, Make, and pkg-config for native dependencies. Cargo uses the workspace lockfile and the lockfiles in the standalone provider crates. For a Git checkout, the first build needs access to the dependencies or a populated Cargo cache. Release source snapshots include the dependencies. |
 | Compile the five provider modules | The Rust `wasm32-wasip1` standard library. With rustup, add it to the toolchain you will use for the build. |
 | Run the source installer | Git for the checkout, `just`, Bash, standard Linux utilities including `install` and `sha256sum`, Python 3 for Cargo metadata and installation bookkeeping, and `sudo` for the system install step. |
 | Build the optional PAM module | Your distribution’s PAM development headers and library. See [Install PAM support](#install-pam-support). |
@@ -18,6 +18,16 @@ For a native Linux source installation, start with the following tools on the bu
 git clone https://github.com/jmylchreest/rosec
 cd rosec
 rustup target add wasm32-wasip1
+```
+
+## Build from a release snapshot
+
+Download `rosec-<version>-source.tar.gz` and `checksums.txt` from the same Rosec release. Verify the archive against its entry in the checksum file and extract it. The top-level `SOURCE.txt` identifies the commit. The snapshot contains the workspace, provider sources and policies, lockfiles, and vendored Cargo dependencies. Each component retains its declared licence.
+
+With the build prerequisites installed, run the following from the extracted directory to rebuild all production providers offline:
+
+```bash
+CARGO_NET_OFFLINE=true just build-wasm
 ```
 
 ## Build and install
