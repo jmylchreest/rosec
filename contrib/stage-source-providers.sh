@@ -9,7 +9,8 @@ bundles=()
 for crate in "$@"; do
     name="${crate//-/_}.wasm"
     module="$stage/providers/$name"
-    install -m644 "$crate/target/wasm32-wasip1/release/$name" "$module"
+    target=$(bash contrib/cargo-target-dir.sh "$crate/Cargo.toml")
+    install -m644 "$target/wasm32-wasip1/release/$name" "$module"
     install -m644 "$crate/$name.policy.toml" "$module.policy.toml"
     bundles+=(--bundle "$module" "$module.policy.toml" "$destination/$name")
 done

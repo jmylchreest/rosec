@@ -32,7 +32,7 @@ rustup target add wasm32-wasip1
 just install
 ```
 
-Run `just install` as your ordinary user. It builds the project, uses `sudo` to install the four native binaries in `/usr/local/bin` and registers the identity verifier on the system bus. Bundled providers and their policies go in `/usr/local/lib/rosec/providers`. The host verifies both files against hashes embedded during the same build. Run `just install` when rebuilding providers. Use one native installation method per machine. Distribution packages and source installations register the same D-Bus service.
+Run `just install` as your ordinary user. It builds the project, uses `sudo` to install the four native binaries in `/usr/local/bin` and registers the identity verifier on the system bus. Bundled providers and their policies go in `/usr/local/lib/rosec/providers`. The host verifies both files against hashes embedded during the same build. The `just install-bin` and `just install-wasm` recipes both run the full install so the daemon and providers stay in sync. Use one native installation method per machine. Distribution packages and source installations register the same D-Bus service.
 
 On a running systemd host, reload the service definitions and D-Bus configuration:
 

@@ -259,13 +259,13 @@ install: build-wasm
   trap 'rm -rf -- "$stage"' EXIT
   bash contrib/stage-source-providers.sh "$stage" /usr/local/lib/rosec/providers {{ _wasm_crates }}
   ROSEC_PACKAGED_PROVIDERS="$stage/manifest.json" just build-release
-  sudo make -C contrib/pam install-cli CLI_BUNDLE_DIR="$stage/providers"
+  target=$(bash contrib/cargo-target-dir.sh Cargo.toml)
+  sudo make -C contrib/pam install-cli CLI_BUILD_DIR="$target/release" CLI_BUNDLE_DIR="$stage/providers"
   echo "Installed the native binaries, verified providers and system-bus identity verifier."
   echo "Reload the system bus configuration and systemd units as described in docs/docs/installation.md."
 
-# Install prebuilt native binaries only.
-install-bin:
-  sudo make -C contrib/pam install-cli
+# Keep the installed daemon and its build-time provider hashes in sync.
+install-bin: install
 
 # The host and its verified providers must be upgraded together.
 install-wasm: install

@@ -84,6 +84,8 @@ jobs:
           ROSEC_PAM_VERIFY_LOGIN_PATH: /opt/rosec/lib/rosec/rosec-verify-login
         run: |
           sudo apt-get update && sudo apt-get install -y libpam0g-dev pamtester bubblewrap iproute2
+          command -v just >/dev/null || cargo install --locked just --version 1.40.0
+          bash tests/test_source_install_recipes.sh
           python3 tests/test_source_install.py
           stage="$RUNNER_TEMP/rosec-source-providers"
           bash contrib/stage-source-providers.sh "$stage" /opt/rosec/lib/rosec/providers rosec-bitwarden-pm
