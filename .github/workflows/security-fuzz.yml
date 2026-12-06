@@ -9,7 +9,7 @@ permissions:
 jobs:
   fuzz:
     name: Fuzz WASM policy and SSH agent parsers
-    runs-on: ${{ github.event_name != 'pull_request' && 'rosec-linux' || 'ubuntu-24.04' }}
+    runs-on: ${{ github.event_name != 'pull_request' && 'lab-ubuntu-24.04' || 'ubuntu-24.04' }}
     timeout-minutes: 30
     env:
       CARGO_PROFILE_RELEASE_OPT_LEVEL: 1

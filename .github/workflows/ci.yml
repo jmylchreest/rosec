@@ -23,7 +23,7 @@ env:
 jobs:
   test:
     name: Test
-    runs-on: ${{ github.event_name != 'pull_request' && 'rosec-linux' || 'ubuntu-24.04' }}
+    runs-on: ${{ github.event_name != 'pull_request' && 'lab-ubuntu-24.04' || 'ubuntu-24.04' }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -58,7 +58,7 @@ jobs:
 
   clippy:
     name: Clippy
-    runs-on: ${{ github.event_name != 'pull_request' && 'rosec-linux' || 'ubuntu-24.04' }}
+    runs-on: ${{ github.event_name != 'pull_request' && 'lab-ubuntu-24.04' || 'ubuntu-24.04' }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -81,7 +81,7 @@ jobs:
 
   fmt:
     name: Format
-    runs-on: ${{ github.event_name != 'pull_request' && 'rosec-linux' || 'ubuntu-24.04' }}
+    runs-on: ${{ github.event_name != 'pull_request' && 'lab-ubuntu-24.04' || 'ubuntu-24.04' }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -103,7 +103,7 @@ jobs:
     if: needs.scope.outputs.providers == 'true'
   msrv:
     name: MSRV
-    runs-on: ${{ github.event_name != 'pull_request' && 'rosec-linux' || 'ubuntu-24.04' }}
+    runs-on: ${{ github.event_name != 'pull_request' && 'lab-ubuntu-24.04' || 'ubuntu-24.04' }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -144,7 +144,7 @@ jobs:
 
   docs:
     name: Colophon
-    runs-on: ${{ github.event_name != 'pull_request' && 'rosec-linux' || 'ubuntu-24.04' }}
+    runs-on: ${{ github.event_name != 'pull_request' && 'lab-ubuntu-24.04' || 'ubuntu-24.04' }}
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/build-manual
@@ -152,7 +152,7 @@ jobs:
       - scope
     if: needs.scope.outputs.docs == 'true'
   scope:
-    runs-on: ${{ github.event_name != 'pull_request' && 'rosec-linux' || 'ubuntu-24.04' }}
+    runs-on: ${{ github.event_name != 'pull_request' && 'lab-ubuntu-24.04' || 'ubuntu-24.04' }}
     outputs:
       providers: ${{ steps.scope.outputs.providers }}
       docs: ${{ steps.scope.outputs.docs }}
@@ -189,7 +189,7 @@ jobs:
 
   complete:
     name: CI complete
-    runs-on: ${{ github.event_name != 'pull_request' && 'rosec-linux' || 'ubuntu-24.04' }}
+    runs-on: ${{ github.event_name != 'pull_request' && 'lab-ubuntu-24.04' || 'ubuntu-24.04' }}
     needs:
       - scope
       - test
