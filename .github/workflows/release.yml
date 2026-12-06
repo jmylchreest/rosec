@@ -24,6 +24,7 @@ jobs:
     name: Prepare
     runs-on: ${{ github.event_name != 'pull_request' && 'rosec-linux' || 'ubuntu-latest' }}
     outputs:
+      commit: ${{ steps.version.outputs.commit }}
       version: ${{ steps.version.outputs.version }}
       version_tag: ${{ steps.version.outputs.version_tag }}
       is_release: ${{ steps.version.outputs.is_release }}
@@ -93,6 +94,7 @@ jobs:
             fi
           fi
 
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           echo "should_skip=${SHOULD_SKIP}"     >> "$GITHUB_OUTPUT"
           echo "is_release=${IS_RELEASE}"       >> "$GITHUB_OUTPUT"
           echo "is_prerelease=${IS_PRERELEASE}" >> "$GITHUB_OUTPUT"
@@ -117,7 +119,7 @@ jobs:
           fi
 
   # ---------------------------------------------------------------------------
-  # CI gate — test, clippy, fmt must pass before any build or release job
+  # Security and CI checks must pass before any build or release job
   # ---------------------------------------------------------------------------
         env:
           GH_TOKEN: ${{ github.token }}
@@ -137,9 +139,13 @@ jobs:
       - prepare
       - security-audit
     if: needs.prepare.outputs.should_skip != 'true'
+    permissions:
+      actions: read
+      contents: read
     uses: ./.github/workflows/ci.yml
     with:
       fuzz_policy: ${{ startsWith(github.ref, 'refs/tags/v') }}
+      reuse_main_ci_sha: ${{ startsWith(github.ref, 'refs/tags/v') && needs.prepare.outputs.commit || '' }}
   build:
     name: Build (${{ matrix.target }})
     runs-on: ${{ matrix.cross && 'ubuntu-latest' || 'rosec-linux' }}

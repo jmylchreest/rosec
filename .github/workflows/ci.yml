@@ -11,6 +11,10 @@ on:
         description: Run the security fuzz targets before building a tagged release.
         type: boolean
         default: false
+      reuse_main_ci_sha:
+        description: For tagged releases, reuse main push CI for this exact commit when available.
+        type: string
+        default: ''
 
 env:
   CARGO_TERM_COLOR: always
@@ -21,7 +25,68 @@ env:
 # Trusted pushes/schedules/dispatches use ephemeral homelab ARC runners.
 # Pull requests stay on GitHub-hosted runners; no fork code runs in the homelab.
 jobs:
+  main-ci:
+    name: Reuse main CI for release commit
+    if: inputs.reuse_main_ci_sha != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    permissions:
+      actions: read
+    outputs:
+      reused: ${{ steps.wait.outputs.reused }}
+    steps:
+      - name: Wait for main CI
+        id: wait
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_SHA: ${{ inputs.reuse_main_ci_sha }}
+        run: |
+          # Branch and tag pushes can arrive together. Give GitHub time to
+          # register the main run before falling back to CI on the tag.
+          missing_polls=0
+          while true; do
+            run=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs" \
+              -f branch=main -f event=push -f head_sha="$RELEASE_SHA" -F per_page=1 \
+              --jq '.workflow_runs[] | [.id, .head_sha, .head_branch, .event, .status, (.conclusion // "-"), .html_url] | @tsv')
+            if [[ -z "$run" ]]; then
+              missing_polls=$((missing_polls + 1))
+              if (( missing_polls == 4 )); then
+                echo "No main push CI found for $RELEASE_SHA. Running CI on the release commit."
+                echo "reused=false" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+            else
+              missing_polls=0
+              IFS=$'\t' read -r id sha branch event status conclusion url <<< "$run"
+              if [[ "$sha" != "$RELEASE_SHA" || "$branch" != main || "$event" != push ]]; then
+                echo "::error::Unexpected main CI response for $RELEASE_SHA"
+                exit 1
+              fi
+              echo "Main CI run $id is $status ($conclusion). $url"
+              if [[ "$status" == completed ]]; then
+                case "$conclusion" in
+                  success)
+                    echo "reused=true" >> "$GITHUB_OUTPUT"
+                    exit 0
+                    ;;
+                  cancelled)
+                    echo "Main CI was cancelled. Running CI on the release commit."
+                    echo "reused=false" >> "$GITHUB_OUTPUT"
+                    exit 0
+                    ;;
+                  *)
+                    echo "::error::Main CI failed for $RELEASE_SHA ($conclusion). See $url"
+                    exit 1
+                    ;;
+                esac
+              fi
+            fi
+            sleep 30
+          done
+
   test:
+    needs: main-ci
+    if: always() && !cancelled() && (needs.main-ci.result == 'skipped' || (needs.main-ci.result == 'success' && needs.main-ci.outputs.reused == 'false'))
     name: Test
     runs-on: ${{ github.event_name != 'pull_request' && 'rosec-linux' || 'ubuntu-24.04' }}
     steps:
@@ -57,6 +122,8 @@ jobs:
         run: bash tests/libsecret_roundtrip.sh
 
   clippy:
+    needs: main-ci
+    if: always() && !cancelled() && (needs.main-ci.result == 'skipped' || (needs.main-ci.result == 'success' && needs.main-ci.outputs.reused == 'false'))
     name: Clippy
     runs-on: ${{ github.event_name != 'pull_request' && 'rosec-linux' || 'ubuntu-24.04' }}
     steps:
@@ -80,6 +147,8 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
   fmt:
+    needs: main-ci
+    if: always() && !cancelled() && (needs.main-ci.result == 'skipped' || (needs.main-ci.result == 'success' && needs.main-ci.outputs.reused == 'false'))
     name: Format
     runs-on: ${{ github.event_name != 'pull_request' && 'rosec-linux' || 'ubuntu-24.04' }}
     steps:
@@ -102,6 +171,8 @@ jobs:
       - scope
     if: needs.scope.outputs.providers == 'true'
   msrv:
+    needs: main-ci
+    if: always() && !cancelled() && (needs.main-ci.result == 'skipped' || (needs.main-ci.result == 'success' && needs.main-ci.outputs.reused == 'false'))
     name: MSRV
     runs-on: ${{ github.event_name != 'pull_request' && 'rosec-linux' || 'ubuntu-24.04' }}
     steps:
@@ -152,6 +223,8 @@ jobs:
       - scope
     if: needs.scope.outputs.docs == 'true'
   scope:
+    needs: main-ci
+    if: always() && !cancelled() && (needs.main-ci.result == 'skipped' || (needs.main-ci.result == 'success' && needs.main-ci.outputs.reused == 'false'))
     runs-on: ${{ github.event_name != 'pull_request' && 'rosec-linux' || 'ubuntu-24.04' }}
     outputs:
       providers: ${{ steps.scope.outputs.providers }}
@@ -191,6 +264,7 @@ jobs:
     name: CI complete
     runs-on: ${{ github.event_name != 'pull_request' && 'rosec-linux' || 'ubuntu-24.04' }}
     needs:
+      - main-ci
       - scope
       - test
       - clippy
@@ -204,12 +278,20 @@ jobs:
       - env:
           RESULTS: ${{ toJSON(needs) }}
           FUZZ_REQUIRED: ${{ inputs.fuzz_policy == true }}
+          MAIN_CI_REQUIRED: ${{ inputs.reuse_main_ci_sha != '' }}
         run: |
           python3 - <<'PYTHON'
           import json, os
           needs = json.loads(os.environ['RESULTS'])
+          main_ci = needs['main-ci']
+          expected_main = 'success' if os.environ['MAIN_CI_REQUIRED'] == 'true' else 'skipped'
+          assert main_ci['result'] == expected_main, f"main-ci: expected {expected_main}"
+          reused = main_ci['outputs'].get('reused')
+          if expected_main == 'success':
+              assert reused in ('true', 'false'), "main-ci did not report whether CI was reused"
+          expected_shared = 'skipped' if reused == 'true' else 'success'
           for job in ('scope', 'test', 'clippy', 'fmt', 'msrv'):
-              assert needs[job]['result'] == 'success', f"{job} did not succeed"
+              assert needs[job]['result'] == expected_shared, f"{job}: expected {expected_shared}"
           expected_fuzz = 'success' if os.environ['FUZZ_REQUIRED'] == 'true' else 'skipped'
           assert needs['fuzz']['result'] == expected_fuzz, f"fuzz: expected {expected_fuzz}"
           for job in ('providers', 'docs'):
