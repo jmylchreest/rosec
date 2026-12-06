@@ -16,9 +16,28 @@ fn main() {
 ///   - commits == 0  → `{major}.{minor}.{patch}`
 ///   - commits >  0  → `{major}.{minor}.{patch+1}-dev.{commits}+{hash}`
 fn git_version() -> Option<String> {
+    // A tagged prerelease build reports the version in its release manifest.
+    let package_version = env!("CARGO_PKG_VERSION");
+    if package_version.contains('-')
+        && std::process::Command::new("git")
+            .args(["describe", "--tags", "--exact-match", "--match"])
+            .arg(format!("v{package_version}"))
+            .output()
+            .is_ok_and(|output| output.status.success())
+    {
+        return Some(package_version.to_string());
+    }
     let output = std::process::Command::new("git")
         .args([
-            "describe", "--tags", "--always", "--long", "--match", "v[0-9]*",
+            "describe",
+            "--tags",
+            "--long",
+            "--match",
+            "v[0-9]*.[0-9]*.[0-9]*",
+            "--exclude",
+            "*-*",
+            "--exclude",
+            "*+*",
         ])
         .output()
         .ok()?;

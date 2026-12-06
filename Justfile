@@ -30,11 +30,10 @@ set shell := ["bash", "-euo", "pipefail", "-c"]
 cargo_version := `cargo metadata --no-deps --format-version 1 | python3 -c "import json,sys; ws=json.load(sys.stdin); print(next(p['version'] for p in ws['packages'] if p['name']=='rosecd'))"`
 
 # Git-derived snapshot version (matches GHA logic)
-_describe := `git describe --tags --always --long 2>/dev/null || echo ""`
-_sha      := `git rev-parse --short HEAD 2>/dev/null || echo "unknown"`
+_sha := `git rev-parse --short HEAD 2>/dev/null || echo "unknown"`
 
 version := `
-  DESCRIBE=$(git describe --tags --always --long 2>/dev/null || echo "")
+  DESCRIBE=$(git describe --tags --long --match 'v[0-9]*.[0-9]*.[0-9]*' --exclude '*-*' --exclude '*+*' 2>/dev/null || echo "")
   SHA=$(git rev-parse --short HEAD 2>/dev/null || echo "unknown")
   if [[ "$DESCRIBE" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)-([0-9]+)-g([a-f0-9]+)$ ]]; then
     MAJOR="${BASH_REMATCH[1]}"
@@ -54,8 +53,7 @@ version := `
 `
 
 version_tag := `
-  DESCRIBE=$(git describe --tags --always --long 2>/dev/null || echo "")
-  SHA=$(git rev-parse --short HEAD 2>/dev/null || echo "unknown")
+  DESCRIBE=$(git describe --tags --long --match 'v[0-9]*.[0-9]*.[0-9]*' --exclude '*-*' --exclude '*+*' 2>/dev/null || echo "")
   if [[ "$DESCRIBE" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)-([0-9]+)-g([a-f0-9]+)$ ]]; then
     MAJOR="${BASH_REMATCH[1]}"
     MINOR="${BASH_REMATCH[2]}"
@@ -75,7 +73,7 @@ version_tag := `
 # Latest stable tag reachable from main (used to calculate next release version).
 # Tags reachable only from feature branches are intentionally ignored — the
 # release base is whatever shipped on main, not whatever is tagged anywhere.
-_latest_tag := `git describe --tags --abbrev=0 --match 'v[0-9]*.[0-9]*.[0-9]*' main 2>/dev/null || echo "v0.0.0"`
+_latest_tag := `git describe --tags --abbrev=0 --match 'v[0-9]*.[0-9]*.[0-9]*' --exclude '*-*' --exclude '*+*' main 2>/dev/null || echo "v0.0.0"`
 
 # ---------------------------------------------------------------------------
 # Default: list available recipes
@@ -329,7 +327,7 @@ version:
 
 # Calculate next patch/minor/major versions from latest tag
 _next_patch := `
-  TAG=$(git describe --tags --abbrev=0 --match 'v[0-9]*.[0-9]*.[0-9]*' main 2>/dev/null || echo "v0.0.0")
+  TAG=$(git describe --tags --abbrev=0 --match 'v[0-9]*.[0-9]*.[0-9]*' --exclude '*-*' --exclude '*+*' main 2>/dev/null || echo "v0.0.0")
   TAG="${TAG#v}"
   MAJOR=$(echo "$TAG" | cut -d. -f1)
   MINOR=$(echo "$TAG" | cut -d. -f2)
@@ -338,7 +336,7 @@ _next_patch := `
 `
 
 _next_minor := `
-  TAG=$(git describe --tags --abbrev=0 --match 'v[0-9]*.[0-9]*.[0-9]*' main 2>/dev/null || echo "v0.0.0")
+  TAG=$(git describe --tags --abbrev=0 --match 'v[0-9]*.[0-9]*.[0-9]*' --exclude '*-*' --exclude '*+*' main 2>/dev/null || echo "v0.0.0")
   TAG="${TAG#v}"
   MAJOR=$(echo "$TAG" | cut -d. -f1)
   MINOR=$(echo "$TAG" | cut -d. -f2)
@@ -346,7 +344,7 @@ _next_minor := `
 `
 
 _next_major := `
-  TAG=$(git describe --tags --abbrev=0 --match 'v[0-9]*.[0-9]*.[0-9]*' main 2>/dev/null || echo "v0.0.0")
+  TAG=$(git describe --tags --abbrev=0 --match 'v[0-9]*.[0-9]*.[0-9]*' --exclude '*-*' --exclude '*+*' main 2>/dev/null || echo "v0.0.0")
   TAG="${TAG#v}"
   MAJOR=$(echo "$TAG" | cut -d. -f1)
   echo "$((MAJOR + 1)).0.0"
