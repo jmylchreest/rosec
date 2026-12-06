@@ -7,7 +7,7 @@ By default, a password login or screen unlock can unlock native vaults and resto
 
 ## Setup
 
-**Check the installation.** On Arch, the `rosec`, `rosec-bin` and `rosec-git` AUR packages install the helper. The binary package includes the module when its release archive supplies it. Check both installed files with:
+**Check the installation.** On Arch, the `rosec-bin` and `rosec-git` AUR packages install the helper. The binary package includes the module when its release archive supplies it. Check both installed files with:
 
 ```bash
 pacman -Qo /usr/lib/rosec/rosec-pam-unlock /usr/lib/security/pam_rosec.so

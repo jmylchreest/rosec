@@ -13,7 +13,7 @@ yay -S rosec-bin
 
 Start with the built-in local vault, or install the plugin for your provider. See [Compare providers](../providers/capabilities/).
 
-`rosec` (release source) or `rosec-git` (latest `main`, bundles all WASM providers including Proton Pass) are also available. Both require the Rust toolchain. For a manual build, follow [Build from source](from-source/).
+`rosec-git` builds the latest `main` and bundles all WASM providers, including Proton Pass. To build a stable version, use the [release source archive](from-source/#build-from-a-release-snapshot). Both source builds require the Rust toolchain.
 
 ## Enable as the Secret Service daemon
 
