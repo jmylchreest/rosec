@@ -22,7 +22,7 @@ jobs:
   # ---------------------------------------------------------------------------
   prepare:
     name: Prepare
-    runs-on: ${{ github.event_name != 'pull_request' && 'rosec-linux' || 'ubuntu-latest' }}
+    runs-on: ${{ github.event_name != 'pull_request' && 'lab-ubuntu-24.04' || 'ubuntu-latest' }}
     outputs:
       commit: ${{ steps.version.outputs.commit }}
       version: ${{ steps.version.outputs.version }}
@@ -148,7 +148,7 @@ jobs:
       reuse_main_ci_sha: ${{ startsWith(github.ref, 'refs/tags/v') && needs.prepare.outputs.commit || '' }}
   build:
     name: Build (${{ matrix.target }})
-    runs-on: ${{ matrix.cross && 'ubuntu-latest' || 'rosec-linux' }}
+    runs-on: ${{ matrix.cross && 'ubuntu-latest' || 'lab-ubuntu-24.04' }}
     needs:
       - prepare
       - ci
@@ -267,7 +267,7 @@ jobs:
   # ---------------------------------------------------------------------------
   build-wasm:
     name: Build WASM Providers
-    runs-on: ${{ github.event_name != 'pull_request' && 'rosec-linux' || 'ubuntu-latest' }}
+    runs-on: ${{ github.event_name != 'pull_request' && 'lab-ubuntu-24.04' || 'ubuntu-latest' }}
     needs:
       - prepare
       - ci
@@ -452,7 +452,7 @@ jobs:
   # ---------------------------------------------------------------------------
   build-sbom:
     name: Generate SBOM
-    runs-on: ${{ github.event_name != 'pull_request' && 'rosec-linux' || 'ubuntu-latest' }}
+    runs-on: ${{ github.event_name != 'pull_request' && 'lab-ubuntu-24.04' || 'ubuntu-latest' }}
     needs:
       - prepare
       - ci
@@ -502,7 +502,7 @@ jobs:
     name: Snapshot Release
     permissions:
       contents: write
-    runs-on: ${{ github.event_name != 'pull_request' && 'rosec-linux' || 'ubuntu-latest' }}
+    runs-on: ${{ github.event_name != 'pull_request' && 'lab-ubuntu-24.04' || 'ubuntu-latest' }}
     needs:
       - prepare
       - build
@@ -563,7 +563,7 @@ jobs:
     name: Release
     permissions:
       contents: write
-    runs-on: ${{ github.event_name != 'pull_request' && 'rosec-linux' || 'ubuntu-latest' }}
+    runs-on: ${{ github.event_name != 'pull_request' && 'lab-ubuntu-24.04' || 'ubuntu-latest' }}
     needs:
       - prepare
       - build

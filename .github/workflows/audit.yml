@@ -39,7 +39,7 @@ jobs:
   audit:
     name: cargo audit
     if: ${{ !inputs.source_sha || inputs.source_sha == github.workflow_sha }}
-    runs-on: ${{ github.event_name != 'pull_request' && inputs.backend != 'hosted' && 'rosec-linux' || 'ubuntu-latest' }}
+    runs-on: ${{ github.event_name != 'pull_request' && inputs.backend != 'hosted' && 'lab-ubuntu-24.04' || 'ubuntu-latest' }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
