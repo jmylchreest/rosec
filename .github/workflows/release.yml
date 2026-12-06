@@ -495,7 +495,7 @@ jobs:
           if-no-files-found: error
 
   # ---------------------------------------------------------------------------
-  # Rolling snapshot release — updated on every push to main
+  # Rolling snapshot release from scheduled and manual runs on main
   # ---------------------------------------------------------------------------
   snapshot:
     name: Snapshot Release
@@ -548,8 +548,9 @@ jobs:
             **Commit:** ${{ github.sha }}
             **Built:** ${{ github.event.head_commit.timestamp }}
 
-            This release is overwritten on every push to `main`. For stable
-            builds, use a versioned release tag (`v*`).
+            Scheduled builds refresh this snapshot when `main` changes. A manual
+            workflow run can also refresh it. For stable builds, use a versioned
+            release tag (`v*`).
           files: release/*
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
