@@ -89,7 +89,7 @@ pub(super) fn run(request: PromptRequest) -> Result<()> {
         update,
         view,
     )
-    .title("rosec prompt")
+    .title(|_: &GuiApp| crate::i18n::tr("window.title"))
     .subscription(|_state| {
         // `event::listen_with` sees all keyboard events, including those a
         // focused text_input would consume. `on_key_press` only receives
@@ -197,7 +197,7 @@ impl GuiApp {
         let input_text = parse_color(&req.theme.input_text, fg);
         let font = font_from_string(&req.theme.font_family);
         let hint = if req.hint.trim().is_empty() && !req.backend.is_empty() {
-            format!("Provider: {}", req.backend)
+            format!("{}: {}", crate::i18n::tr("hint.provider"), req.backend)
         } else {
             req.hint
         };
@@ -216,12 +216,12 @@ impl GuiApp {
             info: req.info,
             wait_for_touch: req.wait_for_touch,
             confirm_label: if req.confirm_label.is_empty() {
-                "OK".to_string()
+                crate::i18n::tr("action.ok")
             } else {
                 req.confirm_label
             },
             cancel_label: if req.cancel_label.is_empty() {
-                "Cancel".to_string()
+                crate::i18n::tr("action.cancel")
             } else {
                 req.cancel_label
             },
@@ -426,7 +426,7 @@ fn view(state: &GuiApp) -> iced::Element<'_, Message> {
                     state.font,
                 )))
                 .padding(6)
-                .style(|_| container::Style {
+                .style(move |_| container::Style {
                     background: Some(Background::Color(state.bg)),
                     border: iced::Border {
                         color: state.border,
@@ -700,6 +700,21 @@ mod tests {
         let confirmation = app(r#"{"confirm_mode":true}"#);
         assert!(confirmation.fields.is_empty());
         assert!(can_confirm(&confirmation));
+    }
+
+    #[test]
+    fn caller_supplied_prompt_text_is_preserved_verbatim() {
+        let state = app(
+            r#"{"title":"Unlock default_keyring (Local Vault)","message":"This vault already exists.","hint":"SSH key: default_keyring","info":"Access requested by secret-tool","confirm_label":"Unlock","cancel_label":"Cancel","fields":[{"id":"password","label":"Master Password","kind":"password"}]}"#,
+        );
+
+        assert_eq!(state.title, "Unlock default_keyring (Local Vault)");
+        assert_eq!(state.message, "This vault already exists.");
+        assert_eq!(state.hint, "SSH key: default_keyring");
+        assert_eq!(state.info, "Access requested by secret-tool");
+        assert_eq!(state.confirm_label, "Unlock");
+        assert_eq!(state.cancel_label, "Cancel");
+        assert_eq!(state.fields[0].spec.label, "Master Password");
     }
 
     #[test]

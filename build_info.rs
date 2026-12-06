@@ -1,4 +1,4 @@
-fn main() {
+pub(crate) fn main() {
     println!("cargo:rerun-if-changed=../build_info.rs");
     println!("cargo:rerun-if-changed=../.git/HEAD");
     println!("cargo:rerun-if-changed=../.git/refs/");

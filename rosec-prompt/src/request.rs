@@ -127,7 +127,7 @@ impl PromptRequest {
         } else if self.fields.is_empty() {
             vec![FieldSpec {
                 id: "password".to_string(),
-                label: "Password".to_string(),
+                label: crate::i18n::tr("field.password"),
                 kind: FieldKind::Password,
                 placeholder: String::new(),
             }]
