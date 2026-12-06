@@ -42,7 +42,7 @@ jobs:
           SHOULD_SKIP=false
           IS_PRERELEASE=false
 
-          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             # Tag push — stable release or pre-release
             VERSION="${GITHUB_REF_NAME#v}"
             VERSION_TAG="${GITHUB_REF_NAME}"
@@ -62,7 +62,7 @@ jobs:
 
             # On main: skip if this commit already carries a stable release tag
             # (avoids double-building when the release commit lands on main)
-            if [[ "${{ github.ref }}" == refs/heads/main ]]; then
+            if [[ "${GITHUB_REF}" == refs/heads/main ]]; then
               EXISTING_TAG=$(git tag --points-at HEAD | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -1 || true)
               if [[ -n "$EXISTING_TAG" ]]; then
                 echo "Commit already has release tag ${EXISTING_TAG} — skipping snapshot build"
@@ -77,21 +77,16 @@ jobs:
             # The '+hash' suffix is valid semver build metadata and used in
             # artifact names, but omitted from the git tag because GitHub does
             # not allow '+' in tag names.
-            if git describe --tags --always --long 2>/dev/null | grep -q '^v'; then
-              DESCRIBE=$(git describe --tags --always --long 2>/dev/null)
-              if [[ $DESCRIBE =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)-([0-9]+)-g([a-f0-9]+)$ ]]; then
-                MAJOR=${BASH_REMATCH[1]}
-                MINOR=${BASH_REMATCH[2]}
-                PATCH=${BASH_REMATCH[3]}
-                COMMITS=${BASH_REMATCH[4]}
-                HASH=${BASH_REMATCH[5]}
-                NEXT_PATCH=$((PATCH + 1))
-                VERSION="${MAJOR}.${MINOR}.${NEXT_PATCH}-dev.${COMMITS}+${HASH}"
-                VERSION_TAG="v${MAJOR}.${MINOR}.${NEXT_PATCH}-dev.${COMMITS}"
-              else
-                VERSION="0.0.0-dev.0+${GITHUB_SHA:0:7}"
-                VERSION_TAG="v0.0.0-dev.0"
-              fi
+            DESCRIBE=$(git describe --tags --long --match 'v[0-9]*.[0-9]*.[0-9]*' --exclude '*-*' --exclude '*+*' 2>/dev/null || true)
+            if [[ $DESCRIBE =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)-([0-9]+)-g([a-f0-9]+)$ ]]; then
+              MAJOR=${BASH_REMATCH[1]}
+              MINOR=${BASH_REMATCH[2]}
+              PATCH=${BASH_REMATCH[3]}
+              COMMITS=${BASH_REMATCH[4]}
+              HASH=${BASH_REMATCH[5]}
+              NEXT_PATCH=$((PATCH + 1))
+              VERSION="${MAJOR}.${MINOR}.${NEXT_PATCH}-dev.${COMMITS}+${HASH}"
+              VERSION_TAG="v${MAJOR}.${MINOR}.${NEXT_PATCH}-dev.${COMMITS}"
             else
               VERSION="0.0.0-dev.0+${GITHUB_SHA:0:7}"
               VERSION_TAG="v0.0.0-dev.0"

@@ -42,6 +42,9 @@ jobs:
       - name: Test release asset collection and AUR rendering
         run: bash tests/test_release_assets.sh
 
+      - name: Test snapshot version derivation
+        run: bash tests/test_release_version.sh
+
       - name: Run tests
         run: dbus-run-session -- cargo test --workspace --locked
 
