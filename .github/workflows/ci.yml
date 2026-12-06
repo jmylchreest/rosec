@@ -169,7 +169,7 @@ jobs:
 
     needs:
       - scope
-    if: needs.scope.outputs.providers == 'true'
+    if: always() && !cancelled() && needs.scope.result == 'success' && needs.scope.outputs.providers == 'true'
   msrv:
     needs: main-ci
     if: always() && !cancelled() && (needs.main-ci.result == 'skipped' || (needs.main-ci.result == 'success' && needs.main-ci.outputs.reused == 'false'))
@@ -221,7 +221,7 @@ jobs:
       - uses: ./.github/actions/build-manual
     needs:
       - scope
-    if: needs.scope.outputs.docs == 'true'
+    if: always() && !cancelled() && needs.scope.result == 'success' && needs.scope.outputs.docs == 'true'
   scope:
     needs: main-ci
     if: always() && !cancelled() && (needs.main-ci.result == 'skipped' || (needs.main-ci.result == 'success' && needs.main-ci.outputs.reused == 'false'))
