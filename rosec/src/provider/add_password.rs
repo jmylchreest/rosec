@@ -22,7 +22,7 @@ pub async fn run(args: ProviderAddPasswordArgs) -> Result<()> {
     if let PasswordManagement::LoginPassword { .. } = management {
         if !args.login_password {
             bail!(
-                "Provider '{vault_id}' has an offline cache. To let your Linux login password unlock it on this installation, rerun with --login-password."
+                "Provider '{vault_id}' supports Linux login password enrollment. To let your Linux login password unlock it on this installation, rerun with --login-password."
             );
         }
         let entry_id =
