@@ -10,6 +10,7 @@ use base64::Engine;
 use extism::Plugin;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use sha2::{Digest, Sha256};
 use tracing::{debug, info, warn};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -134,6 +135,11 @@ pub struct WasmProvider {
     /// during unlock.  Held in memory while unlocked so that sync() can update
     /// the cache without needing the password again.  Zeroized on lock().
     cache_key: std::sync::Mutex<Option<crate::cache::CacheKey>>,
+    /// For `keepassxc-file`: the 32-byte precomputed KDBX password component
+    /// `SHA-256(UTF-8(master_password))` captured during online unlock, so the
+    /// login-password slot can wrap the component without Rosec ever holding
+    /// the database password text.  Zeroized on lock().
+    password_component: std::sync::Mutex<Option<zeroize::Zeroizing<[u8; 32]>>>,
     /// Data-quality flag: true when in-memory data has not been confirmed
     /// against the remote.  See [`ProviderStatus::cached`] for semantics.
     cached: std::sync::atomic::AtomicBool,
@@ -241,11 +247,15 @@ impl WasmProvider {
 
         let mut capabilities = init.capabilities;
         // SM keeps its scoped machine-token registration when caching is disabled.
+        // keepassxc-file has no offline cache ABI; its enrollment owner exists
+        // only to host the login-password slot wrapping the KDBX password
+        // component.
         let (enrollment, degraded_enrollment) = match (scope, login_binding) {
             (Some((path, entry)), Some(binding))
-                if init.supports_cache_abi
+                if (init.supports_cache_abi
                     && (config.kind == "bitwarden-sm"
-                        || capabilities.contains(&Capability::OfflineCache)) =>
+                        || capabilities.contains(&Capability::OfflineCache)))
+                    || config.kind == "keepassxc-file" =>
             {
                 use crate::enrollment::EnrollmentState;
                 match EnrollmentState::open(path, entry, binding)
@@ -262,8 +272,8 @@ impl WasmProvider {
             capabilities.retain(|capability| *capability != Capability::OfflineCache);
         }
         if enrollment.is_some()
-            && config.offline_cache
-            && capabilities.contains(&Capability::OfflineCache)
+            && (config.kind == "keepassxc-file"
+                || (config.offline_cache && capabilities.contains(&Capability::OfflineCache)))
         {
             capabilities.push(Capability::LoginPassword);
         }
@@ -285,12 +295,101 @@ impl WasmProvider {
             callbacks: std::sync::RwLock::new(ProviderCallbacks::default()),
             last_sync_time: std::sync::Mutex::new(None),
             cache_key: std::sync::Mutex::new(None),
+            password_component: std::sync::Mutex::new(None),
             cached: std::sync::atomic::AtomicBool::new(false),
             last_cache_write: std::sync::Mutex::new(None),
             cache_operation: tokio::sync::Mutex::new(()),
             notifications_handle: std::sync::Mutex::new(None),
         })
     }
+
+
+    /// True for the KeePassXC file provider, whose login-password slot wraps
+    /// the KDBX password component instead of an offline cache key.
+    fn is_keepassxc_file(&self) -> bool {
+        self.config.kind == "keepassxc-file"
+    }
+
+    /// Capture the KDBX password component after a successful online unlock.
+    fn store_password_component(&self, password: &str) {
+        if !self.is_keepassxc_file() {
+            return;
+        }
+        let component: [u8; 32] = Sha256::digest(password.as_bytes()).into();
+        *self
+            .password_component
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Zeroizing::new(component));
+    }
+
+    fn clear_password_component(&self) {
+        *self
+            .password_component
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// keepassxc-file: unwrap the slot's KDBX password component with the Linux
+    /// login password, then open the live database with that component (the
+    /// guest reads any configured key file separately).
+    async fn unlock_with_password_component(
+        &self,
+        password: Zeroizing<String>,
+    ) -> Result<(), ProviderError> {
+        use base64::Engine;
+        let binding = self.active_login_binding()?;
+        let generation = self.worker.generation();
+        let _operation = self.cache_operation.lock().await;
+        self.worker.check_generation(generation)?;
+        let revision = self.slot_owner()?.revision()?;
+        let (slot, _) = self.load_active_login_slot()?;
+        let tag = slot.tag;
+        let component = tokio::task::spawn_blocking(move || {
+            slot.unwrap_component(&binding, &login_machine_key()?, password.as_bytes())
+        })
+        .await
+        .map_err(login_task_error)??;
+        self.worker.check_generation(generation)?;
+        let request = UnlockRequest {
+            resume_session: None,
+            auth_state_b64: None,
+            password: String::new(),
+            password_component_b64: Some(Zeroizing::new(
+                base64::engine::general_purpose::STANDARD.encode(component.as_ref()),
+            )),
+            registration_fields: None,
+            auth_fields: None,
+        };
+        let response = self
+            .worker
+            .dispatch_unlock(generation, request, false)
+            .await??;
+        if !response.ok {
+            return Err(map_unlock_guest_error(
+                self.user_facing_errors,
+                response.error,
+                response.error_kind,
+            ));
+        }
+        self.worker.check_generation(generation)?;
+        self.worker.commit_for_generation(generation, || {
+            let _owner = self.unlock_owner_guard(Some(revision), Some(tag))?;
+            self.cached
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+            if let Ok(mut last_sync) = self.last_sync_time.lock() {
+                *last_sync = Some(chrono::Utc::now());
+            }
+            self.start_notifications();
+            self.fire_callback(|callbacks| {
+                if let Some(callback) = &callbacks.on_unlocked {
+                    callback();
+                }
+            });
+            Ok(())
+        })?;
+        Ok(())
+    }
+
 
     fn guest_error(&self, message: Option<String>, kind: Option<ErrorKind>) -> ProviderError {
         if self.user_facing_errors {
@@ -1099,6 +1198,7 @@ impl WasmProvider {
                         .cache_key
                         .lock()
                         .unwrap_or_else(|e| e.into_inner()) = None;
+                    self.provider.clear_password_component();
                     self.provider.worker.invalidate();
                     self.provider.publish_locked();
                 }
@@ -1373,6 +1473,7 @@ impl WasmProvider {
         };
         let request = UnlockRequest {
             password: self.guest_unlock_password(password),
+            password_component_b64: None,
             registration_fields: Some(HashMap::from([(field.into(), token.as_str().to_owned())])),
             auth_fields: None,
             resume_session: None,
@@ -1439,6 +1540,7 @@ impl WasmProvider {
             resume_session: None,
             auth_state_b64,
             password: self.guest_unlock_password(password),
+            password_component_b64: None,
             registration_fields,
             auth_fields,
         };
@@ -1473,6 +1575,9 @@ impl WasmProvider {
                 kind => map_unlock_guest_error(self.user_facing_errors, response.error, kind),
             });
         }
+        // The guest just verified this password against the live database;
+        // keep only its 32-byte component for login-slot enrollment.
+        self.store_password_component(password);
         if let UnlockInput::WithRegistration {
             registration_fields,
             ..
@@ -1526,6 +1631,7 @@ impl WasmProvider {
             resume_session: None,
             auth_state_b64: None,
             password: self.guest_unlock_password(password),
+            password_component_b64: None,
             registration_fields: Some(fields_to_plain(&fields)),
             auth_fields: None,
         };
@@ -1710,26 +1816,55 @@ impl Provider for WasmProvider {
         let _operation = self.cache_operation.lock().await;
         let (generation, revision, epoch) =
             self.consume_login_authorization(authorization, LoginPasswordSlotAction::Enroll)?;
-        let data_key = {
+        // keepassxc-file wraps the KDBX password component captured during
+        // the verified online unlock; cache providers wrap the cache key.
+        let component = if self.is_keepassxc_file() {
+            Some(
+                self.password_component
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                    .ok_or(ProviderError::Locked)?,
+            )
+        } else {
+            None
+        };
+        let data_key = if component.is_none() {
             let guard = self.cache_key.lock().unwrap_or_else(|e| e.into_inner());
-            login_slot::copy_key(guard.as_ref().ok_or(ProviderError::Locked)?)
+            Some(login_slot::copy_key(
+                guard.as_ref().ok_or(ProviderError::Locked)?,
+            ))
+        } else {
+            None
         };
         let slot = tokio::task::spawn_blocking(move || {
             let id = format!("{:032x}", rand::random::<u128>());
-            login_slot::LoginSlot::wrap(
-                &binding,
-                &login_machine_key()?,
-                password.as_bytes(),
-                data_key,
-                id,
-                label,
-            )
+            let machine = login_machine_key()?;
+            match (component, data_key) {
+                (Some(component), _) => login_slot::LoginSlot::wrap_component(
+                    &binding,
+                    &machine,
+                    password.as_bytes(),
+                    &component,
+                    id,
+                    label,
+                ),
+                (None, Some(data_key)) => login_slot::LoginSlot::wrap(
+                    &binding,
+                    &machine,
+                    password.as_bytes(),
+                    data_key,
+                    id,
+                    label,
+                ),
+                (None, None) => Err(ProviderError::Locked),
+            }
         })
         .await
         .map_err(login_task_error)??;
         let id = slot.id.clone();
         let guard = self.cache_key.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.is_none() {
+        if !self.is_keepassxc_file() && guard.is_none() {
             return Err(ProviderError::Locked);
         }
         self.worker.commit_for_generation(generation, || {
@@ -1906,6 +2041,9 @@ impl Provider for WasmProvider {
         &self,
         password: Zeroizing<String>,
     ) -> Result<(), ProviderError> {
+        if self.is_keepassxc_file() {
+            return self.unlock_with_password_component(password).await;
+        }
         let binding = self.active_login_binding()?;
         let generation = self.worker.generation();
         let _operation = self.cache_operation.lock().await;
@@ -1928,7 +2066,6 @@ impl Provider for WasmProvider {
         old: Zeroizing<String>,
         new: Zeroizing<String>,
     ) -> Result<(), ProviderError> {
-        use crate::cache::login_slot;
         let binding = self.active_login_binding()?;
         let generation = self.worker.generation();
         let _operation = self.cache_operation.lock().await;
@@ -1938,15 +2075,7 @@ impl Provider for WasmProvider {
         let old_tag = slot.tag;
         let slot = tokio::task::spawn_blocking(move || {
             let machine = login_machine_key()?;
-            let key = slot.unwrap(&binding, &machine, old.as_bytes())?;
-            login_slot::LoginSlot::wrap(
-                &binding,
-                &machine,
-                new.as_bytes(),
-                key,
-                slot.id,
-                slot.label,
-            )
+            slot.rewrap(&binding, &machine, old.as_bytes(), new.as_bytes())
         })
         .await
         .map_err(login_task_error)??;
@@ -1971,6 +2100,7 @@ impl Provider for WasmProvider {
             .take();
         // Clear host-held key material even if guest cleanup fails or times out.
         *self.cache_key.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.clear_password_component();
 
         let resp: SimpleResponse = self.worker.lock().await?;
         if resp.ok {
