@@ -62,3 +62,11 @@ encoding_rs = "0.8"
 # needed to open password+keyfile KDBX databases without the plaintext password.
 [patch.crates-io]
 keepass = { path = "vendor/keepass" }
+
+[dev-dependencies]
+sha2 = "0.10"
+
+[[test]]
+name = "password_component"
+path = "tests/password_component.rs"
+required-features = ["fixture-generation"]
