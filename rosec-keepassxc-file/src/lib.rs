@@ -34,7 +34,7 @@ use std::sync::{Mutex, MutexGuard};
 
 use base64::Engine;
 use extism_pdk::*;
-use keepass::{Database, DatabaseKey};
+use keepass::{Database, DatabaseKey, PasswordComponent};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::protocol::*;
@@ -79,17 +79,28 @@ struct AuthState {
     last_mtime_secs: u64,
     /// Epoch seconds when the database was loaded — exposed via `status`.
     last_sync_epoch_secs: u64,
-    /// Cached master password.  Held in `Zeroizing` so it scrubs on lock().
-    /// Lets `sync()` re-decrypt automatically when the kdbx file changes
-    /// on disk (e.g. when KeePassXC saves a new entry) instead of
-    /// forcing the user to re-authenticate.
+    /// Cached credential used to re-open the database.  Held in `Zeroizing`
+    /// so it scrubs on lock().  Lets `sync()` re-decrypt automatically when
+    /// the kdbx file changes on disk (e.g. when KeePassXC saves a new
+    /// entry) instead of forcing the user to re-authenticate.
     ///
-    /// Trade-off: master password sits in WASM linear memory for the
+    /// Either the plaintext master password, or — when the host unwrapped a
+    /// Rosec login-password slot — the 32-byte precomputed password
+    /// component `SHA-256(UTF-8(master_password))`.  The component variant
+    /// means the plaintext password never enters this guest during a
+    /// PAM/unlock-with-login-password session.
+    ///
+    /// Trade-off: the credential sits in WASM linear memory for the
     /// duration of the unlocked session.  Same threat model as the
     /// existing rosec-wasm cache_key mechanism for Bitwarden — acceptable
     /// because the WASM sandbox is process-isolated and lock() zeroizes
     /// the entire AuthState.
-    master_password: Zeroizing<String>,
+    credential: AuthCredential,
+}
+
+enum AuthCredential {
+    Password(Zeroizing<String>),
+    Component(Zeroizing<[u8; 32]>),
 }
 
 // ── plugin_manifest ───────────────────────────────────────────────────────────
@@ -155,13 +166,18 @@ pub fn status(_: ()) -> FnResult<Json<StatusResponse>> {
 
 // ── unlock ────────────────────────────────────────────────────────────────────
 
-fn open_database(path: &str, key_file: Option<&str>, password: &str) -> Result<Database, String> {
+fn open_database(
+    path: &str,
+    key_file: Option<&str>,
+    password: Option<&str>,
+    component: Option<&[u8; 32]>,
+) -> Result<Database, String> {
     info!("kdbx: reading file '{}'", path);
     let bytes = host_file::read(path).map_err(|e| format!("read '{path}': {e}"))?;
     info!("kdbx: read {} bytes; building key", bytes.len());
 
-    if password.is_empty() && key_file.is_none() {
-        return Err("master password or key file required".into());
+    if password.is_none_or(|p| p.is_empty()) && component.is_none() && key_file.is_none() {
+        return Err("master password, password component, or key file required".into());
     }
 
     // KeePassXC supports three auth modes:
@@ -172,9 +188,13 @@ fn open_database(path: &str, key_file: Option<&str>, password: &str) -> Result<D
     // `with_password("")` does NOT mean "no password" — it derives a key from
     // the empty string, which is a different composite key than "no password
     // factor at all".  So we must skip with_password entirely when the user
-    // didn't supply one.
+    // didn't supply one.  A precomputed password component
+    // (SHA-256(UTF-8(password))) is a distinct key element, so it combines
+    // with a key file exactly like the plaintext password would.
     let mut key = DatabaseKey::new();
-    if !password.is_empty() {
+    if let Some(component) = component {
+        key = key.with_precomputed_password_component(&PasswordComponent::from_bytes(*component));
+    } else if let Some(password) = password.filter(|p| !p.is_empty()) {
         key = key.with_password(password);
     }
     if let Some(kf_path) = key_file {
@@ -227,18 +247,70 @@ pub fn unlock(Json(mut req): Json<UnlockRequest>) -> FnResult<Json<SimpleRespons
     // the original on the request struct.  Two reasons:
     //  - `req.password` is an ordinary `String` whose backing allocation
     //    is freed (without zeroing) when this function returns.
-    //  - The cached copy on `AuthState.master_password` lives for the
+    //  - The cached copy on `AuthState.credential` lives for the
     //    duration of the unlocked session for host_watch re-decrypt; we
     //    don't want a *second* copy on the stack/heap as well.
     let password = Zeroizing::new(std::mem::take(&mut req.password));
 
-    match open_database(&path, key_file.as_deref(), &password) {
+    // A host-managed login-password slot carries the precomputed password
+    // component instead of the plaintext password.  Decode and validate it
+    // before touching the database; the live open below verifies it.
+    let component: Result<Option<Zeroizing<[u8; 32]>>, String> = (|| {
+        match req.password_component_b64.take() {
+            Some(b64) => {
+                let raw = base64::engine::general_purpose::STANDARD
+                    .decode(b64.as_bytes())
+                    .map_err(|e| format!("password component is not valid base64: {e}"))?;
+                let bytes: Result<[u8; 32], _> = raw.try_into();
+                Ok(Some(Zeroizing::new(
+                    bytes.map_err(|_| "password component must be 32 bytes".to_string())?,
+                )))
+            }
+            None => Ok(None),
+        }
+    })();
+    let component = match component {
+        Ok(component) => component,
+        Err(message) => {
+            return Ok(Json(SimpleResponse {
+                ok: false,
+                error: Some(message),
+                error_kind: Some(ErrorKind::Unavailable),
+                two_factor_methods: None,
+            }));
+        }
+    };
+    if component.is_some() && !password.is_empty() {
+        return Ok(Json(SimpleResponse {
+            ok: false,
+            error: Some("send either password or password_component_b64, not both".into()),
+            error_kind: Some(ErrorKind::Unavailable),
+            two_factor_methods: None,
+        }));
+    }
+
+    let credential = match &component {
+        Some(component) => AuthCredential::Component(component.clone()),
+        None => AuthCredential::Password(password),
+    };
+    match open_database(
+        &path,
+        key_file.as_deref(),
+        match &credential {
+            AuthCredential::Password(p) => Some(p.as_str()),
+            AuthCredential::Component(_) => None,
+        },
+        match &credential {
+            AuthCredential::Component(c) => Some(&**c),
+            AuthCredential::Password(_) => None,
+        },
+    ) {
         Ok(db) => {
             state.auth = Some(AuthState {
                 db,
                 last_mtime_secs: mtime_secs,
                 last_sync_epoch_secs: now_epoch_secs(),
-                master_password: password,
+                credential,
             });
             // Subscribe to host filesystem events for the kdbx (and the key
             // file, if any).  Failure here is non-fatal — we still fall back
@@ -265,6 +337,7 @@ pub fn unlock(Json(mut req): Json<UnlockRequest>) -> FnResult<Json<SimpleRespons
             // rather than treating it as an unavailable provider.
             let kind = if msg.contains("InvalidKey")
                 || msg.to_lowercase().contains("incorrect password")
+                || msg.to_lowercase().contains("incorrect key")
                 || msg.contains("HmacBlock")
             {
                 ErrorKind::AuthFailed
@@ -330,8 +403,12 @@ fn try_redecrypt(state: &mut GuestState) -> Result<bool, String> {
     );
     let path = state.config.path.clone();
     let key_file = state.config.key_file.clone();
-    // Hold the password by &Zeroizing<String>; no plaintext clone.
-    let db = open_database(&path, key_file.as_deref(), &auth.master_password)?;
+    // Re-open with whichever credential unlocked the session; no plaintext clone.
+    let (password, component) = match &auth.credential {
+        AuthCredential::Password(p) => (Some(p.as_str()), None),
+        AuthCredential::Component(c) => (None, Some(&**c)),
+    };
+    let db = open_database(&path, key_file.as_deref(), password, component)?;
     auth.db = db;
     auth.last_mtime_secs = stat.mtime_secs;
     auth.last_sync_epoch_secs = now_epoch_secs();
