@@ -383,12 +383,20 @@ use std::time::SystemTime;
 /// for confirmation — the whole point of ssh_confirm is to defeat silent
 /// abuse, so a headless fallback that signs anyway makes the option a no-op.
 pub fn build_confirm_callback(
-    get_config: impl Fn() -> (PromptConfig, rosec_core::config::SandboxConfig) + Send + Sync + 'static,
+    get_config: impl Fn() -> (
+        PromptConfig,
+        rosec_core::config::SandboxConfig,
+        zbus::Connection,
+    ) + Send
+    + Sync
+    + 'static,
 ) -> ConfirmCallback {
     Arc::new(move |fingerprint: String, item_name: String| {
-        let (cfg, sandbox_cfg) = get_config();
+        let (cfg, sandbox_cfg, conn) = get_config();
         Box::pin(async move {
-            let Some(prompt) = crate::prompt::DaemonPrompt::from_config(&cfg, sandbox_cfg) else {
+            let Some(prompt) =
+                crate::prompt::DaemonPrompt::from_config(&cfg, sandbox_cfg, Some(conn))
+            else {
                 warn!("rosec-prompt not found alongside daemon binary, denying sign request");
                 return false;
             };

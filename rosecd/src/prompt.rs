@@ -1,8 +1,5 @@
 //! Shared confirmation and account-selection prompts for SSH and passkeys.
 
-use std::os::fd::AsRawFd;
-use std::process::Stdio;
-
 use rosec_core::config::{PromptConfig, SandboxConfig};
 use rosec_core::prompt::{self, PROMPT_RESPONSE_TIMEOUT};
 use serde_json::Value;
@@ -12,6 +9,7 @@ use tracing::warn;
 use zeroize::Zeroizing;
 
 pub(crate) struct DaemonPrompt {
+    conn: Option<zbus::Connection>,
     program: String,
     builtin: bool,
     sandbox: SandboxConfig,
@@ -19,16 +17,14 @@ pub(crate) struct DaemonPrompt {
 }
 
 impl DaemonPrompt {
-    pub(crate) fn from_config(config: &PromptConfig, sandbox: SandboxConfig) -> Option<Self> {
-        let builtin = matches!(config.backend.as_str(), "builtin" | "");
-        let program = if builtin {
-            prompt::resolve_sibling_binary("rosec-prompt")?
-                .to_string_lossy()
-                .into_owned()
-        } else {
-            config.backend.clone()
-        };
+    pub(crate) fn from_config(
+        config: &PromptConfig,
+        sandbox: SandboxConfig,
+        conn: Option<zbus::Connection>,
+    ) -> Option<Self> {
+        let (program, builtin) = prompt::resolve_program(config)?;
         Some(Self {
+            conn,
             program,
             builtin,
             sandbox,
@@ -76,38 +72,16 @@ impl DaemonPrompt {
     ) -> std::io::Result<Zeroizing<Vec<u8>>> {
         use std::io::Error;
 
-        let has_display =
-            std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("DISPLAY").is_some();
-        if !has_display && !std::path::Path::new("/dev/tty").exists() {
-            return Err(Error::other("no display or TTY for prompt"));
-        }
-        let mut command = tokio::process::Command::new(&self.program);
-        let channel = self
-            .builtin
-            .then(prompt::response_socket_pair)
-            .transpose()?;
-        if let Some((_, writer)) = &channel {
-            prompt::attach_response_fd(command.as_std_mut(), writer.as_raw_fd());
-        }
-        // SAFETY: setsid is async-signal-safe.
-        unsafe {
-            command.pre_exec(|| {
-                libc::setsid();
-                Ok(())
-            });
-        }
-        command.envs(rosec_core::sandbox::spawn::sandbox_env_for_subprocess(
+        let target = rosec_secret_service::prompt_env::resolve_prompt_target(self.conn.as_ref())
+            .await
+            .ok_or_else(|| Error::other("no display or TTY for prompt"))?;
+        let mut command = tokio::process::Command::from(target.command(
+            &self.program,
+            self.builtin,
             &self.sandbox,
-        ));
-        if !has_display {
-            command.arg("--tty");
-        }
-        let mut child = command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .kill_on_drop(true)
-            .spawn()?;
+        )?);
+        let channel = prompt::prepare_response_channel(command.as_std_mut(), self.builtin)?;
+        let mut child = command.kill_on_drop(true).spawn()?;
         let stdout = child
             .stdout
             .take()
@@ -168,16 +142,73 @@ impl DaemonPrompt {
 }
 
 #[cfg(test)]
+pub(crate) fn run_with_test_display(name: &str) -> bool {
+    if std::env::var_os("ROSEC_TEST_CONFIRM_CHILD").is_some() {
+        return false;
+    }
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name])
+        .env("ROSEC_TEST_CONFIRM_CHILD", "1")
+        .env("DISPLAY", ":test")
+        .status()
+        .unwrap();
+    assert!(status.success());
+    true
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use rosec_uhid::ctap2::engine::{ConfirmAction, UserGesture};
     use std::os::unix::fs::PermissionsExt;
 
     #[tokio::test]
+    async fn headless_ssh_and_passkey_requests_deny_without_spawning() {
+        if std::env::var_os("ROSEC_HEADLESS_TEST").is_none() {
+            let status = std::process::Command::new("setsid")
+                .arg("--wait")
+                .arg(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "prompt::tests::headless_ssh_and_passkey_requests_deny_without_spawning",
+                ])
+                .env("ROSEC_HEADLESS_TEST", "1")
+                .env_remove("DISPLAY")
+                .env_remove("WAYLAND_DISPLAY")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let helper = dir.path().join("helper");
+        std::fs::write(&helper, "#!/bin/sh\ntouch \"$0.ran\"\n").unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let config = PromptConfig {
+            backend: helper.to_str().unwrap().into(),
+            ..Default::default()
+        };
+        let prompt = DaemonPrompt::from_config(&config, Default::default(), None).unwrap();
+        assert!(!crate::ssh::confirm_sign(&prompt, "fixture", "fixture").await);
+        assert!(
+            !prompt
+                .confirm(ConfirmAction::Authenticate, "example.org", "fixture")
+                .await
+        );
+        assert!(!helper.with_extension("ran").exists());
+    }
+
+    #[tokio::test]
     async fn builtin_confirmation_requires_an_explicit_acknowledgement_and_success() {
+        if run_with_test_display(
+            "prompt::tests::builtin_confirmation_requires_an_explicit_acknowledgement_and_success",
+        ) {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let helper = dir.path().join("prompt");
         let prompt = DaemonPrompt {
+            conn: None,
             program: helper.to_string_lossy().into_owned(),
             builtin: true,
             sandbox: Default::default(),

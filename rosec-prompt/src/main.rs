@@ -42,7 +42,7 @@
 //! # Display mode
 //!
 //! If `WAYLAND_DISPLAY` or `DISPLAY` is set, the iced Wayland GUI is used.
-//! Otherwise credentials are collected via `rpassword` (hidden) or plain
+//! Otherwise credentials are collected with echo suppression (hidden) or plain
 //! readline (visible text). A private response socket is mandatory in both
 //! modes, so direct invocation fails closed before accepting credentials.
 
@@ -131,7 +131,7 @@ fn main() -> Result<()> {
     // selected mode. GUI mode unlocks more paths (compositor, GPU, fonts)
     // than TTY. The screenshot-helper short-circuit above applies its own
     // ruleset inside gui::run_screenshot_helper().
-    if has_display {
+    if has_display && !std::env::args().any(|arg| arg == "--tty") {
         sandbox::restrict(sandbox::Mode::Gui);
         gui::run(request)
     } else {

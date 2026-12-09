@@ -393,7 +393,7 @@ async fn handle_cbor(
 /// settings each ceremony); `None` if no prompt binary can be resolved.
 fn build_gesture(state: &Arc<ServiceState>) -> Option<DaemonPrompt> {
     let cfg = state.live_config();
-    DaemonPrompt::from_config(&cfg.prompt, cfg.sandbox.clone())
+    DaemonPrompt::from_config(&cfg.prompt, cfg.sandbox.clone(), Some(state.conn()))
 }
 
 /// Drive `fut` while emitting a CTAPHID keepalive every 100 ms, so the browser
@@ -468,6 +468,11 @@ mod tests {
     async fn custom_helper_exit_status_approves_a_confirmation() {
         use std::os::unix::fs::PermissionsExt as _;
 
+        if crate::prompt::run_with_test_display(
+            "fido2_ceremony::tests::custom_helper_exit_status_approves_a_confirmation",
+        ) {
+            return;
+        }
         let dir = std::env::temp_dir().join(format!("rosec-fido2-prompt-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let helper = dir.join("prompt.sh");
@@ -478,7 +483,7 @@ mod tests {
             backend: helper.to_string_lossy().into_owned(),
             ..Default::default()
         };
-        let gesture = DaemonPrompt::from_config(&config, Default::default()).unwrap();
+        let gesture = DaemonPrompt::from_config(&config, Default::default(), None).unwrap();
         assert!(
             gesture
                 .confirm(ConfirmAction::Authenticate, "example.com", "alice")

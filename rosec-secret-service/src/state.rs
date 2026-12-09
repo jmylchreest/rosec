@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
-use std::os::fd::AsRawFd as _;
 use std::os::unix::process::CommandExt as _;
 use std::process::{Child, ExitStatus};
 use std::sync::{Arc, RwLock};
@@ -1175,65 +1174,17 @@ impl ServiceState {
         }
         let PromptEnv {
             cfg: prompt_cfg,
-            program,
-            has_display,
-            has_tty,
-            display_env,
+            launch,
         } = self.resolve_prompt_env();
-        if has_display || has_tty {
+        if let Some((program, builtin_prompt, target)) = launch {
             let json = build_prompt_json(provider_id_str, label, &prompt_cfg, caller);
 
-            tracing::debug!(
-                %program, has_display, has_tty,
-                "launching rosec-prompt"
-            );
-
-            let mut cmd = std::process::Command::new(&program);
-            let builtin_prompt = matches!(prompt_cfg.backend.as_str(), "builtin" | "");
+            let mut cmd = target
+                .command(&program, builtin_prompt, &self.live_config().sandbox)
+                .map_err(|e| FdoError::Failed(e.to_string()))?;
             let mut response_channel =
-                if builtin_prompt {
-                    Some(rosec_core::prompt::response_socket_pair().map_err(|e| {
-                        FdoError::Failed(format!("private prompt channel failed: {e}"))
-                    })?)
-                } else {
-                    None
-                };
-            if let Some((_, child_response)) = &response_channel {
-                rosec_core::prompt::attach_response_fd(&mut cmd, child_response.as_raw_fd());
-            }
-            // SAFETY: pre_exec runs after fork() in the child process.
-            // setsid() is async-signal-safe and has no preconditions.
-            // Detach from the calling terminal so Ctrl+C in the user's
-            // shell does not send SIGINT to this child.
-            unsafe {
-                cmd.pre_exec(|| {
-                    libc::setsid();
-                    Ok(())
-                });
-            }
-            cmd.stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::inherit());
-
-            // Inject display vars discovered from the systemd user manager
-            // so the child can connect to the compositor.
-            for (key, value) in &display_env {
-                cmd.env(key, value);
-            }
-
-            // Propagate the daemon's sandbox decisions into the child's env
-            // so rosec-prompt's per-binary Landlock honours the operator's
-            // config without rosec-prompt needing to read rosec.toml.
-            for (k, v) in
-                rosec_core::sandbox::spawn::sandbox_env_for_subprocess(&self.live_config().sandbox)
-            {
-                cmd.env(k, v);
-            }
-
-            if !has_display {
-                cmd.arg("--tty");
-            }
-
+                rosec_core::prompt::prepare_response_channel(&mut cmd, builtin_prompt)
+                    .map_err(|e| FdoError::Failed(format!("private prompt channel failed: {e}")))?;
             match cmd.spawn() {
                 Ok(mut child) => {
                     let response_started = Instant::now();
@@ -1325,13 +1276,12 @@ impl ServiceState {
 
                     return Ok(password);
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound && has_tty => {
-                    // Binary not found but a TTY is available — fall through
-                    // to the embedded TTY prompt below.
-                    tracing::info!(
-                        program = %program,
-                        "rosec-prompt binary not found; using built-in TTY prompt"
-                    );
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::NotFound
+                        && crate::prompt_env::open_terminal().is_ok() =>
+                {
+                    tracing::info!(%program, "prompt helper missing; using embedded TTY prompt");
+                    return self.builtin_tty_prompt(&prompt_path, provider_id, label);
                 }
                 Err(e) => {
                     return Err(FdoError::Failed(format!(
@@ -1339,16 +1289,6 @@ impl ServiceState {
                     )));
                 }
             }
-        }
-        // Reached when either:
-        // - rosec-prompt binary was not found but /dev/tty is available, or
-        // - there is no display (TTY-only) and the binary is missing.
-        //
-        // Opens /dev/tty directly and prompts using the daemon's built-in
-        // read_hidden() — the same code path used by UnlockWithTty, minus
-        // the D-Bus fd-passing overhead.
-        if has_tty {
-            return self.builtin_tty_prompt(&prompt_path, provider_id, label);
         }
         tracing::debug!(
             %provider_id,
@@ -1395,19 +1335,15 @@ impl ServiceState {
         caller: Option<CallerInfo>,
     ) -> Result<HashMap<String, Zeroizing<String>>, FdoError> {
         use std::io::BufRead as _;
-        use std::process::Stdio;
 
         tracing::debug!(%prompt_path, %title, "spawn_prompt_fields called");
 
         let PromptEnv {
             cfg: prompt_cfg,
-            program,
-            has_display,
-            has_tty,
-            display_env,
+            launch,
         } = self.resolve_prompt_env();
 
-        if !has_display && !has_tty {
+        let Some((program, builtin_prompt, target)) = launch else {
             tracing::debug!(
                 %title,
                 "prompt dismissed: no display server and no controlling TTY — \
@@ -1416,51 +1352,16 @@ impl ServiceState {
             return Err(FdoError::Failed(
                 "headless: no display, no TTY — cannot prompt for 2FA".to_string(),
             ));
-        }
+        };
 
         let json = build_prompt_fields_json(title, message, fields_json, &prompt_cfg, caller);
 
-        let mut cmd = std::process::Command::new(&program);
-        let builtin_prompt = matches!(prompt_cfg.backend.as_str(), "builtin" | "");
-        let mut response_channel = if builtin_prompt {
-            Some(
-                rosec_core::prompt::response_socket_pair()
-                    .map_err(|e| FdoError::Failed(format!("private prompt channel failed: {e}")))?,
-            )
-        } else {
-            None
-        };
-        if let Some((_, child_response)) = &response_channel {
-            rosec_core::prompt::attach_response_fd(&mut cmd, child_response.as_raw_fd());
-        }
-        // SAFETY: pre_exec runs after fork() in the child process.
-        // setsid() is async-signal-safe and has no preconditions.
-        unsafe {
-            cmd.pre_exec(|| {
-                libc::setsid();
-                Ok(())
-            });
-        }
-        cmd.stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit());
-
-        // Inject display vars discovered from the systemd user manager.
-        for (key, value) in &display_env {
-            cmd.env(key, value);
-        }
-
-        // Propagate sandbox decisions to the child (see spawn_prompt above).
-        for (k, v) in
-            rosec_core::sandbox::spawn::sandbox_env_for_subprocess(&self.live_config().sandbox)
-        {
-            cmd.env(k, v);
-        }
-
-        if !has_display {
-            cmd.arg("--tty");
-        }
-
+        let mut cmd = target
+            .command(&program, builtin_prompt, &self.live_config().sandbox)
+            .map_err(|e| FdoError::Failed(e.to_string()))?;
+        let mut response_channel =
+            rosec_core::prompt::prepare_response_channel(&mut cmd, builtin_prompt)
+                .map_err(|e| FdoError::Failed(format!("private prompt channel failed: {e}")))?;
         let mut child = cmd
             .spawn()
             .map_err(|e| FdoError::Failed(format!("rosec-prompt failed to launch: {e}")))?;

@@ -1,7 +1,9 @@
 //! TTY mode — used when no Wayland/X compositor is reachable.
 
 use std::collections::HashMap;
-use std::io;
+use std::fs::File;
+use std::io::{self, BufRead, IsTerminal, Write};
+use std::os::fd::AsFd;
 
 use anyhow::Result;
 use zeroize::Zeroizing;
@@ -13,37 +15,26 @@ use crate::request::{FieldKind, PromptRequest, SelectRequest};
 /// reachable. Prints the options, reads a 1-based index, and returns the
 /// selected opaque handle over the private response socket. Empty input or
 /// `q` cancels (exit 1).
-fn run_select(request: &PromptRequest, select: &SelectRequest) -> Result<()> {
-    use std::collections::HashMap;
-
+fn run_select(request: &PromptRequest, select: &SelectRequest, mut tty: &File) -> Result<()> {
     if select.options.is_empty() {
         return Err(anyhow::anyhow!("select request has no options"));
     }
 
     if !request.title.is_empty() {
-        eprintln!("{}", request.title);
+        writeln!(tty, "{}", request.title)?;
     }
     if !request.message.is_empty() {
-        eprintln!("{}", request.message);
+        writeln!(tty, "{}", request.message)?;
     }
-    eprintln!();
+    writeln!(tty)?;
     for (i, opt) in select.options.iter().enumerate() {
         if opt.secondary.is_empty() {
-            eprintln!("  {}) {}", i + 1, opt.primary);
+            writeln!(tty, "  {}) {}", i + 1, opt.primary)?;
         } else {
-            eprintln!("  {}) {}  ({})", i + 1, opt.primary, opt.secondary);
+            writeln!(tty, "  {}) {}  ({})", i + 1, opt.primary, opt.secondary)?;
         }
     }
-    eprintln!();
-
-    // The request occupies stdin (main reads it to EOF), so read the choice
-    // from the controlling terminal directly — the same reason password
-    // fields go through rpassword rather than stdin.
-    let mut tty = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open("/dev/tty")
-        .map_err(|e| anyhow::anyhow!("selection prompt needs a terminal: {e}"))?;
+    writeln!(tty)?;
 
     loop {
         {
@@ -54,7 +45,7 @@ fn run_select(request: &PromptRequest, select: &SelectRequest) -> Result<()> {
         let mut buf = String::new();
         {
             use std::io::{BufRead as _, BufReader};
-            BufReader::new(&tty)
+            BufReader::new(tty)
                 .read_line(&mut buf)
                 .map_err(|e| anyhow::anyhow!("failed to read selection: {e}"))?;
         }
@@ -69,12 +60,12 @@ fn run_select(request: &PromptRequest, select: &SelectRequest) -> Result<()> {
                 emit_secret_json(&out)?;
                 return Ok(());
             }
-            _ => eprintln!("Invalid selection."),
+            _ => writeln!(tty, "Invalid selection.")?,
         }
     }
 }
 
-/// Collect credentials from a TTY using rpassword (hidden) or plain readline (text).
+/// Collect credentials from a TTY on the selected terminal.
 ///
 /// In confirm mode (zero fields), prints the title/message and asks for y/N
 /// confirmation. Exit 0 = confirmed, exit 1 = cancelled.
@@ -91,22 +82,32 @@ pub(crate) fn run(request: PromptRequest) -> Result<()> {
         std::process::exit(2);
     }
 
+    let mut tty = if std::env::args().any(|a| a == "--tty-on-stderr") {
+        let file = File::from(io::stderr().as_fd().try_clone_to_owned()?);
+        anyhow::ensure!(file.is_terminal(), "prompt requires a terminal");
+        file
+    } else {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/tty")?
+    };
     if let Some(select) = &request.select {
-        return run_select(&request, select);
+        return run_select(&request, select, &tty);
     }
 
     let fields = request.effective_fields();
 
     if !request.title.is_empty() {
-        eprintln!("{}", request.title);
+        writeln!(tty, "{}", request.title)?;
     }
     if !request.message.is_empty() {
-        eprintln!("{}", request.message);
+        writeln!(tty, "{}", request.message)?;
     }
     if !request.hint.is_empty() {
-        eprintln!("({})", request.hint);
+        writeln!(tty, "({})", request.hint)?;
     }
-    eprintln!();
+    writeln!(tty)?;
 
     if fields.is_empty() {
         let confirm_label = if request.confirm_label.is_empty() {
@@ -119,9 +120,9 @@ pub(crate) fn run(request: PromptRequest) -> Result<()> {
         } else {
             &request.cancel_label
         };
-        eprint!("{confirm_label} / {cancel_label} [y/N]: ");
+        write!(tty, "{confirm_label} / {cancel_label} [y/N]: ")?;
         let mut buf = String::new();
-        io::stdin()
+        io::BufReader::new(&tty)
             .read_line(&mut buf)
             .map_err(|e| anyhow::anyhow!("failed to read confirmation: {e}"))?;
         let answer = buf.trim().to_lowercase();
@@ -141,18 +142,15 @@ pub(crate) fn run(request: PromptRequest) -> Result<()> {
         };
         let value: Zeroizing<String> = match field.kind {
             FieldKind::Password | FieldKind::Secret | FieldKind::Totp => {
-                let prompt = format!("{label}: ");
-                Zeroizing::new(
-                    rpassword::prompt_password(&prompt)
-                        .map_err(|e| anyhow::anyhow!("failed to read {}: {e}", field.id))?,
-                )
+                rosec_core::tty::read_hidden(&tty, None, &format!("{label}: "))?
             }
             FieldKind::Text => {
-                eprint!("{label}: ");
+                write!(tty, "{label}: ")?;
                 let mut buf = String::new();
-                io::stdin()
+                let count = io::BufReader::new(&tty)
                     .read_line(&mut buf)
                     .map_err(|e| anyhow::anyhow!("failed to read {}: {e}", field.id))?;
+                anyhow::ensure!(count > 0, "terminal closed");
                 Zeroizing::new(buf.trim_end_matches(['\n', '\r']).to_string())
             }
         };
