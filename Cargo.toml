@@ -59,7 +59,6 @@ base64 = "0.23.1"
 rand = "0.10.4"
 block-padding = "0.4.2"
 num-bigint = "0.5.1"
-rpassword = "7"
 libc = "0.2"
 toml_edit = "0.25"
 futures-util = { version = "0.3", features = ["sink"] }

@@ -1,6 +1,6 @@
 //! Read hidden fields and restore the terminal after a prompt.
 use std::fs::File;
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
 use zeroize::Zeroizing;
 /// Keep a descriptor and saved terminal settings in the supervising process.
@@ -8,6 +8,7 @@ use zeroize::Zeroizing;
 pub struct PromptTerminal {
     file: File,
     original: libc::termios,
+    restore_input_mode: bool,
 }
 
 impl PromptTerminal {
@@ -19,6 +20,7 @@ impl PromptTerminal {
         }
         Ok(Self {
             file,
+            restore_input_mode: false,
             original: unsafe { original.assume_init() },
         })
     }
@@ -36,6 +38,10 @@ impl Drop for PromptTerminal {
         let fd = self.file.as_raw_fd();
         // SAFETY: self owns fd, and tcgetattr initializes current on success.
         unsafe {
+            if self.restore_input_mode {
+                libc::tcsetattr(fd, libc::TCSAFLUSH, &self.original);
+                return;
+            }
             if libc::tcgetattr(fd, current.as_mut_ptr()) != 0 {
                 return;
             }
@@ -47,6 +53,27 @@ impl Drop for PromptTerminal {
             }
         }
     }
+}
+
+/// Open the caller's controlling terminal independently of stdin and stdout.
+pub fn open_controlling_terminal() -> io::Result<File> {
+    File::options().read(true).write(true).open("/dev/tty")
+}
+
+/// Collect a secret in a foreground CLI. Deliver keyboard SIGINT after echo
+/// has been restored, even when the process uses the default signal action.
+pub fn read_hidden_interactive(file: &File, prompt: &str) -> io::Result<Zeroizing<String>> {
+    let result = read_hidden_with(file, None, prompt, true);
+    if result
+        .as_ref()
+        .is_err_and(|e| e.kind() == io::ErrorKind::Interrupted)
+    {
+        // SAFETY: raise delivers SIGINT using the caller's existing disposition.
+        unsafe {
+            libc::raise(libc::SIGINT);
+        }
+    }
+    result
 }
 
 /// Read one line from `fd` with terminal echo disabled.
@@ -62,17 +89,33 @@ impl Drop for PromptTerminal {
 /// caller can clean up without blocking.  Closing the write end of a pipe
 /// passed as `cancel_fd` is the intended cancellation mechanism.
 pub fn read_hidden(
-    mut file: &File,
+    file: &File,
     cancel_fd: Option<RawFd>,
     prompt: &str,
 ) -> io::Result<Zeroizing<String>> {
-    let guard = PromptTerminal::new(file.try_clone()?)?;
+    read_hidden_with(file, cancel_fd, prompt, false)
+}
+
+fn read_hidden_with(
+    mut file: &File,
+    cancel_fd: Option<RawFd>,
+    prompt: &str,
+    foreground: bool,
+) -> io::Result<Zeroizing<String>> {
+    let mut guard = PromptTerminal::new(file.try_clone()?)?;
     let fd = file.as_raw_fd();
     let mut noecho = guard.original;
     // Disable echo and the newline-echo-when-echo-off flag.
     noecho.c_lflag &= !(libc::ECHO as libc::tcflag_t);
     noecho.c_lflag &= !(libc::ECHONL as libc::tcflag_t);
 
+    if foreground {
+        // Read terminal editing keys ourselves so Ctrl-C cannot terminate a
+        // standalone CLI until the terminal has been restored.
+        noecho.c_lflag &= !(libc::ICANON | libc::ISIG);
+        noecho.c_cc[libc::VMIN] = 1;
+        noecho.c_cc[libc::VTIME] = 0;
+    }
     // TCSAFLUSH: apply new settings AND discard any unread input in the
     // kernel tty buffer (e.g. stale keypresses from between prompts).
     unsafe {
@@ -80,6 +123,8 @@ pub fn read_hidden(
             return Err(io::Error::last_os_error());
         }
     }
+
+    guard.restore_input_mode = foreground;
 
     // Display the prompt only after input is hidden.
     file.write_all(prompt.as_bytes())?;
@@ -125,7 +170,11 @@ pub fn read_hidden(
     // Read one line into a Zeroizing buffer so the raw bytes are scrubbed on
     // drop regardless of what happens next.
     let mut buf = Zeroizing::new(Vec::<u8>::new());
-    let result = io::BufReader::new(file).read_until(b'\n', &mut buf);
+    let result = if foreground {
+        read_keyboard(file, &mut buf)
+    } else {
+        io::BufReader::new(file).read_until(b'\n', &mut buf)
+    };
 
     // The guard restores termios on drop (runs when this function returns),
     // but we also restore explicitly here so the newline write below sees
@@ -136,6 +185,7 @@ pub fn read_hidden(
         if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &guard.original) } != 0 {
             return Err(io::Error::last_os_error());
         }
+        guard.restore_input_mode = false;
     }
     drop(guard);
 
@@ -155,4 +205,65 @@ pub fn read_hidden(
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
         .to_string();
     Ok(Zeroizing::new(s))
+}
+
+/// Read editing keys without echo. Keep the bytes in the caller's zeroizing
+/// buffer and erase complete UTF-8 characters on Backspace.
+fn read_keyboard(mut file: &File, buf: &mut Vec<u8>) -> io::Result<usize> {
+    let mut byte = Zeroizing::new([0u8; 1]);
+    enum Escape {
+        None,
+        Prefix,
+        Sequence,
+    }
+    let mut escape = Escape::None;
+    loop {
+        match file.read(&mut byte[..]) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Ok(0) => return Err(io::Error::from(io::ErrorKind::UnexpectedEof)),
+            other => {
+                other?;
+            }
+        }
+        // Arrow and function keys emit a CSI or SS3 sequence.
+        match escape {
+            Escape::Prefix => {
+                escape = if matches!(byte[0], b'[' | b'O') {
+                    Escape::Sequence
+                } else {
+                    Escape::None
+                };
+                continue;
+            }
+            Escape::Sequence => {
+                if (0x40..=0x7e).contains(&byte[0]) {
+                    escape = Escape::None;
+                }
+                continue;
+            }
+            Escape::None => {}
+        }
+        match byte[0] {
+            b'\n' | b'\r' => {
+                buf.push(b'\n');
+                return Ok(buf.len());
+            }
+            3 => return Err(io::Error::from(io::ErrorKind::Interrupted)),
+            4 if buf.is_empty() => return Err(io::Error::from(io::ErrorKind::UnexpectedEof)),
+            4 => continue,
+            8 | 127 => while buf.pop().is_some_and(|b| b & 0xc0 == 0x80) {},
+            21 => buf.clear(),
+            23 => {
+                while buf.last() == Some(&b' ') {
+                    buf.pop();
+                }
+                while buf.last().is_some_and(|b| *b != b' ') {
+                    buf.pop();
+                }
+            }
+            27 => escape = Escape::Prefix,
+            b if !b.is_ascii_control() => buf.push(b),
+            _ => {}
+        }
+    }
 }
