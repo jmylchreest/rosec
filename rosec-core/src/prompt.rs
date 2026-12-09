@@ -21,6 +21,29 @@ pub fn response_socket_pair() -> std::io::Result<(UnixStream, UnixStream)> {
     UnixStream::pair()
 }
 
+/// Select the configured helper. Built-in resolution is restricted to a sibling binary.
+pub fn resolve_program(config: &crate::config::PromptConfig) -> Option<(String, bool)> {
+    match config.backend.as_str() {
+        "" | "builtin" => resolve_sibling_binary("rosec-prompt")
+            .map(|path| (path.to_string_lossy().into_owned(), true)),
+        custom => Some((custom.to_owned(), false)),
+    }
+}
+
+/// Keep both endpoints alive until spawn, then drop the child's endpoint in the parent.
+pub fn prepare_response_channel(
+    command: &mut std::process::Command,
+    builtin: bool,
+) -> std::io::Result<Option<(UnixStream, UnixStream)>> {
+    use std::os::fd::AsRawFd;
+    if !builtin {
+        return Ok(None);
+    }
+    let channel = response_socket_pair()?;
+    attach_response_fd(command, channel.1.as_raw_fd());
+    Ok(Some(channel))
+}
+
 /// Attach a socketpair endpoint to the prompt's private response descriptor.
 /// The caller owns and must keep `source_fd` open until the child is spawned.
 #[cfg(unix)]

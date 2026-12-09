@@ -2027,3 +2027,5 @@ mod tests {
         ));
     }
 }
+
+pub mod tty;

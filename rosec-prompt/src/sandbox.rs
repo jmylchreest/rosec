@@ -64,7 +64,7 @@ fn base_paths() -> Vec<PathRule> {
 }
 
 fn add_tty_paths(paths: &mut Vec<PathRule>) {
-    // TTY mode reads the password from /dev/tty (rpassword opens it).
+    // Stand-alone TTY mode opens the controlling terminal.
     paths.push(PathRule::rw("/dev/tty"));
     // /etc/{passwd,group} for libc user lookups some logging code uses.
     paths.push(PathRule::ro("/etc/passwd"));

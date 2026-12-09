@@ -1,41 +1,25 @@
-//! Resolution of the prompt subprocess environment.
-//!
-//! This module owns the logic for deciding **how** the daemon will collect a
-//! password from the user (which binary to spawn, whether a display server
-//! is reachable, whether `/dev/tty` is available, and which environment
-//! variables to propagate to the child).  It does **not** spawn the prompt
-//! itself — that responsibility still lives in
-//! [`crate::state::ServiceState::spawn_prompt`].
-//!
-//! Extracted from `state.rs` as the first step of an incremental
-//! decomposition: keep `state.rs` as the orchestrator, push leaf logic
-//! (env discovery, JSON building, child-process I/O) into focused modules
-//! that can be unit-tested without standing up a full `ServiceState`.
+//! Resolve interactive prompt destinations at request time.
+use rosec_core::config::{PromptConfig, SandboxConfig};
+use std::fs::{File, OpenOptions};
+use std::io;
+use std::os::unix::process::CommandExt;
+use std::process::{Command, Stdio};
 
-use crate::prompt_manager::PromptManager;
-use rosec_core::config::PromptConfig;
-
-/// Resolved prompt environment: config snapshot, binary path, display state.
-#[derive(Debug, Clone)]
-pub struct PromptEnv {
+pub(crate) struct PromptEnv {
     pub cfg: PromptConfig,
-    pub program: String,
-    pub has_display: bool,
-    pub has_tty: bool,
-    /// Display environment variables discovered from the systemd user manager
-    /// when they are absent from the daemon's own process environment.
-    /// Must be injected into child processes that need a display server.
-    pub display_env: Vec<(String, String)>,
+    pub launch: Option<(String, bool, PromptTarget)>,
 }
 
-/// Resolve `rosec-prompt` next to the daemon binary. Returns `None` if no
-/// sibling exists; the daemon refuses to fall back to a `$PATH` lookup
-/// because `$PATH` can be attacker-influenced at spawn time.
-fn resolve_prompt_binary() -> Option<String> {
-    rosec_core::prompt::resolve_sibling_binary("rosec-prompt")
-        .map(|p| p.to_string_lossy().into_owned())
+pub struct PromptTarget(Target);
+
+enum Target {
+    Display(Vec<(std::ffi::OsString, std::ffi::OsString)>),
+    Terminal(rosec_core::tty::PromptTerminal),
 }
 
+pub(crate) fn open_terminal() -> io::Result<File> {
+    OpenOptions::new().read(true).write(true).open("/dev/tty")
+}
 /// Discover `WAYLAND_DISPLAY` / `DISPLAY` from the systemd user manager's
 /// environment via the session D-Bus bus.
 ///
@@ -47,15 +31,11 @@ fn resolve_prompt_binary() -> Option<String> {
 ///
 /// Returns an empty vec on any error (not on the session bus, systemd not
 /// reachable, vars not present).  This is intentionally best-effort.
-fn discover_display_env_from_systemd(
-    handle: &tokio::runtime::Handle,
-    conn: &zbus::Connection,
-) -> Vec<(String, String)> {
+async fn discover_display_env_from_systemd(conn: &zbus::Connection) -> Vec<(String, String)> {
     /// Display-related variable names to look for.
     const DISPLAY_VARS: &[&str] = &["WAYLAND_DISPLAY", "DISPLAY"];
 
-    let conn = conn.clone();
-    let result = handle.block_on(async {
+    let result = async {
         let reply = conn
             .call_method(
                 Some("org.freedesktop.systemd1"),
@@ -70,7 +50,8 @@ fn discover_display_env_from_systemd(
         let variant: zbus::OwnedVariant = body.deserialize()?;
         let env_strings: Vec<String> = variant.try_into().unwrap_or_default();
         Ok::<Vec<String>, zbus::Error>(env_strings)
-    });
+    }
+    .await;
 
     let env_strings = match result {
         Ok(v) => v,
@@ -84,7 +65,7 @@ fn discover_display_env_from_systemd(
         .iter()
         .filter_map(|entry| {
             let (key, value) = entry.split_once('=')?;
-            if DISPLAY_VARS.contains(&key) {
+            if DISPLAY_VARS.contains(&key) && !value.is_empty() {
                 Some((key.to_string(), value.to_string()))
             } else {
                 None
@@ -93,83 +74,184 @@ fn discover_display_env_from_systemd(
         .collect()
 }
 
-/// Resolve the prompt subprocess environment for the current request.
-///
-/// Reads the live prompt config, picks the prompt binary (sibling of the
-/// daemon, or whatever the operator configured), and probes for a usable
-/// display/TTY.  Falls back to systemd-user-manager environment lookup
-/// when the daemon's own process env lacks `WAYLAND_DISPLAY` /
-/// `DISPLAY` (common when rosecd is D-Bus-activated before the
-/// compositor imports those vars).
-pub fn resolve_prompt_env(
-    prompts: &PromptManager,
-    tokio_handle: &tokio::runtime::Handle,
+pub async fn resolve_prompt_target(conn: Option<&zbus::Connection>) -> Option<PromptTarget> {
+    let mut display: Vec<_> = ["WAYLAND_DISPLAY", "DISPLAY"]
+        .into_iter()
+        .filter_map(|key| {
+            std::env::var_os(key)
+                .filter(|value| !value.is_empty())
+                .map(|value| (key.into(), value))
+        })
+        .collect();
+    if display.is_empty()
+        && let Some(conn) = conn
+        && let Ok(entries) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            discover_display_env_from_systemd(conn),
+        )
+        .await
+    {
+        display.extend(entries.into_iter().map(|(k, v)| (k.into(), v.into())));
+    }
+    if display.is_empty() {
+        open_terminal()
+            .and_then(rosec_core::tty::PromptTerminal::new)
+            .ok()
+            .map(|file| PromptTarget(Target::Terminal(file)))
+    } else {
+        Some(PromptTarget(Target::Display(display)))
+    }
+}
+
+impl PromptTarget {
+    /// Configure the command before attaching the private response channel.
+    pub fn command(
+        &self,
+        program: &str,
+        builtin: bool,
+        sandbox: &SandboxConfig,
+    ) -> io::Result<Command> {
+        let mut cmd = Command::new(program);
+        if builtin {
+            cmd.env_clear();
+            // Clipboard helpers are external programs, including on NixOS.
+            cmd.env(
+                "PATH",
+                "/run/current-system/sw/bin:/usr/local/bin:/usr/bin:/bin",
+            );
+            for key in [
+                "HOME",
+                "LANG",
+                "LANGUAGE",
+                "LC_ALL",
+                "LC_CTYPE",
+                "LC_MESSAGES",
+                "LC_NUMERIC",
+                "XDG_RUNTIME_DIR",
+                "XDG_DATA_HOME",
+                "XDG_DATA_DIRS",
+                "XDG_CACHE_HOME",
+                "XDG_CONFIG_HOME",
+                "XDG_CONFIG_DIRS",
+                "XDG_CURRENT_DESKTOP",
+                "XDG_SESSION_TYPE",
+                "DBUS_SESSION_BUS_ADDRESS",
+                "XAUTHORITY",
+                "FONTCONFIG_FILE",
+                "FONTCONFIG_PATH",
+                "XCURSOR_THEME",
+                "XCURSOR_SIZE",
+                "XCURSOR_PATH",
+                "AT_SPI_BUS_ADDRESS",
+                "XKB_CONFIG_ROOT",
+                "LOCPATH",
+                "TZ",
+            ] {
+                if let Some(value) = std::env::var_os(key) {
+                    cmd.env(key, value);
+                }
+            }
+        }
+        cmd.envs(rosec_core::sandbox::spawn::sandbox_env_for_subprocess(
+            sandbox,
+        ));
+        cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
+        match &self.0 {
+            Target::Display(env) => {
+                cmd.envs(env.iter().map(|(k, v)| (k, v)));
+            }
+            Target::Terminal(tty) => {
+                cmd.arg("--tty");
+                if builtin {
+                    cmd.arg("--tty-on-stderr").stderr(tty.file().try_clone()?);
+                }
+            }
+        }
+        if builtin || matches!(self.0, Target::Display(_)) {
+            // SAFETY: setsid is async-signal-safe.
+            unsafe {
+                cmd.pre_exec(|| {
+                    if libc::setsid() < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
+        Ok(cmd)
+    }
+}
+
+pub(crate) fn resolve_prompt_env(
+    prompts: &crate::prompt_manager::PromptManager,
+    handle: &tokio::runtime::Handle,
     conn: &zbus::Connection,
 ) -> PromptEnv {
     let cfg = prompts.config();
-    let (program, builtin_missing) = match cfg.backend.as_str() {
-        "builtin" | "" => match resolve_prompt_binary() {
-            Some(p) => (p, false),
-            None => {
-                tracing::error!(
-                    "rosec-prompt not found alongside daemon binary; \
-                     refusing $PATH fallback. Prompt-based unlock is unavailable."
-                );
-                (String::new(), true)
-            }
-        },
-        custom => (custom.to_string(), false),
-    };
+    let launch = rosec_core::prompt::resolve_program(&cfg).and_then(|(program, builtin)| {
+        handle
+            .block_on(resolve_prompt_target(Some(conn)))
+            .map(|target| (program, builtin, target))
+    });
+    PromptEnv { cfg, launch }
+}
 
-    let mut has_display =
-        std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("DISPLAY").is_some();
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::fs::PermissionsExt;
 
-    // If the daemon's own environment lacks display vars (e.g. started by
-    // systemd before the compositor imported them), try to discover them
-    // from the systemd user manager's environment over D-Bus.
-    //
-    // Log at info the first time we fail to find display vars (so the
-    // admin sees it at startup), but only at debug on subsequent calls
-    // (to avoid spamming when clients repeatedly trigger prompts).
-    static LOGGED_NO_DISPLAY: std::sync::atomic::AtomicBool =
-        std::sync::atomic::AtomicBool::new(false);
-
-    let mut display_env: Vec<(String, String)> = Vec::new();
-    if !has_display {
-        display_env = discover_display_env_from_systemd(tokio_handle, conn);
-        if !display_env.is_empty() {
-            tracing::debug!(
-                vars = ?display_env,
-                "discovered display environment from systemd user manager"
+    #[test]
+    fn killing_a_terminal_helper_restores_echo() {
+        let (mut master, mut slave) = (-1, -1);
+        // SAFETY: openpty writes two fresh descriptors on success.
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                )
+            },
+            0
+        );
+        let (_master, slave) = unsafe { (File::from_raw_fd(master), File::from_raw_fd(slave)) };
+        let echo = || {
+            let mut term = std::mem::MaybeUninit::uninit();
+            assert_eq!(
+                unsafe { libc::tcgetattr(slave.as_raw_fd(), term.as_mut_ptr()) },
+                0
             );
-            has_display = true;
-        } else if !LOGGED_NO_DISPLAY.swap(true, std::sync::atomic::Ordering::Relaxed) {
-            tracing::info!(
-                "no display environment found (process env or systemd user manager) — \
-                 GUI prompts will not be available until a compositor imports \
-                 WAYLAND_DISPLAY or DISPLAY"
-            );
-        }
-    }
-
-    // Actually try to open /dev/tty — the path exists even inside
-    // systemd services, but open() fails with ENXIO when there is no
-    // controlling terminal.
-    let has_tty = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open("/dev/tty")
-        .is_ok();
-    let (has_display, has_tty) = if builtin_missing {
-        (false, false)
-    } else {
-        (has_display, has_tty)
-    };
-    PromptEnv {
-        cfg,
-        program,
-        has_display,
-        has_tty,
-        display_env,
+            unsafe { term.assume_init().c_lflag & libc::ECHO != 0 }
+        };
+        assert!(echo());
+        let dir = tempfile::tempdir().unwrap();
+        let helper = dir.path().join("helper");
+        std::fs::write(
+            &helper,
+            "#!/bin/sh\nstty -echo <&2 || exit 1\nprintf R\nexec sleep 10\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let target = PromptTarget(Target::Terminal(
+            rosec_core::tty::PromptTerminal::new(slave.try_clone().unwrap()).unwrap(),
+        ));
+        let mut child = target
+            .command(helper.to_str().unwrap(), true, &Default::default())
+            .unwrap()
+            .spawn()
+            .unwrap();
+        let mut ready = [0];
+        child.stdout.take().unwrap().read_exact(&mut ready).unwrap();
+        assert_eq!(ready, *b"R");
+        assert!(!echo());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        drop(target);
+        assert!(echo());
     }
 }

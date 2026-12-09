@@ -206,7 +206,11 @@ async fn run() -> Result<()> {
         let state_for_ssh = Arc::clone(&state);
         let confirm_cb = ssh::build_confirm_callback(move || {
             let cfg = state_for_ssh.live_config();
-            (cfg.prompt.clone(), cfg.sandbox.clone())
+            (
+                cfg.prompt.clone(),
+                cfg.sandbox.clone(),
+                state_for_ssh.conn(),
+            )
         });
         ssh::SshManager::start(confirm_cb).await.map(Arc::new)
     } else {

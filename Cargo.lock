@@ -4483,7 +4483,6 @@ dependencies = [
  "image",
  "libc",
  "rosec-core",
- "rpassword",
  "rqrr",
  "serde",
  "serde_json",

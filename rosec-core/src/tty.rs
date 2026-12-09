@@ -1,0 +1,158 @@
+//! Read hidden fields and restore the terminal after a prompt.
+use std::fs::File;
+use std::io::{self, BufRead, Write};
+use std::os::fd::{AsRawFd, RawFd};
+use zeroize::Zeroizing;
+/// Keep a descriptor and saved terminal settings in the supervising process.
+/// A helper killed while reading a password cannot run its own destructor.
+pub struct PromptTerminal {
+    file: File,
+    original: libc::termios,
+}
+
+impl PromptTerminal {
+    pub fn new(file: File) -> io::Result<Self> {
+        let mut original = std::mem::MaybeUninit::uninit();
+        // SAFETY: tcgetattr initializes the output when successful.
+        if unsafe { libc::tcgetattr(file.as_raw_fd(), original.as_mut_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self {
+            file,
+            original: unsafe { original.assume_init() },
+        })
+    }
+
+    pub fn file(&self) -> &File {
+        &self.file
+    }
+}
+
+impl Drop for PromptTerminal {
+    fn drop(&mut self) {
+        // Restore only the two flags hidden input changes. Flush pending input
+        // when interrupted so a partial password cannot reach the next reader.
+        let mut current = std::mem::MaybeUninit::uninit();
+        let fd = self.file.as_raw_fd();
+        // SAFETY: self owns fd, and tcgetattr initializes current on success.
+        unsafe {
+            if libc::tcgetattr(fd, current.as_mut_ptr()) != 0 {
+                return;
+            }
+            let mut current = current.assume_init();
+            let echo = libc::ECHO | libc::ECHONL;
+            if (current.c_lflag ^ self.original.c_lflag) & echo != 0 {
+                current.c_lflag = (current.c_lflag & !echo) | (self.original.c_lflag & echo);
+                libc::tcsetattr(fd, libc::TCSAFLUSH, &current);
+            }
+        }
+    }
+}
+
+/// Read one line from `fd` with terminal echo disabled.
+///
+/// Flushes any stale input (via `TCSAFLUSH`), saves and restores `termios` via
+/// `PromptTerminal` (so the terminal is left clean even on panic / early `?`).
+/// The returned string has the trailing newline stripped. The buffer is
+/// `Zeroizing<Vec<u8>>` so the raw bytes are scrubbed on drop.
+///
+/// If `cancel_fd` is `Some(cfd)`, a `poll()` call races `fd` against `cfd`
+/// before the blocking `read`.  If `cfd` becomes readable (or gets a hangup /
+/// error) first the function returns `Err(ErrorKind::Interrupted)` so the
+/// caller can clean up without blocking.  Closing the write end of a pipe
+/// passed as `cancel_fd` is the intended cancellation mechanism.
+pub fn read_hidden(
+    mut file: &File,
+    cancel_fd: Option<RawFd>,
+    prompt: &str,
+) -> io::Result<Zeroizing<String>> {
+    let guard = PromptTerminal::new(file.try_clone()?)?;
+    let fd = file.as_raw_fd();
+    let mut noecho = guard.original;
+    // Disable echo and the newline-echo-when-echo-off flag.
+    noecho.c_lflag &= !(libc::ECHO as libc::tcflag_t);
+    noecho.c_lflag &= !(libc::ECHONL as libc::tcflag_t);
+
+    // TCSAFLUSH: apply new settings AND discard any unread input in the
+    // kernel tty buffer (e.g. stale keypresses from between prompts).
+    unsafe {
+        if libc::tcsetattr(fd, libc::TCSAFLUSH, &noecho) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+
+    // Display the prompt only after input is hidden.
+    file.write_all(prompt.as_bytes())?;
+    // If a cancel fd was provided, poll both fds before committing to a
+    // blocking read.  If the cancel pipe becomes readable (or hangs up) first
+    // we return Interrupted so the thread exits without reading from the tty.
+    if let Some(cfd) = cancel_fd {
+        let mut fds: [libc::pollfd; 2] = [
+            libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: cfd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        loop {
+            // -1 timeout = block until at least one fd is ready.
+            let ret = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
+            if ret < 0 {
+                let e = io::Error::last_os_error();
+                if e.kind() == io::ErrorKind::Interrupted {
+                    continue; // EINTR — retry
+                }
+                return Err(e);
+            }
+            // Cancel pipe ready → interrupted.
+            if fds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "tty read cancelled",
+                ));
+            }
+            if fds[0].revents & libc::POLLIN != 0 {
+                break; // tty is ready — fall through to blocking read
+            }
+        }
+    }
+
+    // Read one line into a Zeroizing buffer so the raw bytes are scrubbed on
+    // drop regardless of what happens next.
+    let mut buf = Zeroizing::new(Vec::<u8>::new());
+    let result = io::BufReader::new(file).read_until(b'\n', &mut buf);
+
+    // The guard restores termios on drop (runs when this function returns),
+    // but we also restore explicitly here so the newline write below sees
+    // the original settings.
+    if result.is_ok() {
+        // A completed read must preserve queued input for the next field.
+        // SAFETY: guard holds the saved settings for this open terminal.
+        if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &guard.original) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    drop(guard);
+
+    // Print a newline since ECHO is off (the user's Enter was not echoed).
+    let _ = unsafe { libc::write(fd, b"\n".as_ptr().cast(), 1) };
+
+    if result? == 0 {
+        return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+    }
+
+    // Strip trailing CR/LF and convert to a Zeroizing<String>.  The Vec is
+    // zeroized on drop; the String is wrapped in Zeroizing immediately.
+    while buf.last() == Some(&b'\n') || buf.last() == Some(&b'\r') {
+        buf.pop();
+    }
+    let s = std::str::from_utf8(&buf)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
+        .to_string();
+    Ok(Zeroizing::new(s))
+}
