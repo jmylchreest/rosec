@@ -5,6 +5,36 @@ use std::io;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 
+/// Daemon environment variables inherited by the built-in prompt.
+const BUILTIN_PROMPT_ENV: &[&str] = &[
+    "HOME",
+    "LANG",
+    "LANGUAGE",
+    "LC_ALL",
+    "LC_CTYPE",
+    "LC_MESSAGES",
+    "LC_NUMERIC",
+    "XDG_RUNTIME_DIR",
+    "XDG_DATA_HOME",
+    "XDG_DATA_DIRS",
+    "XDG_CACHE_HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_CONFIG_DIRS",
+    "XDG_CURRENT_DESKTOP",
+    "XDG_SESSION_TYPE",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "XAUTHORITY",
+    "FONTCONFIG_FILE",
+    "FONTCONFIG_PATH",
+    "XCURSOR_THEME",
+    "XCURSOR_SIZE",
+    "XCURSOR_PATH",
+    "AT_SPI_BUS_ADDRESS",
+    "XKB_CONFIG_ROOT",
+    "LOCPATH",
+    "TZ",
+];
+
 pub(crate) struct PromptEnv {
     pub cfg: PromptConfig,
     pub launch: Option<(String, bool, PromptTarget)>,
@@ -119,34 +149,7 @@ impl PromptTarget {
                 "PATH",
                 "/run/current-system/sw/bin:/usr/local/bin:/usr/bin:/bin",
             );
-            for key in [
-                "HOME",
-                "LANG",
-                "LANGUAGE",
-                "LC_ALL",
-                "LC_CTYPE",
-                "LC_MESSAGES",
-                "LC_NUMERIC",
-                "XDG_RUNTIME_DIR",
-                "XDG_DATA_HOME",
-                "XDG_DATA_DIRS",
-                "XDG_CACHE_HOME",
-                "XDG_CONFIG_HOME",
-                "XDG_CONFIG_DIRS",
-                "XDG_CURRENT_DESKTOP",
-                "XDG_SESSION_TYPE",
-                "DBUS_SESSION_BUS_ADDRESS",
-                "XAUTHORITY",
-                "FONTCONFIG_FILE",
-                "FONTCONFIG_PATH",
-                "XCURSOR_THEME",
-                "XCURSOR_SIZE",
-                "XCURSOR_PATH",
-                "AT_SPI_BUS_ADDRESS",
-                "XKB_CONFIG_ROOT",
-                "LOCPATH",
-                "TZ",
-            ] {
+            for &key in BUILTIN_PROMPT_ENV {
                 if let Some(value) = std::env::var_os(key) {
                     cmd.env(key, value);
                 }
