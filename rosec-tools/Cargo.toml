@@ -17,7 +17,7 @@ test = true
 
 [features]
 default = ["signing"]
-signing = ["dep:rosec-wasm", "dep:minisign", "dep:rpassword"]
+signing = ["dep:rosec-wasm", "dep:minisign", "dep:rosec-core"]
 
 [dependencies]
 sha2.workspace = true
@@ -28,7 +28,7 @@ rosec-wasm = { path = "../rosec-wasm", features = ["sign"], optional = true }
 anyhow = { workspace = true }
 clap = { workspace = true }
 minisign = { workspace = true, optional = true }
-rpassword = { workspace = true, optional = true }
+rosec-core = { path = "../rosec-core", optional = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

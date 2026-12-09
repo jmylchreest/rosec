@@ -112,10 +112,11 @@ pub(super) fn collect_totp_seed_prompt() -> Result<zeroize::Zeroizing<String>> {
             .ok_or_else(|| anyhow::anyhow!("no seed in response"))?;
         Ok(seed)
     } else {
-        // TTY fallback: use rpassword for hidden input.
-        eprint!("TOTP seed or otpauth:// URI: ");
-        let seed = rpassword::read_password()?;
-        Ok(zeroize::Zeroizing::new(seed))
+        let tty = rosec_core::tty::open_controlling_terminal()?;
+        Ok(rosec_core::tty::read_hidden_interactive(
+            &tty,
+            "TOTP seed or otpauth:// URI: ",
+        )?)
     }
 }
 
@@ -162,4 +163,26 @@ pub(super) fn collect_totp_seed_qr() -> Result<zeroize::Zeroizing<String>> {
         .remove("otpauth_uri")
         .ok_or_else(|| anyhow::anyhow!("no otpauth URI from QR scanner"))?;
     Ok(uri)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn collect_hidden_seed() {
+        if std::env::var_os("ROSEC_TEST_TOTP_INPUT").is_some() {
+            let seed = super::collect_totp_seed_prompt().unwrap();
+            assert_eq!(seed.as_str(), "fixture");
+            return;
+        }
+        let status = std::process::Command::new("python3")
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../tests/support/cli_hidden_input.py"
+            ))
+            .arg("totp")
+            .arg(std::env::current_exe().unwrap())
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
 }

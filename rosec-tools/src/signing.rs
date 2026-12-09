@@ -372,16 +372,21 @@ fn resolve_pubkey(raw: &str) -> Result<String> {
 }
 
 fn prompt_new_password() -> Result<String> {
-    let password = rpassword::prompt_password("Password for the new secret key (empty for none): ")
-        .context("reading password")?;
-    if password.is_empty() {
-        return Ok(password);
+    use rosec_core::tty::{open_controlling_terminal, read_hidden_interactive};
+
+    let tty = open_controlling_terminal().context("opening terminal for signing key password")?;
+    let mut password =
+        read_hidden_interactive(&tty, "Password for the new secret key (empty for none): ")
+            .context("reading password")?;
+    if !password.is_empty() {
+        let confirm =
+            read_hidden_interactive(&tty, "Confirm password: ").context("reading password")?;
+        if password != confirm {
+            bail!("passwords do not match");
+        }
     }
-    let confirm = rpassword::prompt_password("Confirm password: ").context("reading password")?;
-    if password != confirm {
-        bail!("passwords do not match");
-    }
-    Ok(password)
+    // minisign takes ownership of the password.
+    Ok(std::mem::take(&mut *password))
 }
 
 /// Write a secret-key file with owner-only permissions.

@@ -28,5 +28,4 @@ rand = { workspace = true }
 wildmatch = { workspace = true }
 futures-util = { workspace = true }
 clap = { workspace = true }
-rpassword = { workspace = true }
 comfy-table = { version = "8.0.1", default-features = false }
