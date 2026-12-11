@@ -299,7 +299,7 @@ pub(super) fn record_selected<'a>(
         .iter()
         .filter(|entry| {
             !entry.offline_cache_enabled()
-                && crate::login_slot_policy::configured_binding(entry).is_some()
+                && crate::login_slot_policy::has_cache_policy(entry)
                 && include(entry)
         })
         .collect();

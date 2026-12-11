@@ -137,73 +137,6 @@ impl CredentialSink {
         }
     }
 
-    /// For guided forms, dismissing one provider leaves the others available.
-    /// On the terminal an empty first field selects the secondary action.
-    async fn guided(
-        &self,
-        state: &Arc<ServiceState>,
-        title: &str,
-        message: &str,
-        fields: &[TtyField],
-        buttons: Option<(&str, &str)>,
-    ) -> Result<Option<HashMap<String, Zeroizing<String>>>> {
-        use crate::state::PromptActions;
-        match self {
-            Self::Tty { fd, cancel_fd } => {
-                if !title.is_empty() {
-                    self.header(&format!("\n{title}\n"));
-                }
-                if !message.is_empty() {
-                    self.notice(&format!("{message}\n"));
-                }
-                let Some((first, rest)) = fields.split_first() else {
-                    return Ok(Some(HashMap::new()));
-                };
-                let hint = if first
-                    .placeholder
-                    .eq_ignore_ascii_case(&format!("Enter your {}", first.label))
-                {
-                    ""
-                } else {
-                    &first.placeholder
-                };
-                let value =
-                    prompt_field_on_fd(*fd, &first.label, hint, &first.kind, *cancel_fd).await?;
-                if value.is_empty() {
-                    return Ok(None);
-                }
-                let mut values = HashMap::from([(first.id.clone(), value)]);
-                if !rest.is_empty() {
-                    values.extend(collect_tty_on_fd(*fd, rest, *cancel_fd).await?);
-                }
-                Ok(Some(values))
-            }
-            Self::Prompt { path, caller, .. } => {
-                let path = path.clone();
-                let caller = caller.clone();
-                let title = title.to_owned();
-                let message = [self.take_pending(), message.to_owned()]
-                    .into_iter()
-                    .filter(|line| !line.is_empty())
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                let fields: Vec<_> = fields.iter().map(field_to_json).collect();
-                let buttons =
-                    buttons.map(|(confirm, cancel)| (confirm.to_owned(), cancel.to_owned()));
-                let state = Arc::clone(state);
-                tokio::task::spawn_blocking(move || {
-                    let actions = match &buttons {
-                        Some((confirm, cancel)) => PromptActions::fields(confirm, cancel),
-                        None => PromptActions::notice(),
-                    };
-                    state.spawn_guided_prompt(&path, &title, &message, &fields, caller, actions)
-                })
-                .await?
-                .map_err(Into::into)
-            }
-        }
-    }
-
     async fn prompt_field(
         &self,
         state: &Arc<ServiceState>,
@@ -321,7 +254,7 @@ pub(crate) async fn unlock_interactive(
     let mut results = Vec::new();
     for (provider, status) in providers.into_iter().zip(statuses) {
         match status {
-            Ok(status) if status.locked => locked.push(UnlockTarget::new(provider)),
+            Ok(status) if status.locked => locked.push(provider),
             Ok(_) => {}
             Err(error) => {
                 let id = provider.id();
@@ -341,83 +274,33 @@ pub(crate) async fn unlock_interactive(
         return Ok(results);
     }
 
-    let cached_password = locked.iter().any(|t| t.login);
-    let mut needs_password = false;
-    for target in &locked {
-        let p = &target.provider;
-        if target.login
-            || crate::daemon::supports_native_local_password(p.as_ref())
-            || p.primary_unlock_is_local()
-        {
-            sink.list_item(p.id(), p.name());
-            needs_password = true;
-        }
+    let title = format!(
+        "Unlocking {} provider{}",
+        locked.len(),
+        if locked.len() == 1 { "" } else { "s" }
+    );
+    sink.header(&format!("{title}\n"));
+    for provider in &locked {
+        sink.list_item(provider.id(), provider.name());
     }
-    let password = if needs_password {
-        let field = TtyField {
-            id: "local".into(),
-            label: if cached_password {
-                "Linux login password"
-            } else {
-                "Local vault password"
-            }
-            .into(),
-            kind: "password".into(),
-            placeholder: String::new(),
-        };
-        let Some(mut values) = sink
-            .guided(
-                &state,
-                if matches!(sink, CredentialSink::Tty { .. }) {
-                    ""
-                } else {
-                    "Unlock your vaults"
-                },
-                "Used only on this device.",
-                &[field],
-                Some(("Unlock", "Cancel")),
-            )
-            .await?
-        else {
-            anyhow::bail!("Unlock cancelled");
-        };
-        Some(
-            values
-                .remove("local")
-                .filter(|p| !p.is_empty())
-                .ok_or_else(|| anyhow!("Missing local password"))?,
-        )
+    if local_only {
+        sink.notice("Using local unlock methods only.\n");
     } else {
-        None
-    };
+        sink.notice("Providers may use the entered password for online authentication.\n");
+    }
+    let password = sink
+        .prompt_field(&state, "Unlock password", "", "password")
+        .await?;
+    anyhow::ensure!(!password.is_empty(), "Unlock password must not be empty");
     results.extend(unlock_entered_password(&state, sink, locked, password, local_only).await?);
     Ok(results)
-}
-
-/// Keep the password attempts scoped to the same providers we showed the user.
-/// The provider still validates authorization and freshness at unlock time.
-pub(crate) struct UnlockTarget {
-    provider: Arc<dyn Provider>,
-    login: bool,
-}
-
-impl UnlockTarget {
-    pub(crate) fn new(provider: Arc<dyn Provider>) -> Self {
-        let login = provider.capabilities().contains(&Capability::LoginPassword)
-            && provider.has_login_password_snapshot()
-            && provider.login_password_slot_active().unwrap_or_else(|_| {
-                // Preserve the local attempt and its diagnostics on probe errors.
-                !matches!(provider.login_password_slot(), Ok(None))
-            });
-        Self { provider, login }
-    }
 }
 
 enum Attempt {
     Local(&'static str),
     Skipped(String),
     CreateVault,
-    SignIn(String),
+    Provider(Result<(), ProviderError>),
 }
 
 fn unlock_error(error: ProviderError) -> String {
@@ -442,44 +325,32 @@ fn primary_auth_error(provider: &dyn Provider, error: ProviderError) -> String {
 
 async fn try_entered_password(
     state: &Arc<ServiceState>,
-    target: &UnlockTarget,
-    password: Option<&Zeroizing<String>>,
+    provider: &Arc<dyn Provider>,
+    password: &Zeroizing<String>,
     local_only: bool,
 ) -> Attempt {
-    let provider = &target.provider;
     if !state.provider_is_current(provider.id(), provider) {
         return Attempt::Skipped("Provider was replaced during unlock".into());
     }
     let native = crate::daemon::supports_native_local_password(provider.as_ref());
-    let miss = if let Some(password) = password
-        && target.login
-    {
+    let miss = if provider.capabilities().contains(&Capability::LoginPassword) {
         match provider.unlock_with_login_password(password.clone()).await {
             Ok(()) => {
-                return Attempt::Local("unlocked from local snapshot with enrolled login password");
+                return Attempt::Local("unlocked with enrolled login password");
             }
             Err(error) if matches!(error.kind(), ProviderError::AuthFailed) => {
                 "Enrolled login password did not match".into()
             }
             Err(error) if matches!(error.kind(), ProviderError::NotFound) => {
-                if local_only {
-                    "No enrolled login password or local snapshot".into()
-                } else {
-                    String::new()
-                }
+                "No enrolled login password or its unlock data".into()
             }
             Err(error) if matches!(error.kind(), ProviderError::OfflineCacheExpired { .. }) => {
-                "Your local password was accepted. The offline vault has expired.".to_owned()
-            }
-            Err(error) if matches!(error.kind(), ProviderError::LocalUnlockSuspended) => {
-                "Login-password unlock is paused for this provider.".to_owned()
+                error.to_string()
             }
             Err(error) => return Attempt::Skipped(unlock_error(error)),
         }
-    } else if local_only {
-        "No eligible local unlock method".into()
     } else {
-        String::new()
+        "No eligible local unlock method".into()
     };
     if native || provider.primary_unlock_is_local() {
         if provider.needs_new_password_confirmation() {
@@ -489,9 +360,6 @@ async fn try_entered_password(
                 Attempt::CreateVault
             };
         }
-        let Some(password) = password else {
-            return Attempt::Skipped(miss);
-        };
         let result = if native {
             provider.unlock_with_login_password(password.clone()).await
         } else {
@@ -508,22 +376,28 @@ async fn try_entered_password(
     if local_only {
         return Attempt::Skipped(miss);
     }
-    Attempt::SignIn(miss)
+    let fields = HashMap::from([(provider.password_field().id.to_owned(), password.clone())]);
+    Attempt::Provider(
+        state
+            .try_auth_provider_instance(provider, fields, None)
+            .await
+            .map(|_| ()),
+    )
 }
 
 pub(crate) async fn unlock_entered_password(
     state: &Arc<ServiceState>,
     sink: &CredentialSink,
-    providers: Vec<UnlockTarget>,
-    password: Option<Zeroizing<String>>,
+    providers: Vec<Arc<dyn Provider>>,
+    password: Zeroizing<String>,
     local_only: bool,
 ) -> Result<Vec<UnlockResult>> {
-    // Check local credentials concurrently. Online credentials are collected per provider in config order.
-    let attempts = join_all(providers.iter().map(|target| async {
-        let timeout = target.provider.unlock_timeout();
+    // Run primary attempts concurrently. Prompt for registration or 2FA in config order.
+    let attempts = join_all(providers.iter().map(|provider| async {
+        let timeout = provider.unlock_timeout();
         tokio::time::timeout(
             timeout,
-            try_entered_password(state, target, password.as_ref(), local_only),
+            try_entered_password(state, provider, &password, local_only),
         )
         .await
         .unwrap_or_else(|_| {
@@ -531,13 +405,8 @@ pub(crate) async fn unlock_entered_password(
         })
     }))
     .await;
-    // Only an explicitly requested Linux password can be used to repair a slot.
-    let mut login = password
-        .as_ref()
-        .filter(|_| matches!(sink, CredentialSink::Tty { .. }) && providers.iter().any(|t| t.login))
-        .cloned();
     let mut results = Vec::with_capacity(providers.len());
-    for (UnlockTarget { provider, .. }, attempt) in providers.into_iter().zip(attempts) {
+    for (provider, attempt) in providers.into_iter().zip(attempts) {
         let id = provider.id();
         let outcome: Result<String> = match attempt {
             Attempt::Local(message) => state
@@ -547,18 +416,64 @@ pub(crate) async fn unlock_entered_password(
                 .map_err(Into::into),
             Attempt::Skipped(reason) => Err(anyhow!(reason)),
             Attempt::CreateVault => {
-                create_local_vault(state, sink, &provider, password.as_ref()).await
+                sink.notice(&format!(
+                    "Creating vault '{id}' with the entered password.\n"
+                ));
+                let confirm = sink
+                    .prompt_field(state, "Confirm unlock password", "", "password")
+                    .await?;
+                if confirm != password {
+                    Err(anyhow!("Vault password confirmation did not match"))
+                } else {
+                    let fields = HashMap::from([(
+                        provider.password_field().id.to_owned(),
+                        password.clone(),
+                    )]);
+                    state
+                        .try_auth_provider_instance(&provider, fields, None)
+                        .await
+                        .map(|_| "created and unlocked local vault".into())
+                        .map_err(Into::into)
+                }
             }
-            Attempt::SignIn(reason) => {
-                guided_sign_in(
-                    state,
-                    sink,
-                    &provider,
-                    &reason,
-                    &mut login,
-                    verify_linux_password,
-                )
-                .await
+            Attempt::Provider(result) => {
+                let authenticated = match result {
+                    Ok(()) => Ok(()),
+                    Err(challenge)
+                        if matches!(
+                            challenge.kind(),
+                            ProviderError::RegistrationRequired
+                                | ProviderError::TwoFactorRequired { .. }
+                        ) =>
+                    {
+                        let fields = HashMap::from([(
+                            provider.password_field().id.to_owned(),
+                            password.clone(),
+                        )]);
+                        finish_provider_auth(
+                            state,
+                            sink,
+                            &provider,
+                            fields,
+                            Some(Err(challenge)),
+                            None,
+                        )
+                        .await
+                        .map(|_| ())
+                    }
+                    Err(error) => Err(anyhow!(primary_auth_error(provider.as_ref(), error))),
+                };
+                match authenticated {
+                    Ok(()) => {
+                        finish_primary_unlock(state, &provider)
+                            .await
+                            .map(|notice| match notice {
+                                Some(notice) => format!("unlocked (provider password, {notice})"),
+                                None => "unlocked (provider password)".into(),
+                            })
+                    }
+                    Err(error) => Err(anyhow!("{error}; see `rosec provider {id} unlock`")),
+                }
             }
         };
         if let Err(error) = &outcome
@@ -573,233 +488,6 @@ pub(crate) async fn unlock_entered_password(
         });
     }
     Ok(results)
-}
-
-async fn create_local_vault(
-    state: &Arc<ServiceState>,
-    sink: &CredentialSink,
-    provider: &Arc<dyn Provider>,
-    password: Option<&Zeroizing<String>>,
-) -> Result<String> {
-    let password = password.ok_or_else(|| anyhow!("Missing local vault password"))?;
-    sink.notice(&format!(
-        "Creating vault '{}' with the entered password.\n",
-        provider.id()
-    ));
-    let confirm = sink
-        .prompt_field(state, "Confirm unlock password", "", "password")
-        .await?;
-    anyhow::ensure!(
-        &confirm == password,
-        "Vault password confirmation did not match"
-    );
-    let fields = HashMap::from([(provider.password_field().id.to_owned(), password.clone())]);
-    submit_provider_credentials(state, provider, fields, None).await?;
-    Ok("created and unlocked local vault".into())
-}
-
-/// Reuse the provider's primary auth and challenge handling, scoped to credentials
-/// entered for this provider. A recovery grant never crosses the daemon boundary.
-pub(crate) async fn guided_sign_in(
-    state: &Arc<ServiceState>,
-    sink: &CredentialSink,
-    provider: &Arc<dyn Provider>,
-    reason: &str,
-    login: &mut Option<Zeroizing<String>>,
-    verify: impl AsyncFnOnce(&str) -> Result<()>,
-) -> Result<String> {
-    use rosec_core::LoginPasswordRecovery;
-
-    let id = provider.id();
-    anyhow::ensure!(
-        state.provider_is_current(id, provider),
-        "Provider was replaced during unlock"
-    );
-    let recovery = if provider.capabilities().contains(&Capability::LoginPassword) {
-        provider.login_password_recovery()?
-    } else {
-        LoginPasswordRecovery::None
-    };
-    let name = if provider.name().is_empty() || provider.name() == id {
-        id.to_owned()
-    } else {
-        format!("{} ({id})", provider.name())
-    };
-    let reason = if matches!(recovery, LoginPasswordRecovery::UnknownSuspended) {
-        "Local unlock is paused on this device."
-    } else {
-        reason
-    };
-    let mut message = reason.to_owned();
-    if let Some(context) = provider.sign_in_context() {
-        if !message.is_empty() {
-            message.push('\n');
-        }
-        message.push_str(&context);
-    }
-    let fields = provider_auth_fields(provider.as_ref());
-    let title = match sink {
-        CredentialSink::Tty { .. } => format!("Sign in to {name} (Enter to skip)"),
-        CredentialSink::Prompt { .. } => format!("Sign in to {name}"),
-    };
-    let Some(values) = sink
-        .guided(
-            state,
-            &title,
-            &message,
-            &fields,
-            Some(("Sign in", &format!("Skip {id}"))),
-        )
-        .await?
-    else {
-        anyhow::bail!("skipped");
-    };
-
-    let (_, grant) = auth_provider_with_tty_inner(
-        state,
-        sink,
-        provider,
-        Some(values),
-        false,
-        (!matches!(recovery, LoginPasswordRecovery::None))
-            .then_some(LoginPasswordSlotAction::Enroll),
-    )
-    .await?;
-    // Consume the short-lived, revision-bound grant before a further sync can
-    // rotate the session. Declining repair preserves the online session.
-    let repair = if let Some(grant) = grant {
-        match provider.login_password_slot_active() {
-            Ok(false) => {
-                restore_login_access(state, sink, provider, grant, &recovery, login, verify).await
-            }
-            Ok(true) => Ok(false),
-            Err(error) => Err(error.into()),
-        }
-    } else {
-        Ok(false)
-    };
-    let warning = finish_primary_unlock(state, provider).await?;
-    let mut details = vec!["Vault unlocked.".to_owned()];
-    if let Err(error) = &repair {
-        details.push(format!("Login-password setup did not complete: {error}"));
-    }
-    if grant.is_some() {
-        match provider.login_password_slot_active() {
-            Ok(true) if matches!(repair, Ok(true)) => {
-                details.push("Linux login unlock restored.".to_owned())
-            }
-            Ok(true) => details.push("Linux login unlock ready.".to_owned()),
-            Ok(false) if matches!(recovery, LoginPasswordRecovery::Enrolled(_)) => {
-                details.push("Linux login unlock paused.".to_owned())
-            }
-            Ok(false) => {}
-            Err(error) => details.push(format!(
-                "Could not check login-password access: {}",
-                error.kind().status_reason()
-            )),
-        }
-    }
-    if let Some(warning) = warning {
-        details.push(warning);
-    }
-    let message = details.join(" ");
-    // If the final notice cannot be displayed, the result still reports
-    // the successful unlock to the caller.
-    if matches!(sink, CredentialSink::Prompt { .. })
-        && sink
-            .guided(state, &format!("{name} unlocked"), &message, &[], None)
-            .await
-            .is_err()
-    {
-        tracing::warn!(provider = id, "could not show unlock confirmation");
-    }
-    Ok(message)
-}
-
-async fn restore_login_access(
-    state: &Arc<ServiceState>,
-    sink: &CredentialSink,
-    provider: &Arc<dyn Provider>,
-    grant: u128,
-    recovery: &rosec_core::LoginPasswordRecovery,
-    login: &mut Option<Zeroizing<String>>,
-    verify: impl AsyncFnOnce(&str) -> Result<()>,
-) -> Result<bool> {
-    use rosec_core::LoginPasswordRecovery;
-    let (label, action) = match recovery {
-        LoginPasswordRecovery::Enrolled(label) => (label.as_str(), "Restore"),
-        LoginPasswordRecovery::UnknownSuspended => ("pam", "Set up"),
-        LoginPasswordRecovery::None => return Ok(false),
-    };
-    let password = if matches!(sink, CredentialSink::Tty { .. }) {
-        if let Some(previous) = login.as_ref() {
-            // Use the cancellable input path. Only explicit consent permits PAM verification.
-            let answer = sink
-                .prompt_field(
-                    state,
-                    &format!("{action} unlock with the Linux login password entered earlier?"),
-                    "y/N",
-                    "secret",
-                )
-                .await?;
-            if !answer.trim().eq_ignore_ascii_case("y")
-                && !answer.trim().eq_ignore_ascii_case("yes")
-            {
-                return Ok(false);
-            }
-            previous.clone()
-        } else {
-            sink.notice(&format!("{action} unlock at Linux login (Enter to skip)\n"));
-            let value = sink
-                .prompt_field(state, "Linux login password", "", "password")
-                .await?;
-            if value.is_empty() {
-                return Ok(false);
-            }
-            value
-        }
-    } else {
-        let field = TtyField {
-            id: "linux-password".into(),
-            label: "Linux login password".into(),
-            kind: "password".into(),
-            placeholder: String::new(),
-        };
-        let Some(mut fields) = sink
-            .guided(
-                state,
-                &format!("{} unlocked for this session", provider.id()),
-                "To use your Linux login password next time, verify it on this device.",
-                &[field],
-                Some((
-                    &format!("{action} login unlock"),
-                    "Keep unlocked for this session",
-                )),
-            )
-            .await?
-        else {
-            return Ok(false);
-        };
-        fields
-            .remove("linux-password")
-            .filter(|p| !p.is_empty())
-            .ok_or_else(|| anyhow!("Missing Linux login password"))?
-    };
-    if let Err(error) = verify(&password).await {
-        *login = None;
-        return Err(error);
-    }
-    if matches!(sink, CredentialSink::Tty { .. }) && login.is_none() {
-        *login = Some(password.clone());
-    }
-    anyhow::ensure!(
-        state.provider_is_current(provider.id(), provider),
-        "Provider was replaced during authentication"
-    );
-    provider
-        .enroll_login_password(grant, password, label.to_owned())
-        .await?;
-    Ok(true)
 }
 
 /// Authenticate a single provider, prompting on `tty_fd`.
@@ -935,7 +623,7 @@ pub(crate) async fn configure_cache_slot_with_tty(
     };
     let (_, authorization) =
         auth_provider_with_tty_inner(&state, &sink, &provider, None, false, Some(action)).await?;
-    let authorization = authorization.ok_or_else(|| anyhow!("missing online authentication"))?;
+    let authorization = authorization.ok_or_else(|| anyhow!("missing provider authentication"))?;
     if !state.provider_is_current(provider_id, &provider) {
         return Err(anyhow!("provider was replaced during authentication"));
     }
@@ -966,25 +654,6 @@ pub(crate) async fn configure_cache_slot_with_tty(
         .enroll_login_password(authorization, password, label)
         .await
         .map_err(Into::into)
-}
-
-/// Bound an individual provider request, leaving the user unrestricted time
-/// to read a prompt, choose a challenge or enter a verification code.
-async fn submit_provider_credentials(
-    state: &Arc<ServiceState>,
-    provider: &Arc<dyn Provider>,
-    fields: HashMap<String, Zeroizing<String>>,
-    slot_action: Option<LoginPasswordSlotAction>,
-) -> Result<Option<u128>, ProviderError> {
-    let timeout = provider.unlock_timeout();
-    tokio::time::timeout(
-        timeout,
-        state.try_auth_provider_instance(provider, fields, slot_action),
-    )
-    .await
-    .map_err(|_| {
-        ProviderError::Unavailable(format!("Authentication timed out after {timeout:?}"))
-    })?
 }
 
 /// Collect credentials from the TTY and authenticate `provider_id`.
@@ -1082,7 +751,11 @@ async fn auth_provider_with_tty_inner(
     let auth_result: Option<Result<Option<u128>, ProviderError>> = if force {
         None // skip straight to registration
     } else {
-        Some(submit_provider_credentials(state, provider, cred_map.clone(), slot_action).await)
+        Some(
+            state
+                .try_auth_provider_instance(provider, cred_map.clone(), slot_action)
+                .await,
+        )
     };
 
     finish_provider_auth(state, sink, provider, cred_map, auth_result, slot_action).await
@@ -1182,7 +855,8 @@ async fn finish_provider_auth(
             cred_map.insert("__2fa_token".to_string(), token_val.clone());
         }
 
-        submit_provider_credentials(state, provider, cred_map.clone(), slot_action)
+        state
+            .try_auth_provider_instance(provider, cred_map.clone(), slot_action)
             .await
             .map_err(|e| anyhow!("2FA authentication failed for '{provider_id}': {e}"))?
     } else if needs_registration {
@@ -1219,7 +893,8 @@ async fn finish_provider_auth(
         }
         cred_map.extend(reg_extra);
 
-        submit_provider_credentials(state, provider, cred_map.clone(), slot_action)
+        state
+            .try_auth_provider_instance(provider, cred_map.clone(), slot_action)
             .await
             .map_err(|e| anyhow!("registration failed for '{provider_id}': {e}"))?
     } else if let Some(result) = auth_result {

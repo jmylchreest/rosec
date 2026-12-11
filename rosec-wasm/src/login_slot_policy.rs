@@ -13,35 +13,12 @@ pub(crate) fn registration_field(kind: &str) -> Option<&'static str> {
     }
 }
 
-/// Follow the guest's identity URL precedence. Only the origin belongs in a prompt:
-/// custom endpoints can contain credentials and query parameters.
-pub(crate) fn sign_in_context(kind: &str, options: &HashMap<String, Value>) -> Option<String> {
-    if kind != "bitwarden-pm" {
-        return None;
-    }
-    let option = |name| options.get(name).and_then(Value::as_str);
-    let endpoint = match (option("api_url"), option("identity_url")) {
-        (Some(_), Some(identity)) => identity,
-        _ => option("base_url").unwrap_or_else(|| {
-            if option("region").is_some_and(|region| region.eq_ignore_ascii_case("eu")) {
-                "https://identity.bitwarden.eu"
-            } else {
-                "https://identity.bitwarden.com"
-            }
-        }),
-    };
-    let origin = url::Url::parse(endpoint)
-        .ok()
-        .filter(|url| matches!(url.scheme(), "http" | "https") && url.has_host())?
-        .origin()
-        .ascii_serialization();
-    let account = option("email").filter(|email| {
-        !email.is_empty() && email.len() <= 320 && email.bytes().all(|b| b.is_ascii_graphic())
-    });
-    Some(match account {
-        Some(email) => format!("Account   {email}\nServer    {origin}"),
-        None => format!("Server    {origin}"),
-    })
+pub(crate) fn uses_live_credential(kind: &str) -> bool {
+    kind == "keepassxc-file"
+}
+
+pub(crate) fn has_cache_policy(entry: &ProviderEntry) -> bool {
+    !uses_live_credential(&entry.kind) && configured_binding(entry).is_some()
 }
 
 fn identity(id: &str, kind: &str, options: &HashMap<String, Value>) -> Option<[u8; 32]> {
@@ -79,6 +56,17 @@ fn identity(id: &str, kind: &str, options: &HashMap<String, Value>) -> Option<[u
                 .and_then(Value::as_str)
                 .unwrap_or("https://pass-api.proton.me");
             Some(Sha256::digest(serde_json::to_vec(&(id, kind, endpoint)).ok()?).into())
+        }
+        kind if uses_live_credential(kind) => {
+            let path = options
+                .get("path")?
+                .as_str()
+                .filter(|path| !path.is_empty())?;
+            let key_file = options
+                .get("key_file")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            Some(Sha256::digest(serde_json::to_vec(&(id, kind, path, key_file)).ok()?).into())
         }
         _ => None,
     }
@@ -126,47 +114,4 @@ pub(crate) fn binding(config: &WasmProviderConfig) -> Option<[u8; 32]> {
         return None;
     }
     identity(&config.id, &config.kind, &config.options)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn sign_in_context_uses_configured_identity_origin_only() {
-        let mut options = HashMap::from([
-            ("email".into(), json!("me@example.test")),
-            ("region".into(), json!("EU")),
-        ]);
-        assert!(
-            sign_in_context("bitwarden-pm", &options)
-                .unwrap()
-                .contains("https://identity.bitwarden.eu")
-        );
-        options.insert(
-            "base_url".into(),
-            json!("https://vault.example.test:8443/subpath"),
-        );
-        assert!(
-            sign_in_context("bitwarden-pm", &options)
-                .unwrap()
-                .contains("https://vault.example.test:8443")
-        );
-        options.insert("api_url".into(), json!("https://api.example.test"));
-        options.insert(
-            "identity_url".into(),
-            json!("https://user:secret@auth.example.test/id?token=secret"),
-        );
-        assert_eq!(
-            sign_in_context("bitwarden-pm", &options).unwrap(),
-            "Account   me@example.test\nServer    https://auth.example.test"
-        );
-        options.insert("email".into(), json!("bad\nServer: untrusted"));
-        assert_eq!(
-            sign_in_context("bitwarden-pm", &options).unwrap(),
-            "Server    https://auth.example.test"
-        );
-        assert!(sign_in_context("protonpass", &options).is_none());
-    }
 }

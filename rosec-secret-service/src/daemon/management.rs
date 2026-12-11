@@ -718,6 +718,7 @@ impl RosecManagement {
             return Err(FdoError::InvalidArgs("Invalid security key label".into()));
         }
         self.provider_with_capability(&provider_id, Capability::LoginPassword)?;
+        self.provider_with_capability(&provider_id, Capability::OfflineCache)?;
         let permit = credential_pipe_permit()?;
         let (cancel_r, cancel_w) = make_cancel_pipe()?;
         // SAFETY: make_cancel_pipe transfers ownership of the descriptor.
