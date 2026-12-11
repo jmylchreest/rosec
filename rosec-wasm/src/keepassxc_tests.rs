@@ -2,13 +2,17 @@
 //! Build the guest first, then run `cargo test -p rosec-wasm keepassxc_totp -- --ignored`.
 
 use std::{
+    collections::HashMap,
     fs::File,
     path::Path,
+    sync::Arc,
     time::{Duration, UNIX_EPOCH},
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use extism::{Manifest, Plugin, Wasm};
+use rosec_core::config::TlsMode;
+use rosec_core::{Capability, LoginPasswordSlotAction, Provider, ProviderError, UnlockInput};
 use serde_json::{Value, json};
 
 fn call(plugin: &mut Plugin, name: &str, input: Value) -> Value {
@@ -150,4 +154,191 @@ fn keepassxc_totp_roundtrip() {
         call(&mut plugin, "unlock", json!({"password": "wrong-password"}))["ok"],
         false
     );
+}
+
+#[test]
+#[ignore = "requires the compiled keepassxc-file WASM guest; run in the WASM CI job"]
+fn keepassxc_login_password_survives_restart_and_save() {
+    let wasm = std::env::var_os("ROSEC_KEEPASSXC_WASM")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            Path::new(env!("CARGO_MANIFEST_DIR")).join(
+                "../rosec-keepassxc-file/target/wasm32-wasip1/release/rosec_keepassxc_file.wasm",
+            )
+        });
+    let wasm_bytes = Arc::new(std::fs::read(&wasm).expect("build the KeePassXC WASM guest"));
+    // Warm the Wasmtime cache before starting the sandboxed worker.
+    let (bindings, _) = crate::host_state::HostBindings::new(&TlsMode::Bundled, &[]);
+    let mut functions = crate::host_file::bind_file_host_functions(&bindings);
+    functions.extend(crate::host_watch::bind_watch_host_functions(&bindings));
+    let mut probe = Plugin::new(wasm_bytes.as_slice(), functions, true).unwrap();
+    assert_eq!(
+        call(&mut probe, "plugin_manifest", json!(null))["kind"],
+        "keepassxc-file"
+    );
+    drop(probe);
+
+    crate::cache::tests::with_tmp_home(|| {
+        let fixtures = std::env::var_os("ROSEC_KEEPASSXC_PAM_FIXTURE")
+            .map(std::path::PathBuf::from)
+            .expect("generate the key-file fixtures first");
+        let dir = tempfile::tempdir().unwrap();
+        let key_path = dir.path().join("database.key");
+        let key_file = std::fs::read(fixtures.join("database.key")).unwrap();
+        std::fs::write(&key_path, &key_file).unwrap();
+        let db = dir.path().join("fixture.kdbx");
+        save(
+            &std::fs::read(fixtures.join("totp.kdbx")).unwrap(),
+            &db,
+            100,
+        );
+        let config_path = dir.path().join("config.toml");
+        std::fs::write(&config_path, format!(
+            "[[provider]]\nid='kdbx'\nkind='keepassxc-file'\noffline_cache=false\n[provider.options]\npath={}\nkey_file={}\n",
+            json!(db), json!(key_path)
+        )).unwrap();
+        let config = rosec_core::config_load::load(&config_path).unwrap().config;
+        let entry = &config.provider[0];
+        let build = || {
+            crate::WasmProvider::new_for_config(
+                crate::WasmProviderConfig {
+                    id: "kdbx".into(),
+                    name: "KDBX fixture".into(),
+                    kind: "keepassxc-file".into(),
+                    wasm_path: wasm.display().to_string(),
+                    wasm_bytes: Arc::clone(&wasm_bytes),
+                    allowed_hosts: vec![],
+                    wasm_memory_limit_mib: Default::default(),
+                    allowed_paths: vec![],
+                    allowed_files: vec![db.clone(), key_path.clone()],
+                    options: HashMap::from([
+                        ("path".into(), json!(db)),
+                        ("key_file".into(), json!(key_path)),
+                    ]),
+                    offline_cache: false,
+                    cache: Default::default(),
+                    tls_mode: TlsMode::Bundled,
+                    tls_mode_probe: TlsMode::Bundled,
+                    unlock_timeout_secs: 30,
+                },
+                &config_path,
+                entry,
+            )
+            .unwrap()
+        };
+
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let provider = build();
+                let password = || UnlockInput::Password("test-password".to_owned().into());
+                assert!(provider.capabilities().contains(&Capability::LoginPassword));
+                assert!(!provider.capabilities().contains(&Capability::OfflineCache));
+                assert!(matches!(
+                    provider
+                        .unlock_with_login_password("login".to_owned().into())
+                        .await,
+                    Err(ProviderError::NotFound)
+                ));
+                let grant = provider
+                    .authenticate_login_password_slot(password(), LoginPasswordSlotAction::Enroll)
+                    .await
+                    .unwrap();
+                let id = provider
+                    .enroll_login_password(grant, "login".to_owned().into(), "pam".into())
+                    .await
+                    .unwrap();
+                assert!(!provider.has_login_password_snapshot());
+                drop(provider);
+
+                let provider = build();
+                assert!(provider.status().await.unwrap().locked);
+                assert!(matches!(
+                    provider
+                        .unlock_with_login_password("wrong".to_owned().into())
+                        .await,
+                    Err(ProviderError::AuthFailed)
+                ));
+                std::fs::write(&key_path, [0xA5; 32]).unwrap();
+                assert!(
+                    provider
+                        .unlock_with_login_password("login".to_owned().into())
+                        .await
+                        .is_err()
+                );
+                assert!(provider.status().await.unwrap().locked);
+                std::fs::write(&key_path, &key_file).unwrap();
+                provider
+                    .unlock_with_login_password("login".to_owned().into())
+                    .await
+                    .unwrap();
+                let item = provider
+                    .list_items()
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .find(|item| item.label == "TOTP true")
+                    .unwrap();
+                let before = provider.get_secret_attr(&item.id, "totp").await.unwrap();
+                save(
+                    &std::fs::read(fixtures.join("totp-updated.kdbx")).unwrap(),
+                    &db,
+                    200,
+                );
+                provider.sync().await.unwrap();
+                let after = provider.get_secret_attr(&item.id, "totp").await.unwrap();
+                assert_ne!(before.as_slice(), after.as_slice());
+
+                provider
+                    .change_login_password("login".to_owned().into(), "new-login".to_owned().into())
+                    .await
+                    .unwrap();
+                provider.lock().await.unwrap();
+                assert!(matches!(
+                    provider
+                        .unlock_with_login_password("login".to_owned().into())
+                        .await,
+                    Err(ProviderError::AuthFailed)
+                ));
+                provider
+                    .unlock_with_login_password("new-login".to_owned().into())
+                    .await
+                    .unwrap();
+                let grant = provider
+                    .authenticate_login_password_slot(password(), LoginPasswordSlotAction::Remove)
+                    .await
+                    .unwrap();
+                provider.remove_login_password(grant, &id).await.unwrap();
+                provider.lock().await.unwrap();
+                assert!(matches!(
+                    provider
+                        .unlock_with_login_password("new-login".to_owned().into())
+                        .await,
+                    Err(ProviderError::NotFound)
+                ));
+                provider.unlock(password()).await.unwrap();
+                provider.lock().await.unwrap();
+                save(
+                    &std::fs::read(fixtures.join("keyfile-only.kdbx")).unwrap(),
+                    &db,
+                    300,
+                );
+                let grant = provider
+                    .authenticate_login_password_slot(
+                        UnlockInput::Password(String::new().into()),
+                        LoginPasswordSlotAction::Enroll,
+                    )
+                    .await
+                    .unwrap();
+                assert!(matches!(
+                    provider
+                        .enroll_login_password(grant, "login".to_owned().into(), "pam".into())
+                        .await,
+                    Err(ProviderError::InvalidInput(_)),
+                ));
+                assert!(provider.login_password_slot().unwrap().is_none());
+            });
+    });
 }

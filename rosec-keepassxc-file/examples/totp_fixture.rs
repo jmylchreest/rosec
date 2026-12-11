@@ -5,8 +5,18 @@ use std::{fs::File, path::Path};
 use keepass::{Database, DatabaseKey, config::KdfConfig, db::fields};
 
 fn main() {
-    let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../rosec-wasm/tests/fixtures");
+    let fixture_dir = std::env::args_os().nth(1);
+    let with_key_file = fixture_dir.is_some();
+    let directory = fixture_dir
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../rosec-wasm/tests/fixtures")
+        });
     std::fs::create_dir_all(&directory).unwrap();
+    let key_file = [0x45; 32];
+    if with_key_file {
+        std::fs::write(directory.join("database.key"), key_file).unwrap();
+    }
     let mut db = Database::new();
     // Synthetic data only; deliberately cheap KDF for tests.
     db.config.kdf_config = KdfConfig::Aes { rounds: 10 };
@@ -39,9 +49,19 @@ fn main() {
                 "otpauth://totp/Test:alice?secret=JBSWY3DPEHPK3PXP&digits=6&period=60",
             );
         }
+        let mut key = DatabaseKey::new().with_password("test-password");
+        if with_key_file {
+            key = key.with_keyfile(&mut key_file.as_slice()).unwrap();
+        }
+        db.save(&mut File::create(directory.join(name)).unwrap(), key)
+            .unwrap();
+    }
+    if with_key_file {
         db.save(
-            &mut File::create(directory.join(name)).unwrap(),
-            DatabaseKey::new().with_password("test-password"),
+            &mut File::create(directory.join("keyfile-only.kdbx")).unwrap(),
+            DatabaseKey::new()
+                .with_keyfile(&mut key_file.as_slice())
+                .unwrap(),
         )
         .unwrap();
     }

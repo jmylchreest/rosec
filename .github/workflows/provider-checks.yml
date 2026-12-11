@@ -59,10 +59,16 @@ jobs:
         if: matrix.provider == 'rosec-keepassxc-file'
         working-directory: .
         run: python3 tests/test_aur_wasm_flags.py
-      - name: Verify KeePassXC TOTP through the WASM host
+      - name: Verify KeePassXC TOTP and login enrollment through the WASM host
         if: matrix.provider == 'rosec-keepassxc-file'
         working-directory: .
-        run: cargo test -p rosec-wasm --locked keepassxc_totp -- --ignored
+        run: |
+          fixture=$(mktemp -d)
+          trap 'rm -rf "$fixture"' EXIT
+          cargo run --locked --manifest-path rosec-keepassxc-file/Cargo.toml \
+            --features fixture-generation --example totp_fixture -- "$fixture"
+          ROSEC_KEEPASSXC_PAM_FIXTURE="$fixture" \
+            cargo test -p rosec-wasm --locked keepassxc_ -- --ignored
       - name: Verify KeePassXC encrypted attachments through the SSH agent
         if: matrix.provider == 'rosec-keepassxc-file'
         working-directory: .

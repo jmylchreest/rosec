@@ -336,13 +336,13 @@ async fn try_entered_password(
     let miss = if provider.capabilities().contains(&Capability::LoginPassword) {
         match provider.unlock_with_login_password(password.clone()).await {
             Ok(()) => {
-                return Attempt::Local("unlocked from local snapshot with enrolled login password");
+                return Attempt::Local("unlocked with enrolled login password");
             }
             Err(error) if matches!(error.kind(), ProviderError::AuthFailed) => {
                 "Enrolled login password did not match".into()
             }
             Err(error) if matches!(error.kind(), ProviderError::NotFound) => {
-                "No enrolled login password or local snapshot".into()
+                "No enrolled login password or its unlock data".into()
             }
             Err(error) if matches!(error.kind(), ProviderError::OfflineCacheExpired { .. }) => {
                 error.to_string()
@@ -623,7 +623,7 @@ pub(crate) async fn configure_cache_slot_with_tty(
     };
     let (_, authorization) =
         auth_provider_with_tty_inner(&state, &sink, &provider, None, false, Some(action)).await?;
-    let authorization = authorization.ok_or_else(|| anyhow!("missing online authentication"))?;
+    let authorization = authorization.ok_or_else(|| anyhow!("missing provider authentication"))?;
     if !state.provider_is_current(provider_id, &provider) {
         return Err(anyhow!("provider was replaced during authentication"));
     }

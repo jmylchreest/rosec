@@ -964,8 +964,9 @@ impl Enrollment {
         let binding = Self::scope(config_path, binding)?;
         let configured = crate::login_slot_policy::configured_binding(expected)
             .context("unsupported enrollment provider")?;
+        let live_credential = crate::login_slot_policy::uses_live_credential(&expected.kind);
         ensure!(
-            !startup_policy::blocks(&directory, &record, &binding)?,
+            live_credential || !startup_policy::blocks(&directory, &record, &binding)?,
             "cache policy recovery is pending"
         );
         let mut owner = match read_record::<Owner>(&path)? {
@@ -978,7 +979,7 @@ impl Enrollment {
                         &directory,
                         &record,
                         id,
-                        (!expected.offline_cache_enabled()).then_some(binding),
+                        (!live_credential && !expected.offline_cache_enabled()).then_some(binding),
                     )?;
                 }
                 let mut owner = Owner {
@@ -1011,8 +1012,9 @@ impl Enrollment {
             owner.logout_id = Some(logout.id);
             write_record(&path, &owner)?;
         }
-        if let CacheCleanup::Deferred(error) =
-            apply_cache_policy(&path, &mut owner, id, expected.offline_cache_enabled())?
+        if !live_credential
+            && let CacheCleanup::Deferred(error) =
+                apply_cache_policy(&path, &mut owner, id, expected.offline_cache_enabled())?
         {
             tracing::warn!(%error, "offline cache revoked; cleanup deferred");
         }
@@ -1243,8 +1245,7 @@ pub fn reconcile(config_path: &Path, config: &mut Config) -> Result<()> {
 
 fn enrollment_registry(config: &Config) -> crate::PluginRegistry {
     if !config.provider.iter().any(|entry| {
-        !entry.offline_cache_enabled()
-            && crate::login_slot_policy::configured_binding(entry).is_some()
+        !entry.offline_cache_enabled() && crate::login_slot_policy::has_cache_policy(entry)
     }) {
         return crate::PluginRegistry::default();
     }
@@ -1333,7 +1334,9 @@ fn reconcile_record<'a>(
         let Some((entry, binding)) = configured else {
             return forget(dir, record);
         };
-        if (!entry.offline_cache_enabled()
+        let live_credential = crate::login_slot_policy::uses_live_credential(&entry.kind);
+        if (!live_credential
+            && !entry.offline_cache_enabled()
             && owner.binding
                 != cache_policy::scoped_snapshot_binding(root, entry, policy_for(&entry.kind))?)
             || owner.configured != binding
@@ -1341,8 +1344,9 @@ fn reconcile_record<'a>(
             return forget(dir, record);
         }
         // A dormant provider can still have a revocation published before its owner was updated.
-        if let CacheCleanup::Deferred(error) =
-            apply_cache_policy(path, &mut owner, &entry.id, entry.offline_cache_enabled())?
+        if !live_credential
+            && let CacheCleanup::Deferred(error) =
+                apply_cache_policy(path, &mut owner, &entry.id, entry.offline_cache_enabled())?
         {
             return Err(error.context("offline cache cleanup is pending"));
         }

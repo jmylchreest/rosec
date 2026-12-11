@@ -142,6 +142,7 @@ pub struct WasmProvider {
     /// Serialize unlock/restore and sync through export so the exported snapshot
     /// belongs to the online operation that confirmed it.
     cache_operation: tokio::sync::Mutex<()>,
+    live_credential: bool,
     /// Handle to the real-time notifications background task.
     /// Present when the provider is unlocked and declares `Capability::Notifications`.
     /// Dropped on lock (cancels the WebSocket connection).
@@ -160,6 +161,27 @@ enum RegisteredTokenAuth {
         salt: [u8; 16],
         error: ProviderError,
     },
+}
+
+/// Discard an unpublished guest session on failure or cancellation.
+struct UnlockGuard<'a> {
+    provider: &'a WasmProvider,
+    done: bool,
+}
+
+impl Drop for UnlockGuard<'_> {
+    fn drop(&mut self) {
+        if !self.done {
+            self.provider.stop_notifications();
+            *self
+                .provider
+                .cache_key
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+            self.provider.worker.invalidate();
+            self.provider.publish_locked();
+        }
+    }
 }
 
 struct LoginSlotAuthorization {
@@ -239,20 +261,26 @@ impl WasmProvider {
             "WASM provider initialised",
         );
 
+        let live_credential = crate::login_slot_policy::uses_live_credential(&config.kind)
+            && init.supports_unlock_credential_abi;
         let mut capabilities = init.capabilities;
         // SM keeps its scoped machine-token registration when caching is disabled.
         let (enrollment, degraded_enrollment) = match (scope, login_binding) {
             (Some((path, entry)), Some(binding))
-                if init.supports_cache_abi
-                    && (config.kind == "bitwarden-sm"
-                        || capabilities.contains(&Capability::OfflineCache)) =>
+                if live_credential
+                    || (init.supports_cache_abi
+                        && (config.kind == "bitwarden-sm"
+                            || capabilities.contains(&Capability::OfflineCache))) =>
             {
                 use crate::enrollment::EnrollmentState;
-                match EnrollmentState::open(path, entry, binding)
-                    .map_err(|error| ProviderError::Other(error.into()))?
-                {
-                    EnrollmentState::Ready(owner) => (Some(Arc::new(owner)), None),
-                    EnrollmentState::OnlineOnly(receipt) => (None, Some(Arc::new(receipt))),
+                match EnrollmentState::open(path, entry, binding) {
+                    Ok(EnrollmentState::Ready(owner)) => (Some(Arc::new(owner)), None),
+                    Ok(EnrollmentState::OnlineOnly(receipt)) => (None, Some(Arc::new(receipt))),
+                    Err(error) if live_credential => {
+                        warn!(provider = %config.id, %error, "login-password enrollment unavailable");
+                        (None, None)
+                    }
+                    Err(error) => return Err(ProviderError::Other(error.into())),
                 }
             }
             _ => (None, None),
@@ -262,8 +290,8 @@ impl WasmProvider {
             capabilities.retain(|capability| *capability != Capability::OfflineCache);
         }
         if enrollment.is_some()
-            && config.offline_cache
-            && capabilities.contains(&Capability::OfflineCache)
+            && (live_credential
+                || (config.offline_cache && capabilities.contains(&Capability::OfflineCache)))
         {
             capabilities.push(Capability::LoginPassword);
         }
@@ -288,6 +316,7 @@ impl WasmProvider {
             cached: std::sync::atomic::AtomicBool::new(false),
             last_cache_write: std::sync::Mutex::new(None),
             cache_operation: tokio::sync::Mutex::new(()),
+            live_credential,
             notifications_handle: std::sync::Mutex::new(None),
         })
     }
@@ -715,7 +744,7 @@ impl WasmProvider {
     }
 
     async fn begin_cache_operation(&self) -> Option<tokio::sync::MutexGuard<'_, ()>> {
-        if self.offline_cache_enabled() {
+        if self.offline_cache_enabled() || self.live_credential {
             Some(self.cache_operation.lock().await)
         } else {
             None
@@ -995,7 +1024,9 @@ impl WasmProvider {
     fn load_active_login_slot(
         &self,
     ) -> Result<(crate::cache::login_slot::LoginSlot, u128), ProviderError> {
-        self.slot_owner()?.require_snapshot_access()?;
+        if !self.live_credential {
+            self.slot_owner()?.require_snapshot_access()?;
+        }
         let slot = self.read_login_slot()?.ok_or(ProviderError::NotFound)?;
         let epoch = self.require_active_login_slot(slot.tag)?;
         Ok((slot, epoch))
@@ -1086,24 +1117,6 @@ impl WasmProvider {
         slot: Option<(LoginPasswordSlotAction, &mut u64)>,
     ) -> Result<(), ProviderError> {
         let slot_action = slot.as_ref().map(|(action, _)| *action);
-        struct UnlockGuard<'a> {
-            provider: &'a WasmProvider,
-            done: bool,
-        }
-        impl Drop for UnlockGuard<'_> {
-            fn drop(&mut self) {
-                if !self.done {
-                    self.provider.stop_notifications();
-                    *self
-                        .provider
-                        .cache_key
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner()) = None;
-                    self.provider.worker.invalidate();
-                    self.provider.publish_locked();
-                }
-            }
-        }
         self.worker.check_generation(generation)?;
         self.login_authorization
             .lock()
@@ -1226,9 +1239,25 @@ impl WasmProvider {
             }
         }
 
+        self.commit_authenticated_unlock(
+            generation,
+            authenticated_revision.as_deref().copied(),
+            None,
+            confirmed_at,
+        )?;
+        guard.done = true;
+        Ok(())
+    }
+
+    fn commit_authenticated_unlock(
+        &self,
+        generation: u64,
+        revision: Option<u64>,
+        tag: Option<[u8; 32]>,
+        confirmed_at: SystemTime,
+    ) -> Result<(), ProviderError> {
         self.worker.commit_for_generation(generation, || {
-            let _owner =
-                self.unlock_owner_guard(authenticated_revision.as_deref().copied(), None)?;
+            let _owner = self.unlock_owner_guard(revision, tag)?;
             self.cached
                 .store(false, std::sync::atomic::Ordering::Relaxed);
             if let Ok(mut last_sync) = self.last_sync_time.lock() {
@@ -1241,9 +1270,7 @@ impl WasmProvider {
                 }
             });
             Ok(())
-        })?;
-        guard.done = true;
-        Ok(())
+        })
     }
 
     async fn restore_after_remote_failure(
@@ -1665,7 +1692,8 @@ impl Provider for WasmProvider {
     }
 
     fn has_login_password_snapshot(&self) -> bool {
-        self.capabilities().contains(&Capability::LoginPassword)
+        !self.live_credential
+            && self.capabilities().contains(&Capability::LoginPassword)
             && crate::cache::store_file_path(self.cache_id(), crate::cache::StoreKind::Vault)
                 .is_ok_and(|path| path.is_file())
     }
@@ -1710,26 +1738,50 @@ impl Provider for WasmProvider {
         let _operation = self.cache_operation.lock().await;
         let (generation, revision, epoch) =
             self.consume_login_authorization(authorization, LoginPasswordSlotAction::Enroll)?;
-        let data_key = {
-            let guard = self.cache_key.lock().unwrap_or_else(|e| e.into_inner());
-            login_slot::copy_key(guard.as_ref().ok_or(ProviderError::Locked)?)
+        let id = format!("{:032x}", rand::random::<u128>());
+        let slot_id = id.clone();
+        let slot = if self.live_credential {
+            let credential: Option<Zeroizing<[u8; 32]>> = self
+                .worker
+                .call_for_generation(generation, |plugin| {
+                    call_guest_json_no_input(plugin, "export_unlock_credential_v1")
+                })
+                .await?;
+            let credential = credential.ok_or_else(|| {
+                ProviderError::InvalidInput("This database has no password factor to enroll".into())
+            })?;
+            tokio::task::spawn_blocking(move || {
+                login_slot::LoginSlot::wrap_credential(
+                    &binding,
+                    &login_machine_key()?,
+                    password.as_bytes(),
+                    &credential,
+                    id,
+                    label,
+                )
+            })
+            .await
+            .map_err(login_task_error)??
+        } else {
+            let data_key = {
+                let guard = self.cache_key.lock().unwrap_or_else(|e| e.into_inner());
+                login_slot::copy_key(guard.as_ref().ok_or(ProviderError::Locked)?)
+            };
+            tokio::task::spawn_blocking(move || {
+                login_slot::LoginSlot::wrap(
+                    &binding,
+                    &login_machine_key()?,
+                    password.as_bytes(),
+                    data_key,
+                    id,
+                    label,
+                )
+            })
+            .await
+            .map_err(login_task_error)??
         };
-        let slot = tokio::task::spawn_blocking(move || {
-            let id = format!("{:032x}", rand::random::<u128>());
-            login_slot::LoginSlot::wrap(
-                &binding,
-                &login_machine_key()?,
-                password.as_bytes(),
-                data_key,
-                id,
-                label,
-            )
-        })
-        .await
-        .map_err(login_task_error)??;
-        let id = slot.id.clone();
         let guard = self.cache_key.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.is_none() {
+        if !self.live_credential && guard.is_none() {
             return Err(ProviderError::Locked);
         }
         self.worker.commit_for_generation(generation, || {
@@ -1739,7 +1791,7 @@ impl Provider for WasmProvider {
                 .pending_revocation
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()) = None;
-            Ok(id)
+            Ok(slot_id)
         })
     }
 
@@ -1913,6 +1965,41 @@ impl Provider for WasmProvider {
         let revision = self.slot_owner()?.revision()?;
         let (slot, _) = self.load_active_login_slot()?;
         let tag = slot.tag;
+        if self.live_credential {
+            let credential = tokio::task::spawn_blocking(move || {
+                slot.unwrap_credential(&binding, &login_machine_key()?, password.as_bytes())
+            })
+            .await
+            .map_err(login_task_error)??;
+            self.worker.check_generation(generation)?;
+            let owner_guard = self.unlock_owner_guard(Some(revision), Some(tag))?;
+            let mut guard = UnlockGuard {
+                provider: self,
+                done: false,
+            };
+            let response: SimpleResponse = self
+                .worker
+                .call_for_generation(generation, move |plugin| {
+                    let _guard = owner_guard;
+                    call_guest_json_sensitive(plugin, "unlock_with_credential_v1", &credential)
+                })
+                .await?;
+            if !response.ok {
+                return Err(map_unlock_guest_error(
+                    self.user_facing_errors,
+                    response.error,
+                    response.error_kind,
+                ));
+            }
+            self.commit_authenticated_unlock(
+                generation,
+                Some(revision),
+                Some(tag),
+                SystemTime::now(),
+            )?;
+            guard.done = true;
+            return Ok(());
+        }
         let key = tokio::task::spawn_blocking(move || {
             slot.unwrap(&binding, &login_machine_key()?, password.as_bytes())
         })
@@ -1928,7 +2015,6 @@ impl Provider for WasmProvider {
         old: Zeroizing<String>,
         new: Zeroizing<String>,
     ) -> Result<(), ProviderError> {
-        use crate::cache::login_slot;
         let binding = self.active_login_binding()?;
         let generation = self.worker.generation();
         let _operation = self.cache_operation.lock().await;
@@ -1937,15 +2023,11 @@ impl Provider for WasmProvider {
         let (slot, epoch) = self.load_active_login_slot()?;
         let old_tag = slot.tag;
         let slot = tokio::task::spawn_blocking(move || {
-            let machine = login_machine_key()?;
-            let key = slot.unwrap(&binding, &machine, old.as_bytes())?;
-            login_slot::LoginSlot::wrap(
+            slot.rewrap(
                 &binding,
-                &machine,
+                &login_machine_key()?,
+                old.as_bytes(),
                 new.as_bytes(),
-                key,
-                slot.id,
-                slot.label,
             )
         })
         .await
@@ -1985,7 +2067,11 @@ impl Provider for WasmProvider {
 
     async fn sync(&self) -> Result<(), ProviderError> {
         let generation = self.worker.generation();
-        let cache_operation = self.begin_cache_operation().await;
+        let cache_operation = if self.offline_cache_enabled() {
+            Some(self.cache_operation.lock().await)
+        } else {
+            None
+        };
         // Even when caching is disabled, a dormant slot can still be revoked.
         let _slot_operation = if cache_operation.is_none() && self.enrollment.is_some() {
             Some(self.cache_operation.lock().await)

@@ -19,6 +19,8 @@ For a source build, follow the [PAM installation steps](../installation/from-sou
 
 - **Local vault:** With the default policy, if your vault password matches your login password, the vault is ready. Otherwise run `rosec provider <id> password add --label pam` and add your login password as another unlock password.
 - **GNOME Keyring:** With `"local"` in the array, if the keyring password matches your Linux password, PAM can unlock it directly.
+- **KeePassXC file:** Run `rosec provider <id> password add --login-password --label pam` for a password-protected KDBX database. Rosec verifies the database password with any configured key file, then wraps the password factor using your Linux password and the installation secret. PAM opens the live database and still needs the key file. Key-file-only databases cannot enroll. Re-enroll after changing the database password. Removing the slot or changing the Linux password cannot revoke a copy of the old wrapped slot.
+
 - **Cached provider:** Enable offline caching on a [provider that supports enrollment](../providers/capabilities/). Run `rosec provider <id> password add --login-password --label pam` while online. Rosec checks your provider credentials, refreshes its snapshot, and verifies your Linux password through `/etc/pam.d/rosec-enroll`. The shipped verifier uses `pam_unix`; directory-backed accounts need a verifier for their password.
 
 ### Choose which providers PAM may unlock
@@ -40,7 +42,7 @@ For example, to let GNOME Keyring and the default providers try your login passw
 rosec config set service.pam_allowed_providers '["native-vault", "local", "enrolled"]'
 ```
 
-With `"remote"` in the array, each eligible unenrolled remote provider can use your Linux password for online authentication. A provider that requests another factor stays locked for interactive unlock. In every enabled mode, a provider with an enrolled slot uses that slot exclusively, including when its snapshot is unusable or the password fails.
+With `"remote"` in the array, each eligible unenrolled remote provider can use your Linux password for online authentication. A provider that requests another factor stays locked for interactive unlock. In every enabled mode, a provider with an enrolled slot uses that slot exclusively, including when its unlock data is unusable or the password fails.
 
 Upgrade the daemon and PAM helper together. If you used a development snapshot that accepted a scalar policy, replace it with an array. For example, the old `"enrolled-only"` becomes `["enrolled"]`, and the old `"local"` becomes `["native-vault", "local", "enrolled"]`. Users upgrading directly from v0.1.0 can omit this setting to use the new default. A native vault password labeled `pam` is an ordinary vault password. These settings govern login and screen unlock. Password changes use the separate PAM password-change hook.
 

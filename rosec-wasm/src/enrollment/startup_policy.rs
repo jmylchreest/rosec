@@ -90,7 +90,7 @@ pub fn prepare_daemon_cache_policy<'a>(
     if !config
         .provider
         .iter()
-        .any(|entry| crate::login_slot_policy::configured_binding(entry).is_some())
+        .any(crate::login_slot_policy::has_cache_policy)
     {
         return Ok(HashSet::new());
     }
@@ -98,7 +98,7 @@ pub fn prepare_daemon_cache_policy<'a>(
     // decide whether a namesake in another configuration still needs the file.
     for entry in &config.provider {
         if !entry.offline_cache_enabled()
-            && crate::login_slot_policy::configured_binding(entry).is_some()
+            && crate::login_slot_policy::has_cache_policy(entry)
             && let Ok(path) = cache::legacy_vault_path(&entry.id)
             && path.is_file()
         {
@@ -116,7 +116,7 @@ pub fn prepare_daemon_cache_policy<'a>(
             Ok(config
                 .provider
                 .iter()
-                .filter(|entry| crate::login_slot_policy::configured_binding(entry).is_some())
+                .filter(|entry| crate::login_slot_policy::has_cache_policy(entry))
                 .map(|entry| entry.id.clone())
                 .collect())
         }
@@ -188,7 +188,7 @@ fn recover<'a>(
             .iter()
             .filter(|entry| !entry.offline_cache_enabled())
         {
-            if crate::login_slot_policy::configured_binding(entry).is_none() {
+            if !crate::login_slot_policy::has_cache_policy(entry) {
                 continue;
             }
             let binding =
@@ -228,7 +228,7 @@ fn recover<'a>(
         let Some(entry) = config.provider.iter().find(|entry| entry.id == item.id) else {
             return true;
         };
-        if crate::login_slot_policy::configured_binding(entry).is_none() {
+        if !crate::login_slot_policy::has_cache_policy(entry) {
             return true;
         }
         let actual =

@@ -34,7 +34,7 @@ use std::sync::{Mutex, MutexGuard};
 
 use base64::Engine;
 use extism_pdk::*;
-use keepass::{Database, DatabaseKey};
+use keepass::{Database, DatabaseKey, PasswordComponent};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::protocol::*;
@@ -79,17 +79,9 @@ struct AuthState {
     last_mtime_secs: u64,
     /// Epoch seconds when the database was loaded — exposed via `status`.
     last_sync_epoch_secs: u64,
-    /// Cached master password.  Held in `Zeroizing` so it scrubs on lock().
-    /// Lets `sync()` re-decrypt automatically when the kdbx file changes
-    /// on disk (e.g. when KeePassXC saves a new entry) instead of
-    /// forcing the user to re-authenticate.
-    ///
-    /// Trade-off: master password sits in WASM linear memory for the
-    /// duration of the unlocked session.  Same threat model as the
-    /// existing rosec-wasm cache_key mechanism for Bitwarden — acceptable
-    /// because the WASM sandbox is process-isolated and lock() zeroizes
-    /// the entire AuthState.
-    master_password: Zeroizing<String>,
+    /// Verified password factor for reopening the live file after a save.
+    /// A key-file-only database has no password factor to enroll.
+    password_component: Option<PasswordComponent>,
 }
 
 // ── plugin_manifest ───────────────────────────────────────────────────────────
@@ -155,27 +147,21 @@ pub fn status(_: ()) -> FnResult<Json<StatusResponse>> {
 
 // ── unlock ────────────────────────────────────────────────────────────────────
 
-fn open_database(path: &str, key_file: Option<&str>, password: &str) -> Result<Database, String> {
+fn open_database(
+    path: &str,
+    key_file: Option<&str>,
+    password_component: Option<&PasswordComponent>,
+) -> Result<Database, String> {
     info!("kdbx: reading file '{}'", path);
     let bytes = host_file::read(path).map_err(|e| format!("read '{path}': {e}"))?;
     info!("kdbx: read {} bytes; building key", bytes.len());
 
-    if password.is_empty() && key_file.is_none() {
+    if password_component.is_none() && key_file.is_none() {
         return Err("master password or key file required".into());
     }
-
-    // KeePassXC supports three auth modes:
-    //   1. Password only         → with_password(pw)
-    //   2. Password + key file   → with_password(pw).with_keyfile(...)
-    //   3. Key file only         → with_keyfile(...)         (no password call)
-    //
-    // `with_password("")` does NOT mean "no password" — it derives a key from
-    // the empty string, which is a different composite key than "no password
-    // factor at all".  So we must skip with_password entirely when the user
-    // didn't supply one.
     let mut key = DatabaseKey::new();
-    if !password.is_empty() {
-        key = key.with_password(password);
+    if let Some(component) = password_component {
+        key = key.with_password_component(component.clone());
     }
     if let Some(kf_path) = key_file {
         let kf_bytes =
@@ -204,12 +190,35 @@ fn now_epoch_secs() -> u64 {
 
 #[cfg_attr(target_family = "wasm", plugin_fn)]
 pub fn unlock(Json(mut req): Json<UnlockRequest>) -> FnResult<Json<SimpleResponse>> {
-    let mut guard = STATE.lock();
+    let component =
+        (!req.password.is_empty()).then(|| PasswordComponent::from_password(&req.password));
+    req.password.zeroize();
+    open_live_database(component)
+}
 
+/// The host requests this only after fresh provider authentication.
+#[cfg_attr(target_family = "wasm", plugin_fn)]
+pub fn export_unlock_credential_v1(_: ()) -> FnResult<Json<Option<Zeroizing<[u8; 32]>>>> {
+    Ok(Json(
+        STATE
+            .lock()
+            .as_ref()
+            .and_then(|state| state.auth.as_ref())
+            .and_then(|auth| auth.password_component.as_ref())
+            .map(|component| Zeroizing::new(*component.as_bytes())),
+    ))
+}
+
+#[cfg_attr(target_family = "wasm", plugin_fn)]
+pub fn unlock_with_credential_v1(
+    Json(credential): Json<Zeroizing<[u8; 32]>>,
+) -> FnResult<Json<SimpleResponse>> {
+    open_live_database(Some(PasswordComponent::from_bytes(*credential)))
+}
+
+fn open_live_database(component: Option<PasswordComponent>) -> FnResult<Json<SimpleResponse>> {
+    let mut guard = STATE.lock();
     let Some(state) = guard.as_mut() else {
-        // Scrub the password before returning so the caller-supplied bytes
-        // don't linger in WASM linear memory.
-        req.password.zeroize();
         return Ok(Json(SimpleResponse {
             ok: false,
             error: Some("plugin not initialised".into()),
@@ -217,36 +226,24 @@ pub fn unlock(Json(mut req): Json<UnlockRequest>) -> FnResult<Json<SimpleRespons
             two_factor_methods: None,
         }));
     };
-
-    let path = state.config.path.clone();
-    let key_file = state.config.key_file.clone();
-
-    let mtime_secs = host_file::stat(&path).map(|s| s.mtime_secs).unwrap_or(0);
-
-    // Hand-off the password to a Zeroizing buffer immediately, then scrub
-    // the original on the request struct.  Two reasons:
-    //  - `req.password` is an ordinary `String` whose backing allocation
-    //    is freed (without zeroing) when this function returns.
-    //  - The cached copy on `AuthState.master_password` lives for the
-    //    duration of the unlocked session for host_watch re-decrypt; we
-    //    don't want a *second* copy on the stack/heap as well.
-    let password = Zeroizing::new(std::mem::take(&mut req.password));
-
-    match open_database(&path, key_file.as_deref(), &password) {
+    let path = &state.config.path;
+    let key_file = state.config.key_file.as_deref();
+    let mtime_secs = host_file::stat(path).map(|s| s.mtime_secs).unwrap_or(0);
+    match open_database(path, key_file, component.as_ref()) {
         Ok(db) => {
             state.auth = Some(AuthState {
                 db,
                 last_mtime_secs: mtime_secs,
                 last_sync_epoch_secs: now_epoch_secs(),
-                master_password: password,
+                password_component: component,
             });
             // Subscribe to host filesystem events for the kdbx (and the key
             // file, if any).  Failure here is non-fatal — we still fall back
             // to mtime polling on each sync().
-            if let Err(e) = host_watch::watch(&path) {
+            if let Err(e) = host_watch::watch(path) {
                 info!("host_watch: register failed for kdbx: {e}");
             }
-            if let Some(kf) = &key_file
+            if let Some(kf) = key_file
                 && let Err(e) = host_watch::watch(kf)
             {
                 info!("host_watch: register failed for key file: {e}");
@@ -264,6 +261,7 @@ pub fn unlock(Json(mut req): Json<UnlockRequest>) -> FnResult<Json<SimpleRespons
             // so the rosec auth flow re-prompts for the master password
             // rather than treating it as an unavailable provider.
             let kind = if msg.contains("InvalidKey")
+                || msg.contains("Incorrect key")
                 || msg.to_lowercase().contains("incorrect password")
                 || msg.contains("HmacBlock")
             {
@@ -330,8 +328,7 @@ fn try_redecrypt(state: &mut GuestState) -> Result<bool, String> {
     );
     let path = state.config.path.clone();
     let key_file = state.config.key_file.clone();
-    // Hold the password by &Zeroizing<String>; no plaintext clone.
-    let db = open_database(&path, key_file.as_deref(), &auth.master_password)?;
+    let db = open_database(&path, key_file.as_deref(), auth.password_component.as_ref())?;
     auth.db = db;
     auth.last_mtime_secs = stat.mtime_secs;
     auth.last_sync_epoch_secs = now_epoch_secs();

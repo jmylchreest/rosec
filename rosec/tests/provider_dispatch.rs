@@ -232,7 +232,7 @@ async fn both_spellings_dispatch_identically_and_scope_instance_operations() {
         assert!(attempt.stdout.is_empty());
         assert_eq!(
             String::from_utf8_lossy(&attempt.stderr).trim_end(),
-            "Error: Provider 'work' has an offline cache. To let your Linux login password unlock it on this installation, rerun with --login-password."
+            "Error: Provider 'work' supports login-password enrollment. To let your Linux login password unlock it on this installation, rerun with --login-password."
         );
     }
     for args in [

@@ -24,9 +24,11 @@ rosec provider add keepassxc-file path="$HOME/Passwords.kdbx" key_file="$HOME/Pa
 
 `rosec provider <id> unlock` prompts for the master password. If the key file is your only factor, leave the password blank.
 
+For a distinct Linux login password, use [PAM enrollment](../../pam/) with a password-protected database. A configured key file stays required.
+
 ## Hot reload on save
 
-When KeePassXC writes the kdbx, the host's inotify watcher (`register_watch`) fires `on_path_changed` in the guest, which invalidates the cached mtime so the next `sync()` re-decrypts with the cached master password. You should not need to run `rosec sync` after a save — but it's harmless if you do.
+When KeePassXC writes the kdbx, the host's inotify watcher (`register_watch`) fires `on_path_changed` in the guest, which invalidates the cached mtime so the next `sync()` re-decrypts with the cached password factor. You should not need to run `rosec sync` after a save — but it's harmless if you do.
 
 ## TOTP entries
 

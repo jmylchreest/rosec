@@ -33,10 +33,20 @@ pub(crate) struct LoginSlot {
     pub(crate) key_id: [u8; 32],
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Method {
     LoginPassword,
+    GuestCredentialV1,
+}
+
+impl Method {
+    fn payload_len(self) -> usize {
+        match self {
+            Self::LoginPassword => 64,
+            Self::GuestCredentialV1 => 32,
+        }
+    }
 }
 
 fn path(provider_id: &str) -> Result<PathBuf, ProviderError> {
@@ -205,31 +215,64 @@ impl LoginSlot {
         id: String,
         label: String,
     ) -> Result<Self, ProviderError> {
-        if password.is_empty() || label.len() > MAX_LABEL_BYTES {
+        Self::new(Method::LoginPassword, key_id(&data_key), id, label).seal(
+            binding,
+            machine,
+            password,
+            data_key.data.as_ref(),
+        )
+    }
+
+    pub(crate) fn wrap_credential(
+        binding: &[u8; 32],
+        machine: &[u8],
+        password: &[u8],
+        credential: &[u8; 32],
+        id: String,
+        label: String,
+    ) -> Result<Self, ProviderError> {
+        // A password-derived credential must never determine public metadata.
+        Self::new(Method::GuestCredentialV1, rand::random(), id, label)
+            .seal(binding, machine, password, credential)
+    }
+
+    fn new(method: Method, key_id: [u8; 32], id: String, label: String) -> Self {
+        Self {
+            method,
+            id,
+            label,
+            salt: [0; 32],
+            iv: [0; 16],
+            wrapped: Vec::new(),
+            tag: [0; 32],
+            key_id,
+        }
+    }
+
+    fn seal(
+        mut self,
+        binding: &[u8; 32],
+        machine: &[u8],
+        password: &[u8],
+        payload: &[u8],
+    ) -> Result<Self, ProviderError> {
+        if password.is_empty() || self.label.len() > MAX_LABEL_BYTES {
             return Err(ProviderError::InvalidInput(
                 "Empty password or oversized label".into(),
             ));
         }
-        let mut slot = Self {
-            method: Method::LoginPassword,
-            id,
-            label,
-            salt: rand::random(),
-            iv: rand::random(),
-            wrapped: Vec::new(),
-            tag: [0; 32],
-            key_id: key_id(&data_key),
-        };
-        let key = slot.key(machine, password)?;
+        self.salt = rand::random();
+        self.iv = rand::random();
+        let key = self.key(machine, password)?;
         let mut buffer = Zeroizing::new([0u8; WRAPPED_BYTES]);
-        buffer[..64].copy_from_slice(data_key.data.as_ref());
-        let encrypted = Aes256CbcEnc::new_from_slices(key.enc_key(), &slot.iv)
+        buffer[..payload.len()].copy_from_slice(payload);
+        let encrypted = Aes256CbcEnc::new_from_slices(key.enc_key(), &self.iv)
             .map_err(storage_error)?
-            .encrypt_padded::<Pkcs7>(buffer.as_mut(), 64)
+            .encrypt_padded::<Pkcs7>(buffer.as_mut(), payload.len())
             .map_err(|_| invalid())?;
-        slot.wrapped = encrypted.to_vec();
-        slot.tag = slot.mac(&key, binding)?.finalize().into_bytes().into();
-        Ok(slot)
+        self.wrapped = encrypted.to_vec();
+        self.tag = self.mac(&key, binding)?.finalize().into_bytes().into();
+        Ok(self)
     }
 
     pub(crate) fn unwrap(
@@ -238,7 +281,50 @@ impl LoginSlot {
         machine: &[u8],
         password: &[u8],
     ) -> Result<CacheKey, ProviderError> {
-        if self.wrapped.len() != WRAPPED_BYTES || self.label.len() > MAX_LABEL_BYTES {
+        self.open(Method::LoginPassword, binding, machine, password)
+            .map(|data| CacheKey { data })
+    }
+
+    pub(crate) fn unwrap_credential(
+        &self,
+        binding: &[u8; 32],
+        machine: &[u8],
+        password: &[u8],
+    ) -> Result<Zeroizing<[u8; 32]>, ProviderError> {
+        self.open(Method::GuestCredentialV1, binding, machine, password)
+    }
+
+    pub(crate) fn rewrap(
+        self,
+        binding: &[u8; 32],
+        machine: &[u8],
+        old: &[u8],
+        new: &[u8],
+    ) -> Result<Self, ProviderError> {
+        match self.method {
+            Method::LoginPassword => {
+                let key = self.unwrap(binding, machine, old)?;
+                self.seal(binding, machine, new, key.data.as_ref())
+            }
+            Method::GuestCredentialV1 => {
+                let credential = self.unwrap_credential(binding, machine, old)?;
+                self.seal(binding, machine, new, credential.as_ref())
+            }
+        }
+    }
+
+    fn open<const N: usize>(
+        &self,
+        method: Method,
+        binding: &[u8; 32],
+        machine: &[u8],
+        password: &[u8],
+    ) -> Result<Zeroizing<[u8; N]>, ProviderError> {
+        if self.method != method
+            || N != method.payload_len()
+            || self.wrapped.len() != N + 16
+            || self.label.len() > MAX_LABEL_BYTES
+        {
             return Err(invalid());
         }
         let key = self.key(machine, password)?;
@@ -246,17 +332,18 @@ impl LoginSlot {
             .verify_slice(&self.tag)
             .map_err(|_| ProviderError::AuthFailed)?;
         let mut buffer = Zeroizing::new([0u8; WRAPPED_BYTES]);
-        buffer.copy_from_slice(&self.wrapped);
+        let ciphertext = &mut buffer[..self.wrapped.len()];
+        ciphertext.copy_from_slice(&self.wrapped);
         let plaintext = Aes256CbcDec::new_from_slices(key.enc_key(), &self.iv)
             .map_err(storage_error)?
-            .decrypt_padded::<Pkcs7>(buffer.as_mut())
+            .decrypt_padded::<Pkcs7>(ciphertext)
             .map_err(|_| invalid())?;
-        let mut data = Zeroizing::new([0u8; 64]);
+        let mut data = Zeroizing::new([0u8; N]);
         if plaintext.len() != data.len() {
             return Err(invalid());
         }
         data.copy_from_slice(plaintext);
-        Ok(CacheKey { data })
+        Ok(data)
     }
 }
 
@@ -276,6 +363,36 @@ pub(crate) fn copy_key(key: &CacheKey) -> CacheKey {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guest_credential_slot_uses_random_public_identity_and_rotates() {
+        let binding = [1; 32];
+        let machine = [2; 32];
+        let credential = [3; 32];
+        let wrap = || {
+            LoginSlot::wrap_credential(
+                &binding,
+                &machine,
+                b"old",
+                &credential,
+                "slot".into(),
+                "pam".into(),
+            )
+            .unwrap()
+        };
+        let slot = wrap();
+        assert_ne!(slot.key_id, wrap().key_id);
+        assert!(slot.unwrap(&binding, &machine, b"old").is_err());
+        assert!(slot.unwrap_credential(&[4; 32], &machine, b"old").is_err());
+        let key_id = slot.key_id;
+        let slot = slot.rewrap(&binding, &machine, b"old", b"new").unwrap();
+        assert_eq!(slot.key_id, key_id);
+        assert!(slot.unwrap_credential(&binding, &machine, b"old").is_err());
+        assert_eq!(
+            *slot.unwrap_credential(&binding, &machine, b"new").unwrap(),
+            credential
+        );
+    }
 
     #[test]
     fn login_slot_save_preserves_unknown_records() {
