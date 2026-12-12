@@ -1440,34 +1440,39 @@ pub fn lock(_input: ()) -> FnResult<Json<LockResponse>> {
 
 /// Re-sync the vault with the Bitwarden server.
 #[cfg_attr(target_family = "wasm", plugin_fn)]
-pub fn sync(_input: ()) -> FnResult<Json<SimpleResponse>> {
+pub fn sync(_input: ()) -> FnResult<Json<SyncResponse>> {
     let mut guard = STATE.lock();
-
-    let Some(state) = guard.as_mut() else {
-        return Ok(Json(SimpleResponse {
-            ok: false,
-            error: Some("plugin not initialised".to_string()),
-            error_kind: Some(ErrorKind::Unavailable),
-            two_factor_methods: None,
-        }));
-    };
-
-    let Some(auth) = state.auth.as_mut() else {
-        return Ok(Json(SimpleResponse {
-            ok: false,
-            error: Some("vault is locked".to_string()),
-            error_kind: Some(ErrorKind::Locked),
-            two_factor_methods: None,
-        }));
-    };
-
-    match resync(auth, &state.config.urls, &state.config.device_id) {
-        Ok(()) => Ok(Json(simple_ok())),
-        Err(e) => {
-            extism_pdk::warn!("sync failed: {e}");
-            Ok(Json(simple_err(&e)))
+    let result = match guard.as_mut() {
+        Some(state) => match state.auth.as_mut() {
+            Some(auth) => resync(auth, &state.config.urls, &state.config.device_id),
+            None => Err(BitwardenError::Locked),
+        },
+        None => {
+            return Ok(Json(SyncResponse {
+                result: SimpleResponse {
+                    ok: false,
+                    error: Some("plugin not initialised".to_string()),
+                    error_kind: Some(ErrorKind::Unavailable),
+                    two_factor_methods: None,
+                },
+                refresh_rejected: false,
+            }));
         }
-    }
+    };
+    let response = match result {
+        Ok(()) => SyncResponse {
+            result: simple_ok(),
+            refresh_rejected: false,
+        },
+        Err(error) => {
+            extism_pdk::warn!("sync failed: {error}");
+            SyncResponse {
+                refresh_rejected: matches!(error, BitwardenError::RefreshRejected(_)),
+                result: simple_err(&error),
+            }
+        }
+    };
+    Ok(Json(response))
 }
 
 /// List all items in the vault.

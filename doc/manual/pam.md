@@ -70,6 +70,8 @@ auth optional pam_exec.so expose_authtok quiet /usr/lib/rosec/rosec-pam-unlock
 - **Only in a user-run screen locker:** Check the [daemon identity verifier](#daemon-identity). The optional PAM hook lets the screen unlock even when the vault stays locked.
 - **After replacing a provider token or moving machines:** Enroll again for that installation and account. To inspect or revoke a slot, use `rosec provider <id> password list` or `rosec provider <id> password remove <entry-id>`.
 
+For Bitwarden Password Manager, a rejected refresh token suspends automatic unlock. A fresh Bitwarden sign-in restores an existing enrollment when Rosec writes a new snapshot with the same encryption key. If Rosec offers to restore or set up login unlock, follow the Linux password prompt.
+
 ## Daemon identity
 
 The helper verifies the user and executable behind the daemon’s D-Bus connection before passing a password through a pipe. A root-started PAM login can verify a hardened daemon through a private worker. A user-run locker and interactive CLI unlock need the system-bus identity service to verify a hardened daemon.

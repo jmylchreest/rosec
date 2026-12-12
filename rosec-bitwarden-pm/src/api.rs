@@ -393,7 +393,7 @@ fn refresh_error(status: u16, body: &[u8]) -> BitwardenError {
             .is_ok_and(|error| error.error.as_deref() == Some("invalid_grant"));
     let message = format!("token refresh failed ({status})");
     if rejected {
-        BitwardenError::Auth(message)
+        BitwardenError::RefreshRejected(message)
     } else {
         BitwardenError::Api(message)
     }
@@ -818,6 +818,7 @@ mod tests {
     #[test]
     fn refresh_requires_confirmed_grant_rejection_to_fail_authentication() {
         let error = refresh_error(400, br#"{"error":"invalid_grant"}"#);
+        assert!(matches!(error, super::BitwardenError::RefreshRejected(_)));
         assert!(matches!(
             error.to_error_kind(),
             crate::protocol::ErrorKind::AuthFailed

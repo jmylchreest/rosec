@@ -822,7 +822,10 @@ fn bitwarden_sync_remote_logout_fences_restore_before_waiting_for_cache() {
             provider
                 .slot_owner()
                 .unwrap()
-                .finish_session_check(interrupted, true)
+                .finish_session_check(
+                    interrupted,
+                    crate::enrollment::SessionCheckOutcome::Confirmed,
+                )
                 .unwrap();
             let restarted = fixture_provider(&server, true);
             assert!(restarted.login_password_slot().unwrap().is_some());
@@ -865,7 +868,7 @@ fn bitwarden_sync_remote_logout_fences_restore_before_waiting_for_cache() {
 
 #[test]
 #[ignore = "requires the compiled Bitwarden PM WASM guest; run in provider CI"]
-fn bitwarden_sync_revoked_login_password_stays_blocked_when_slot_deletion_fails() {
+fn bitwarden_sync_rejected_refresh_blocks_enrollment_during_and_after_sync() {
     use crate::cache::{self, StoreKind};
     use rosec_core::LoginPasswordSlotAction;
 
@@ -930,22 +933,23 @@ fn bitwarden_sync_revoked_login_password_stays_blocked_when_slot_deletion_fails(
 
 #[test]
 #[ignore = "requires the compiled Bitwarden PM WASM guest; run in provider CI"]
-fn bitwarden_sync_login_password_recovers_session_and_clears_revoked_slot() {
+fn bitwarden_sync_rejected_refresh_restores_existing_enrollment_after_sign_in() {
     crate::cache::tests::with_tmp_home(|| {
         tokio::runtime::Runtime::new().unwrap().block_on(async {
             let (login, sync) = fixture();
-            let mut steps = initial_steps(login, &sync);
+            let mut steps = initial_steps(login.clone(), &sync);
             steps.push_back(sync_step(Reply::Json(401, json!({}))));
             steps.push_back(refresh_step(Reply::Json(
                 200,
                 json!({"access_token": "fresh"}),
             )));
-            steps.push_back(sync_step(Reply::Json(200, sync)));
+            steps.push_back(sync_step(Reply::Json(200, sync.clone())));
             steps.push_back(sync_step(Reply::Json(401, json!({}))));
             steps.push_back(refresh_step(Reply::Json(
                 400,
                 json!({"error": "invalid_grant"}),
             )));
+            steps.extend(initial_steps(login, &sync));
             let server = Server::new(steps);
 
             let provider = fixture_provider(&server, true);
@@ -960,6 +964,7 @@ fn bitwarden_sync_login_password_recovers_session_and_clears_revoked_slot() {
                 .enroll_login_password(grant, "linux-password".to_owned().into(), "PAM".into())
                 .await
                 .unwrap();
+            let original_slot = provider.login_password_slot().unwrap().unwrap();
             drop(provider);
 
             let provider = fixture_provider(&server, true);
@@ -977,7 +982,37 @@ fn bitwarden_sync_login_password_recovers_session_and_clears_revoked_slot() {
                 provider.sync().await,
                 Err(ProviderError::AuthFailed)
             ));
-            assert!(provider.login_password_slot().unwrap().is_none());
+            provider.lock().await.unwrap();
+            drop(provider);
+
+            let restarted = fixture_provider(&server, true);
+            assert_eq!(
+                restarted.login_password_slot().unwrap(),
+                Some(original_slot.clone())
+            );
+            assert!(matches!(
+                restarted
+                    .unlock_with_login_password("linux-password".to_owned().into())
+                    .await,
+                Err(ProviderError::LocalUnlockSuspended)
+            ));
+            restarted
+                .unlock(UnlockInput::Password(PASSWORD.to_owned().into()))
+                .await
+                .unwrap();
+            assert!(restarted.login_password_slot_active().unwrap());
+            assert_eq!(
+                restarted.login_password_slot().unwrap(),
+                Some(original_slot)
+            );
+            drop(restarted);
+
+            let restarted = fixture_provider(&server, true);
+            restarted
+                .unlock_with_login_password("linux-password".to_owned().into())
+                .await
+                .unwrap();
+            assert_accessible(&restarted).await;
         });
     });
 }
