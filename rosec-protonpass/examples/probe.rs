@@ -1090,7 +1090,10 @@ fn host_cache_probe(
                 .await
                 .unwrap_err();
             assert!(
-                matches!(error.kind(), rosec_core::ProviderError::Unavailable(_)),
+                matches!(
+                    error.kind(),
+                    rosec_core::ProviderError::LocalUnlockSuspended
+                ),
                 "{error}"
             );
             assert!(error.to_string().contains("Authenticate online"));
