@@ -80,6 +80,20 @@ fn identity(id: &str, kind: &str, options: &HashMap<String, Value>) -> Option<[u
                 .unwrap_or("https://pass-api.proton.me");
             Some(Sha256::digest(serde_json::to_vec(&(id, kind, endpoint)).ok()?).into())
         }
+        // A keepassxc-file slot is scoped to the database file and its
+        // optional key file: changing either source configuration must not
+        // unlock the other database with a stale wrapped component.
+        "keepassxc-file" => {
+            let option = |name: &str| options.get(name).and_then(Value::as_str);
+            let identity = serde_json::to_vec(&(
+                id,
+                kind,
+                option("path").unwrap_or(""),
+                option("key_file").unwrap_or(""),
+            ))
+            .ok()?;
+            Some(Sha256::digest(identity).into())
+        }
         _ => None,
     }
 }

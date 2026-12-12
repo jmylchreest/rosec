@@ -320,6 +320,7 @@ mod tests {
             let req = crate::protocol::UnlockRequest {
                 resume_session: None,
                 password: "master".into(),
+                password_component_b64: None,
                 registration_fields: None,
                 auth_fields: None,
                 auth_state_b64: load("a", &key, MAX_AGE_SECS).unwrap(),

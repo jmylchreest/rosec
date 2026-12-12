@@ -151,3 +151,109 @@ fn keepassxc_totp_roundtrip() {
         false
     );
 }
+
+/// A login-password slot unwraps the 32-byte KDBX password component; the
+/// guest must open the live database with it (and any key file separately)
+/// and keep re-decrypting on external saves with the cached component.
+#[test]
+#[ignore = "requires the compiled keepassxc-file WASM guest; run in the WASM CI job"]
+fn keepassxc_component_unlock_roundtrip() {
+    let wasm = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../rosec-keepassxc-file/target/wasm32-wasip1/release/rosec_keepassxc_file.wasm");
+    assert!(wasm.exists(), "build the keepassxc-file WASM guest first");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("totp.kdbx");
+    save(include_bytes!("../tests/fixtures/totp.kdbx"), &path, 100);
+
+    let allowed = [path.clone()];
+    let (bindings, _watch_events) =
+        crate::host_state::HostBindings::new(&rosec_core::config::TlsMode::Bundled, &allowed);
+    let mut functions = crate::host_file::bind_file_host_functions(&bindings);
+    functions.extend(crate::host_watch::bind_watch_host_functions(&bindings));
+    let mut plugin = Plugin::new(Manifest::new([Wasm::file(wasm)]), functions, true).unwrap();
+    assert_eq!(
+        call(
+            &mut plugin,
+            "init",
+            json!({
+                "provider_id": "test-kdbx", "provider_name": "Test", "options": {"path": path}
+            })
+        )["ok"],
+        true
+    );
+
+    // SHA-256(UTF-8("test-password")) as a base64 component, as the host sends
+    // after unwrapping a login-password slot.
+    let component = {
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::digest(b"test-password");
+        STANDARD.encode(digest)
+    };
+
+    // A wrong component must fail as an auth error, not unlock.
+    let wrong = STANDARD.encode([0u8; 32]);
+    let resp = call(
+        &mut plugin,
+        "unlock",
+        json!({"password": "", "password_component_b64": wrong}),
+    );
+    assert_eq!(resp["ok"], false);
+    assert_eq!(resp["error_kind"], "auth_failed");
+
+    // The correct component opens the live database without the password text.
+    assert_eq!(
+        call(
+            &mut plugin,
+            "unlock",
+            json!({"password": "", "password_component_b64": component})
+        )["ok"],
+        true
+    );
+    let found = call(
+        &mut plugin,
+        "search",
+        json!({"attributes": {"rosec:totp": "true"}}),
+    );
+    assert_eq!(found["items"].as_array().unwrap().len(), 3);
+
+    // A KeePassXC save (mtime change) must re-decrypt with the cached
+    // component, not require the plaintext password again.
+    let updated = "otpauth://totp/Test:alice?secret=JBSWY3DPEHPK3PXP&digits=6&period=60";
+    save(
+        include_bytes!("../tests/fixtures/totp-updated.kdbx"),
+        &path,
+        200,
+    );
+    plugin
+        .call::<_, Vec<u8>>(
+            "on_path_changed",
+            json!({"path": path, "kind": "modify"}).to_string(),
+        )
+        .unwrap();
+    let id = found["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["label"] == "TOTP true")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap();
+    let secret = call(&mut plugin, "get_secret_attr", json!({"id": id, "attr": "totp"}));
+    assert_eq!(
+        STANDARD
+            .decode(secret["value_b64"].as_str().unwrap())
+            .unwrap(),
+        updated.as_bytes()
+    );
+
+    // After lock, the component path still works on the next unlock (restart).
+    assert_eq!(call(&mut plugin, "lock", json!(null))["ok"], true);
+    assert_eq!(
+        call(
+            &mut plugin,
+            "unlock",
+            json!({"password": "", "password_component_b64": component})
+        )["ok"],
+        true
+    );
+}
