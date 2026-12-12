@@ -4,6 +4,12 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      backend:
+        description: Runner backend for the release
+        type: choice
+        options: [arc, hosted]
+        default: arc
   schedule:
     - cron: 17 4 * * *
 
@@ -12,6 +18,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_BUILD_JOBS: 1
   RUST_BACKTRACE: 1
 
 # Trusted pushes/schedules/dispatches use ephemeral homelab ARC runners.
@@ -22,7 +29,7 @@ jobs:
   # ---------------------------------------------------------------------------
   prepare:
     name: Prepare
-    runs-on: ${{ github.event_name != 'pull_request' && 'lab-ubuntu-24.04' || 'ubuntu-latest' }}
+    runs-on: ${{ github.event_name != 'pull_request' && inputs.backend != 'hosted' && 'lab-ubuntu-24.04' || 'ubuntu-latest' }}
     outputs:
       commit: ${{ steps.version.outputs.commit }}
       version: ${{ steps.version.outputs.version }}
@@ -132,7 +139,7 @@ jobs:
     if: needs.prepare.outputs.should_skip != 'true'
     uses: ./.github/workflows/audit.yml
     with:
-      backend: arc
+      backend: ${{ inputs.backend || 'arc' }}
   ci:
     name: CI gate
     needs:
@@ -144,11 +151,13 @@ jobs:
       contents: read
     uses: ./.github/workflows/ci.yml
     with:
+      backend: ${{ inputs.backend || 'arc' }}
       fuzz_policy: ${{ startsWith(github.ref, 'refs/tags/v') }}
-      reuse_main_ci_sha: ${{ startsWith(github.ref, 'refs/tags/v') && needs.prepare.outputs.commit || '' }}
+      reuse_main_ci_sha: ${{ inputs.backend != 'hosted' && startsWith(github.ref, 'refs/tags/v') && needs.prepare.outputs.commit || '' }}
   build:
     name: Build (${{ matrix.target }})
-    runs-on: ${{ matrix.cross && 'ubuntu-latest' || 'lab-ubuntu-24.04' }}
+    # Cross uses a local Docker daemon, which the ARC runner does not provide.
+    runs-on: ${{ (matrix.cross || inputs.backend == 'hosted') && 'ubuntu-latest' || 'lab-ubuntu-24.04' }}
     needs:
       - prepare
       - ci
@@ -213,7 +222,7 @@ jobs:
       - name: Build (cross)
         if: matrix.cross == true
         run: |
-          cross build --release --locked \
+          cross build --release --locked --jobs 1 \
             --bin rosecd --bin rosec --bin rosec-prompt --bin rosec-pam-unlock \
             --bin rosec-uhid \
             --target ${{ matrix.target }}
@@ -267,7 +276,7 @@ jobs:
   # ---------------------------------------------------------------------------
   build-wasm:
     name: Build WASM Providers
-    runs-on: ${{ github.event_name != 'pull_request' && 'lab-ubuntu-24.04' || 'ubuntu-latest' }}
+    runs-on: ${{ github.event_name != 'pull_request' && inputs.backend != 'hosted' && 'lab-ubuntu-24.04' || 'ubuntu-latest' }}
     needs:
       - prepare
       - ci
@@ -283,13 +292,12 @@ jobs:
         with:
           targets: wasm32-wasip1
 
-      - name: Cache Cargo registry for vendoring
+      - name: Cache provider dependencies and build outputs
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: wasm-providers
-          cache-targets: false
           workspaces: |
-            .
+            . -> target/release-wasm
             rosec-bitwarden-pm
             rosec-bitwarden-sm
             rosec-gnome-keyring
@@ -332,7 +340,7 @@ jobs:
           scratch=$(mktemp -d "$RUNNER_TEMP/rosec-rebuild.XXXXXXXX")
           trap 'rm -rf -- "$scratch"' EXIT
           tar -xzf "$dist/$base.tar.gz" -C "$scratch"
-          export CARGO_HOME="$scratch/cargo-home" CARGO_TARGET_DIR="$scratch/target"
+          export CARGO_HOME="$scratch/cargo-home" CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target/release-wasm"
           cd "$scratch/$base"
           mkdir -p "$dist/providers"
           cp SOURCE.txt "$dist/providers/"
@@ -372,7 +380,7 @@ jobs:
 
   sign-wasm:
     name: Sign WASM Providers
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.backend == 'hosted' && 'ubuntu-latest' || 'lab-ubuntu-24.04' }}
     needs:
       - prepare
       - build-wasm
@@ -452,7 +460,7 @@ jobs:
   # ---------------------------------------------------------------------------
   build-sbom:
     name: Generate SBOM
-    runs-on: ${{ github.event_name != 'pull_request' && 'lab-ubuntu-24.04' || 'ubuntu-latest' }}
+    runs-on: ${{ github.event_name != 'pull_request' && inputs.backend != 'hosted' && 'lab-ubuntu-24.04' || 'ubuntu-latest' }}
     needs:
       - prepare
       - ci
@@ -502,7 +510,7 @@ jobs:
     name: Snapshot Release
     permissions:
       contents: write
-    runs-on: ${{ github.event_name != 'pull_request' && 'lab-ubuntu-24.04' || 'ubuntu-latest' }}
+    runs-on: ${{ github.event_name != 'pull_request' && inputs.backend != 'hosted' && 'lab-ubuntu-24.04' || 'ubuntu-latest' }}
     needs:
       - prepare
       - build
@@ -563,7 +571,7 @@ jobs:
     name: Release
     permissions:
       contents: write
-    runs-on: ${{ github.event_name != 'pull_request' && 'lab-ubuntu-24.04' || 'ubuntu-latest' }}
+    runs-on: ${{ github.event_name != 'pull_request' && inputs.backend != 'hosted' && 'lab-ubuntu-24.04' || 'ubuntu-latest' }}
     needs:
       - prepare
       - build
@@ -606,6 +614,7 @@ jobs:
   #   - AUR_SSH_KEY secret: SSH private key with push access to the AUR package
   #   - The AUR package must already be registered
   # ---------------------------------------------------------------------------
+  # The AUR publishing action runs in Docker, which ARC does not provide.
   aur-publish:
     name: Publish to AUR
     runs-on: ubuntu-latest

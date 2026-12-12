@@ -2,6 +2,11 @@ name: Provider checks
 
 on:
   workflow_call:
+    inputs:
+      backend:
+        description: Runner backend
+        type: string
+        default: arc
 
 env:
   CARGO_TERM_COLOR: always
@@ -14,7 +19,7 @@ env:
 jobs:
   provider:
     name: ${{ matrix.provider }}
-    runs-on: ${{ github.event_name != 'pull_request' && 'lab-ubuntu-24.04' || 'ubuntu-24.04' }}
+    runs-on: ${{ github.event_name != 'pull_request' && inputs.backend != 'hosted' && 'lab-ubuntu-24.04' || 'ubuntu-24.04' }}
     strategy:
       fail-fast: false
       matrix:

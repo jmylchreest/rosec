@@ -7,6 +7,10 @@ on:
   pull_request:
   workflow_call:
     inputs:
+      backend:
+        description: Runner backend
+        type: string
+        default: arc
       fuzz_policy:
         description: Run the security fuzz targets before building a tagged release.
         type: boolean
@@ -28,7 +32,7 @@ jobs:
   main-ci:
     name: Reuse main CI for release commit
     if: inputs.reuse_main_ci_sha != ''
-    runs-on: ubuntu-24.04
+    runs-on: ${{ inputs.backend == 'hosted' && 'ubuntu-24.04' || 'lab-ubuntu-24.04' }}
     timeout-minutes: 180
     permissions:
       actions: read
@@ -88,7 +92,7 @@ jobs:
     needs: main-ci
     if: always() && !cancelled() && (needs.main-ci.result == 'skipped' || (needs.main-ci.result == 'success' && needs.main-ci.outputs.reused == 'false'))
     name: Test
-    runs-on: ${{ github.event_name != 'pull_request' && 'lab-ubuntu-24.04' || 'ubuntu-24.04' }}
+    runs-on: ${{ github.event_name != 'pull_request' && inputs.backend != 'hosted' && 'lab-ubuntu-24.04' || 'ubuntu-24.04' }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -125,7 +129,7 @@ jobs:
     needs: main-ci
     if: always() && !cancelled() && (needs.main-ci.result == 'skipped' || (needs.main-ci.result == 'success' && needs.main-ci.outputs.reused == 'false'))
     name: Clippy
-    runs-on: ${{ github.event_name != 'pull_request' && 'lab-ubuntu-24.04' || 'ubuntu-24.04' }}
+    runs-on: ${{ github.event_name != 'pull_request' && inputs.backend != 'hosted' && 'lab-ubuntu-24.04' || 'ubuntu-24.04' }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -150,7 +154,7 @@ jobs:
     needs: main-ci
     if: always() && !cancelled() && (needs.main-ci.result == 'skipped' || (needs.main-ci.result == 'success' && needs.main-ci.outputs.reused == 'false'))
     name: Format
-    runs-on: ${{ github.event_name != 'pull_request' && 'lab-ubuntu-24.04' || 'ubuntu-24.04' }}
+    runs-on: ${{ github.event_name != 'pull_request' && inputs.backend != 'hosted' && 'lab-ubuntu-24.04' || 'ubuntu-24.04' }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -166,6 +170,8 @@ jobs:
   providers:
     name: Provider checks
     uses: ./.github/workflows/provider-checks.yml
+    with:
+      backend: ${{ inputs.backend || 'arc' }}
 
     needs:
       - scope
@@ -174,7 +180,7 @@ jobs:
     needs: main-ci
     if: always() && !cancelled() && (needs.main-ci.result == 'skipped' || (needs.main-ci.result == 'success' && needs.main-ci.outputs.reused == 'false'))
     name: MSRV
-    runs-on: ${{ github.event_name != 'pull_request' && 'lab-ubuntu-24.04' || 'ubuntu-24.04' }}
+    runs-on: ${{ github.event_name != 'pull_request' && inputs.backend != 'hosted' && 'lab-ubuntu-24.04' || 'ubuntu-24.04' }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -215,7 +221,7 @@ jobs:
 
   docs:
     name: Colophon
-    runs-on: ${{ github.event_name != 'pull_request' && 'lab-ubuntu-24.04' || 'ubuntu-24.04' }}
+    runs-on: ${{ github.event_name != 'pull_request' && inputs.backend != 'hosted' && 'lab-ubuntu-24.04' || 'ubuntu-24.04' }}
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/build-manual
@@ -225,7 +231,7 @@ jobs:
   scope:
     needs: main-ci
     if: always() && !cancelled() && (needs.main-ci.result == 'skipped' || (needs.main-ci.result == 'success' && needs.main-ci.outputs.reused == 'false'))
-    runs-on: ${{ github.event_name != 'pull_request' && 'lab-ubuntu-24.04' || 'ubuntu-24.04' }}
+    runs-on: ${{ github.event_name != 'pull_request' && inputs.backend != 'hosted' && 'lab-ubuntu-24.04' || 'ubuntu-24.04' }}
     outputs:
       providers: ${{ steps.scope.outputs.providers }}
       docs: ${{ steps.scope.outputs.docs }}
@@ -259,10 +265,12 @@ jobs:
   fuzz:
     if: inputs.fuzz_policy == true
     uses: ./.github/workflows/security-fuzz.yml
+    with:
+      backend: ${{ inputs.backend || 'arc' }}
 
   complete:
     name: CI complete
-    runs-on: ${{ github.event_name != 'pull_request' && 'lab-ubuntu-24.04' || 'ubuntu-24.04' }}
+    runs-on: ${{ github.event_name != 'pull_request' && inputs.backend != 'hosted' && 'lab-ubuntu-24.04' || 'ubuntu-24.04' }}
     needs:
       - main-ci
       - scope
