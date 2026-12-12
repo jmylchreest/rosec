@@ -7,6 +7,7 @@ use crate::protocol::ErrorKind;
 pub enum BitwardenError {
     Api(String),
     Auth(String),
+    RefreshRejected(String),
     TwoFactorRequired {
         providers: Vec<u8>,
         email_hint: Option<String>,
@@ -24,7 +25,9 @@ impl std::fmt::Display for BitwardenError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Api(msg) => write!(f, "API error: {msg}"),
-            Self::Auth(msg) => write!(f, "authentication failed: {msg}"),
+            Self::Auth(msg) | Self::RefreshRejected(msg) => {
+                write!(f, "authentication failed: {msg}")
+            }
             Self::TwoFactorRequired { .. } => write!(f, "two-factor authentication required"),
             Self::DeviceVerificationRequired => {
                 write!(
@@ -55,7 +58,9 @@ impl BitwardenError {
             Self::NotFound(_) => ErrorKind::NotFound,
             Self::TwoFactorRequired { .. } => ErrorKind::TwoFactorRequired,
             Self::DeviceVerificationRequired => ErrorKind::RegistrationRequired,
-            Self::Auth(_) | Self::Crypto(_) | Self::CipherParse(_) => ErrorKind::AuthFailed,
+            Self::Auth(_) | Self::RefreshRejected(_) | Self::Crypto(_) | Self::CipherParse(_) => {
+                ErrorKind::AuthFailed
+            }
             Self::Http(_) => ErrorKind::Unavailable,
             Self::Api(_) => ErrorKind::Other,
         }

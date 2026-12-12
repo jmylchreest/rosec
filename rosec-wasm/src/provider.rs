@@ -20,13 +20,13 @@ use rosec_core::{
     SshKeyMeta, SshPrivateKeyMaterial, UnlockInput,
 };
 
-use crate::enrollment::SnapshotRevision;
+use crate::enrollment::{SessionCheckOutcome, SnapshotRevision};
 use crate::protocol::{
     AuthFieldsResponse, CapabilitiesResponse, ErrorKind, Fido2CredentialListResponse,
     Fido2KeyRequest, Fido2KeyResponse, InitRequest, InitResponse, ItemAttributesResponse,
     ItemIdRequest, ItemListResponse, RegistrationInfoResponse, SearchRequest, SecretAttrRequest,
     SecretAttrResponse, SimpleResponse, SshKeyListResponse, SshPrivateKeyRequest,
-    SshPrivateKeyResponse, StatusResponse, UnlockRequest, WasmAttributeDescriptor,
+    SshPrivateKeyResponse, StatusResponse, SyncResponse, UnlockRequest, WasmAttributeDescriptor,
     WasmFido2CredentialMeta, WasmSshKeyMeta,
 };
 
@@ -1266,12 +1266,10 @@ impl WasmProvider {
 
     /// The caller holds the account sync guard. Only a check of the current
     /// credential can revoke enrollment; cancellation after dispatch stays fenced.
-    async fn check_remote_session(
+    async fn check_remote_session<T: Into<SyncResponse>>(
         &self,
         revision: Option<&mut u64>,
-        dispatch: impl std::future::Future<
-            Output = Result<Result<SimpleResponse, ProviderError>, ProviderError>,
-        >,
+        dispatch: impl std::future::Future<Output = Result<Result<T, ProviderError>, ProviderError>>,
     ) -> Result<SimpleResponse, ProviderError> {
         let check = self
             .enrollment
@@ -1283,22 +1281,37 @@ impl WasmProvider {
             })
             .transpose()?;
         let result = match dispatch.await {
-            Ok(Ok(response)) => Ok(response),
+            Ok(Ok(response)) => Ok(response.into()),
             Err(error) | Ok(Err(error @ ProviderError::NotSupported)) => Err(error),
             Ok(Err(uncertain)) => return Err(uncertain),
         };
-        if (self.enrollment.is_some() || self.degraded_enrollment.is_some())
-            && result
-                .as_ref()
-                .is_ok_and(|r| !r.ok && matches!(r.error_kind, Some(ErrorKind::AuthFailed)))
-        {
-            if let Some(revision) = self.suspend_login_slot()? {
-                self.clean_revoked_slot(revision);
+        let rejected = result.as_ref().is_ok_and(|r| {
+            !r.result.ok && matches!(r.result.error_kind, Some(ErrorKind::AuthFailed))
+        });
+        match check {
+            Some((owner, check))
+                if rejected
+                    && self.config.kind == "bitwarden-pm"
+                    && result.as_ref().is_ok_and(|r| r.refresh_rejected) =>
+            {
+                owner.finish_session_check(check, SessionCheckOutcome::RefreshRejected)?;
             }
-        } else if let Some((owner, check)) = check {
-            owner.finish_session_check(check, result.as_ref().is_ok_and(|r| r.ok))?;
+            _ if rejected && (self.enrollment.is_some() || self.degraded_enrollment.is_some()) => {
+                if let Some(revision) = self.suspend_login_slot()? {
+                    self.clean_revoked_slot(revision);
+                }
+            }
+            Some((owner, check)) => {
+                let outcome = if result.as_ref().is_ok_and(|r| r.result.ok) {
+                    SessionCheckOutcome::Confirmed
+                } else {
+                    SessionCheckOutcome::Unconfirmed
+                };
+                owner.finish_session_check(check, outcome)?;
+            }
+            None => {}
         }
-        result
+        result.map(|response| response.result)
     }
 
     fn guest_unlock_password(&self, password: &str) -> String {
@@ -1425,6 +1438,12 @@ impl WasmProvider {
         generation: u64,
         slot_action: Option<LoginPasswordSlotAction>,
     ) -> Result<SystemTime, ProviderError> {
+        let refresh_rejected = self
+            .enrollment
+            .as_ref()
+            .map(|owner| owner.refresh_rejected())
+            .transpose()?
+            .unwrap_or(false);
         let (auth_cache, auth_state_b64) = self.prepare_auth_cache(password, generation).await?;
         let (registration_fields, auth_fields) = match input {
             UnlockInput::Password(_) => (None, None),
@@ -1444,7 +1463,11 @@ impl WasmProvider {
         };
         let mut response = self
             .worker
-            .dispatch_unlock(generation, request, slot_action.is_none())
+            .dispatch_unlock(
+                generation,
+                request,
+                slot_action.is_none() && !refresh_rejected,
+            )
             .await??;
         if !response.ok
             && !has_registration
@@ -2075,7 +2098,7 @@ impl Provider for WasmProvider {
                         &serde_json::json!({"retain_until_epoch_secs": deadline}),
                     );
                 }
-                call_guest_json_no_input::<SimpleResponse>(plugin, "sync")
+                call_guest_json_no_input::<SyncResponse>(plugin, "sync")
             });
         let resp = self
             .check_remote_session(revision.as_mut(), dispatch)

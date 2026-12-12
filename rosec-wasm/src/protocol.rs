@@ -124,7 +124,25 @@ impl fmt::Debug for UnlockRequest {
     }
 }
 
-/// Returned by `unlock`, `lock`, `sync`.
+/// Sync can report a rejected refresh credential alongside its authentication error.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SyncResponse {
+    #[serde(flatten)]
+    pub result: SimpleResponse,
+    #[serde(default)]
+    pub refresh_rejected: bool,
+}
+
+impl From<SimpleResponse> for SyncResponse {
+    fn from(result: SimpleResponse) -> Self {
+        Self {
+            result,
+            refresh_rejected: false,
+        }
+    }
+}
+
+/// Returned by `unlock` and `lock`.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct SimpleResponse {
     pub ok: bool,
