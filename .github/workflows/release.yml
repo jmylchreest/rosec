@@ -222,7 +222,7 @@ jobs:
       - name: Build (cross)
         if: matrix.cross == true
         run: |
-          cross build --release --locked \
+          cross build --release --locked --jobs 1 \
             --bin rosecd --bin rosec --bin rosec-prompt --bin rosec-pam-unlock \
             --bin rosec-uhid \
             --target ${{ matrix.target }}
@@ -614,9 +614,10 @@ jobs:
   #   - AUR_SSH_KEY secret: SSH private key with push access to the AUR package
   #   - The AUR package must already be registered
   # ---------------------------------------------------------------------------
+  # The AUR publishing action runs in Docker, which ARC does not provide.
   aur-publish:
     name: Publish to AUR
-    runs-on: ${{ inputs.backend == 'hosted' && 'ubuntu-latest' || 'lab-ubuntu-24.04' }}
+    runs-on: ubuntu-latest
     needs:
       - prepare
       - release
@@ -660,7 +661,7 @@ jobs:
   # ---------------------------------------------------------------------------
   aur-publish-uhid:
     name: Publish rosec-uhid-bin to AUR
-    runs-on: ${{ inputs.backend == 'hosted' && 'ubuntu-latest' || 'lab-ubuntu-24.04' }}
+    runs-on: ubuntu-latest
     needs:
       - prepare
       - release
@@ -703,7 +704,7 @@ jobs:
   # ---------------------------------------------------------------------------
   aur-publish-providers:
     name: Publish provider -bin to AUR
-    runs-on: ${{ inputs.backend == 'hosted' && 'ubuntu-latest' || 'lab-ubuntu-24.04' }}
+    runs-on: ubuntu-latest
     needs:
       - prepare
       - release
@@ -773,7 +774,7 @@ jobs:
   # ---------------------------------------------------------------------------
   aur-publish-uhid-git:
     name: Publish rosec-uhid-git to AUR
-    runs-on: ${{ inputs.backend == 'hosted' && 'ubuntu-latest' || 'lab-ubuntu-24.04' }}
+    runs-on: ubuntu-latest
     needs:
       - prepare
       - release
