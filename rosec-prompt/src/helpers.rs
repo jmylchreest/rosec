@@ -63,11 +63,26 @@ impl<'a> TextMeasurer<'a> {
         self.measure(text, self.base_size - 1.0, cosmic_text::Weight::NORMAL)
     }
 
+    /// Long action labels wrap inside their button's narrower content area.
+    pub(crate) fn action_label(&mut self, text: &str, width: f32) -> f32 {
+        self.measure_at(text, self.base_size, cosmic_text::Weight::NORMAL, width)
+    }
+
     fn measure(&mut self, text: &str, font_size: f32, weight: cosmic_text::Weight) -> f32 {
+        self.measure_at(text, font_size, weight, self.content_w)
+    }
+
+    fn measure_at(
+        &mut self,
+        text: &str,
+        font_size: f32,
+        weight: cosmic_text::Weight,
+        width: f32,
+    ) -> f32 {
         let lh = line_height(font_size);
         let metrics = cosmic_text::Metrics::new(font_size, lh);
         let mut buffer = cosmic_text::Buffer::new(&mut self.font_system, metrics);
-        buffer.set_size(Some(self.content_w), None);
+        buffer.set_size(Some(width), None);
         let mut attrs = cosmic_text::Attrs::new();
         attrs.family = self.family;
         attrs.weight = weight;

@@ -36,7 +36,7 @@ def exchange(request, steps, expected):
                 status = child.wait(timeout=5)
                 reply = child.stdout.read()
                 if expected is None:
-                    assert status != 0 and not reply
+                    assert status == 1 and not reply
                 else:
                     assert status == 0 and json.loads(reply) == expected, (status, reply)
                 assert termios.tcgetattr(slave) == original
@@ -55,3 +55,8 @@ exchange({"select": {"options": [{"id": "one", "primary": "Alice"}]}},
 exchange({"fields": [{"id": "name", "kind": "text"}, {"id": "key", "kind": "password"}]},
          [(b"name:", b"Alice", False), (b"key:", b"fixture", True)],
          {"name": "Alice", "key": "fixture"})
+
+exchange({"notice_mode": True, "title": "Vault unlocked"}, [], {})
+exchange({"allow_skip": True, "cancel_label": "Skip Bitwarden",
+          "fields": [{"id": "key", "kind": "password"}]},
+         [(b"key:", b"", True)], None)

@@ -178,6 +178,45 @@ async fn gui_protocol_retry_mfa_and_cancellation() {
     assert_eq!(values["token"].as_str(), "012345");
     assert_eq!(values["method"].as_str(), "0");
     assert_eq!(fixture.request()["fields"][0]["kind"], "totp");
+    // Guided sign-in and completion share the same prompt lifetime and
+    // response transport, including caller-chosen actions.
+    let request = |actions| {
+        let state = Arc::clone(&state);
+        let path = path.clone();
+        tokio::task::spawn_blocking(move || {
+            state.spawn_guided_prompt(
+                &path,
+                "Bitwarden",
+                "Refresh your offline vault",
+                &[],
+                None,
+                actions,
+            )
+        })
+    };
+    config.prompt.backend = fixture.script("{}", false);
+    state.update_live_config(config.clone());
+    request(crate::state::PromptActions::notice())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(fixture.request()["notice_mode"], true);
+    assert_eq!(fixture.request()["confirm_label"], "Done");
+    let script = fixture.0.join("prompt");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\ncat > '{}'\nexit 1\n",
+            fixture.0.join("request").display()
+        ),
+    )
+    .unwrap();
+    let actions = crate::state::PromptActions::fields("Sign in", "Skip Bitwarden");
+    assert!(request(actions).await.unwrap().unwrap().is_none());
+    assert_eq!(fixture.request()["cancel_label"], "Skip Bitwarden");
+    std::fs::write(&script, "#!/bin/sh\ncat >/dev/null\nexit 2\n").unwrap();
+    assert!(request(actions).await.unwrap().is_err());
     // Dismissing while the child is reading credentials wakes the blocked
     // bridge; the parent reaps the child and reports cancellation.
     std::fs::remove_file(fixture.0.join("request")).unwrap();

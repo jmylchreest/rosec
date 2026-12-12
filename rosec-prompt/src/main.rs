@@ -60,7 +60,15 @@ use zeroize::Zeroizing;
 
 use crate::request::PromptRequest;
 
-fn main() -> Result<()> {
+fn main() {
+    if let Err(error) = run() {
+        // Exit 1 is the prompt protocol's explicit user dismissal.
+        eprintln!("rosec-prompt: {error:#}");
+        std::process::exit(2);
+    }
+}
+
+fn run() -> Result<()> {
     // Detect the screenshot-helper subprocess BEFORE harden(): xdg-desktop-portal
     // needs to read /proc/<our-pid>/root for sandbox identification, and
     // PR_SET_DUMPABLE=0 re-owns that to root. The helper applies its own staged

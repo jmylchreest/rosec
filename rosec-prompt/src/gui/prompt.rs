@@ -44,6 +44,7 @@ pub(super) struct GuiApp {
     hint: String,
     info: String,
     wait_for_touch: bool,
+    notice_mode: bool,
     confirm_label: String,
     cancel_label: String,
     fields: Vec<FieldState>,
@@ -125,11 +126,17 @@ fn derive_window_height(request: &PromptRequest, fields: &[FieldSpec]) -> f32 {
     let font_size = request.theme.font_size;
 
     let input_h = line_height(font_size) + 16.0;
-    let btn_h = line_height(font_size) + 16.0;
     let content_w = content_width(420.0);
 
     let mut m = TextMeasurer::new(&request.theme, content_w);
 
+    let btn_h = if request.wait_for_touch || request.notice_mode {
+        line_height(font_size)
+    } else {
+        let label_width = (content_w - 10.0) / 2.0 - 16.0;
+        m.action_label(&request.confirm_label, label_width)
+            .max(m.action_label(&request.cancel_label, label_width))
+    } + 16.0;
     let title_h = m.title(&request.title);
     // Strip `**` markers before measuring; italic markers are word-bound and
     // narrow enough that the width difference is negligible for sizing.
@@ -215,6 +222,7 @@ impl GuiApp {
             hint,
             info: req.info,
             wait_for_touch: req.wait_for_touch,
+            notice_mode: req.notice_mode,
             confirm_label: if req.confirm_label.is_empty() {
                 "OK".to_string()
             } else {
@@ -591,6 +599,8 @@ fn view(state: &GuiApp) -> iced::Element<'_, Message> {
 
     let buttons = if state.wait_for_touch {
         row![cancel]
+    } else if state.notice_mode {
+        row![confirm]
     } else {
         row![confirm, cancel]
     };
@@ -657,6 +667,13 @@ mod tests {
         let request: PromptRequest = serde_json::from_str(json).unwrap();
         let fields = request.effective_fields();
         GuiApp::from_request(request, fields)
+    }
+
+    #[test]
+    fn notice_does_not_prompt_for_a_password() {
+        let state = app(r#"{"notice_mode":true,"confirm_label":"Done"}"#);
+        assert!(state.fields.is_empty());
+        assert_eq!(state.confirm_label, "Done");
     }
 
     #[test]

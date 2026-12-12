@@ -49,8 +49,11 @@ class Bitwarden(BaseHTTPRequestHandler):
             if (fields.get(b"grant_type") == [b"password"]
                     and fields.get(b"username") == [email]
                     and fields.get(b"password") == [password_hash]):
+                self.server.password_grants += 1
                 self.reply(fixture["login"])
             else:
+                if fields.get(b"grant_type") == [b"password"]:
+                    self.server.rejected_password_grants += 1
                 self.send_error(401)
         else:
             self.send_error(404)
@@ -85,19 +88,32 @@ def run_interactive(args, prompts):
         os.close(terminal)
 
 
+guided = sys.argv[1:] in (["guided-skip"], ["guided-restore"])
 if sys.argv[1:] == ["native-unlock"]:
-    run_interactive(["unlock"], [(b"Unlock password", b"rotated-password")])
-elif sys.argv[1:]:
+    run_interactive(["unlock"], [(b"Local vault password", b"rotated-password")])
+elif sys.argv[1:] and not guided:
     # The fake upstream is offline and the enrolled password differs from the
     # Bitwarden master password. Only a local key can unlock this fixture.
-    run_interactive(sys.argv[1:], [(b"Unlock password", b"fixture-login")])
+    run_interactive(sys.argv[1:], [(b"Linux login password", b"fixture-login")])
 else:
     with HTTPServer(("127.0.0.1", 18743), Bitwarden) as server:
+        server.password_grants = 0
+        server.rejected_password_grants = 0
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
-            run_interactive(
-                ["provider", "cached", "password", "add", "--login-password"],
-                [(b"Master Password", master_password), (b"Linux login password", b"fixture-login")],
-            )
+            if guided:
+                run_interactive(
+                    ["unlock"],
+                    [(b"Linux login password", b"fixture-login"),
+                     (b"Master Password", master_password),
+                     (b"Linux login password", b"" if sys.argv[1] == "guided-skip" else b"fixture-login")],
+                )
+                if (server.password_grants, server.rejected_password_grants) != (1, 0):
+                    raise RuntimeError("Expected one provider sign-in using the scoped credential")
+            else:
+                run_interactive(
+                    ["provider", "cached", "password", "add", "--login-password"],
+                    [(b"Master Password", master_password), (b"Linux login password", b"fixture-login")],
+                )
         finally:
             server.shutdown()

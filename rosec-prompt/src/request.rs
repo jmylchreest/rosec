@@ -93,6 +93,12 @@ pub(crate) struct PromptRequest {
     /// Exit code 0 = confirmed, 1 = cancelled.  Stdout is `{}`.
     #[serde(default)]
     pub(crate) confirm_mode: bool,
+    /// Let a terminal user invoke the cancel action by leaving the first field blank.
+    #[serde(default)]
+    pub(crate) allow_skip: bool,
+    /// Display a single acknowledgement button after an operation completes.
+    #[serde(default)]
+    pub(crate) notice_mode: bool,
     /// Show a cancellable status window while the caller waits for hardware.
     #[serde(default)]
     pub(crate) wait_for_touch: bool,
@@ -122,7 +128,7 @@ impl PromptRequest {
     /// In `confirm_mode`, fields are always empty — the dialog is purely
     /// confirm / cancel with no input collection.
     pub(crate) fn effective_fields(&self) -> Vec<FieldSpec> {
-        if self.confirm_mode || self.wait_for_touch {
+        if self.confirm_mode || self.wait_for_touch || self.notice_mode {
             Vec::new()
         } else if self.fields.is_empty() {
             vec![FieldSpec {
