@@ -15,9 +15,9 @@ use zeroize::{Zeroize, Zeroizing};
 
 use rosec_core::{
     AttributeDescriptor, Attributes, AuthField, AuthFieldKind, Capability, Fido2CredentialMeta,
-    Fido2KeyMaterial, ItemAttributes, ItemMeta, LoginPasswordSlotAction, Provider,
-    ProviderCallbacks, ProviderError, ProviderStatus, RegistrationInfo, SecretBytes, SshKeyMeta,
-    SshPrivateKeyMaterial, UnlockInput,
+    Fido2KeyMaterial, ItemAttributes, ItemMeta, LoginPasswordRecovery, LoginPasswordSlotAction,
+    Provider, ProviderCallbacks, ProviderError, ProviderStatus, RegistrationInfo, SecretBytes,
+    SshKeyMeta, SshPrivateKeyMaterial, UnlockInput,
 };
 
 use crate::enrollment::SnapshotRevision;
@@ -1656,6 +1656,25 @@ impl Provider for WasmProvider {
             return Err(ProviderError::Locked);
         }
         Ok(self.read_login_slot()?.map(|slot| (slot.id, slot.label)))
+    }
+
+    fn sign_in_context(&self) -> Option<String> {
+        crate::login_slot_policy::sign_in_context(&self.config.kind, &self.config.options)
+    }
+
+    fn login_password_recovery(&self) -> Result<LoginPasswordRecovery, ProviderError> {
+        if let Some((_, label)) = self.login_password_slot()? {
+            return Ok(LoginPasswordRecovery::Enrolled(label));
+        }
+        self.slot_owner()?.recovery_without_wrapper()
+    }
+
+    fn login_password_slot_active(&self) -> Result<bool, ProviderError> {
+        match self.load_active_login_slot() {
+            Ok(_) => Ok(true),
+            Err(ProviderError::NotFound | ProviderError::LocalUnlockSuspended) => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
     fn primary_unlock_is_local(&self) -> bool {

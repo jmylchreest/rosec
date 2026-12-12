@@ -722,6 +722,9 @@ pub enum ProviderError {
     /// An authenticated snapshot exceeded the configured maximum age.
     #[error("provider unavailable: offline cache expired ({age_days} days old, max {max_days})")]
     OfflineCacheExpired { age_days: u64, max_days: u64 },
+    /// A previous local authorization was fenced and requires fresh online authentication.
+    #[error("Local unlock is suspended. Authenticate online to restore local unlock.")]
+    LocalUnlockSuspended,
     /// An item with the same attributes already exists (for create with replace=false).
     #[error("item already exists")]
     AlreadyExists,
@@ -820,6 +823,7 @@ impl ProviderError {
             Self::NotSupported => "not supported",
             Self::Unavailable(_) => "provider unavailable",
             Self::OfflineCacheExpired { .. } => "offline cache expired",
+            Self::LocalUnlockSuspended => "local unlock suspended",
             Self::AlreadyExists => "item already exists",
             Self::InvalidInput(_) => "invalid input",
             Self::RegistrationRequired => "registration required",
@@ -1452,6 +1456,24 @@ pub trait Provider: Send + Sync {
         Err(ProviderError::NotSupported)
     }
 
+    /// Account and server information for interactive sign-in. Do not persist it in operation logs.
+    fn sign_in_context(&self) -> Option<String> {
+        None
+    }
+
+    /// How to present login-password recovery after primary authentication.
+    fn login_password_recovery(&self) -> Result<LoginPasswordRecovery, ProviderError> {
+        Ok(match self.login_password_slot()? {
+            Some((_, label)) => LoginPasswordRecovery::Enrolled(label),
+            None => LoginPasswordRecovery::None,
+        })
+    }
+
+    /// Whether the stored password enrollment still authorizes access after online sign-in.
+    fn login_password_slot_active(&self) -> Result<bool, ProviderError> {
+        Err(ProviderError::NotSupported)
+    }
+
     /// Whether the host enforces a local-only primary password unlock.
     fn primary_unlock_is_local(&self) -> bool {
         false
@@ -1604,6 +1626,15 @@ pub trait LogoutEnrollment: Send + Sync {
 pub enum LoginPasswordSlotAction {
     Enroll,
     Remove,
+}
+
+/// Advisory inventory used to offer recovery. It conveys no local access or enrollment grant.
+#[derive(Debug, PartialEq, Eq)]
+pub enum LoginPasswordRecovery {
+    None,
+    Enrolled(String),
+    /// A suspended snapshot can predate the record of whether it had a password slot.
+    UnknownSuspended,
 }
 
 /// Password management route, enrolled login slots, and snapshot presence.

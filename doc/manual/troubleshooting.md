@@ -163,18 +163,20 @@ remembered authentication, and current account-scoped snapshots intact.
 
 ## A provider stays locked after `rosec unlock`
 
-The command prompts once for an unlock password. Native vaults try their
-wrapping keys. Enrolled providers try their login-password slot and check
-the integrity and age of the snapshot. File providers such as GNOME Keyring
-and KeePassXC can use their own password locally when the host's effective
-policy grants no network access.
+Run `rosec unlock` in a terminal or `rosec unlock --gui` for dialogs.
+Rosec first tries eligible local methods. An enrolled provider can use your
+Linux login password to open its cached vault. Native and local file providers
+can use their local vault keys.
 
-If a provider has no local enrollment, the password does not match, or the
-snapshot has expired, the default command tries the same input through that
-provider's normal authentication flow. The provider may then request
-registration or a second factor. A suspended enrollment, unreadable storage,
-or damaged snapshot produces a per-provider failure. Use
-`rosec provider <id> unlock` to enter that provider's own credential directly.
+If a provider needs online authentication, Rosec identifies the provider and
+asks for its own credentials. For Bitwarden, enter your Bitwarden master
+password at that prompt and complete any registration or two-step challenge.
+You can skip a provider and continue with the others.
+
+A successful online sign-in refreshes the offline vault when caching is
+enabled. If an existing login-password enrollment needs repair, Rosec offers
+to restore it. Verify your Linux login password to enable local unlock again,
+or keep the provider unlocked for this session and decide later.
 
 Use `rosec unlock --local-only` to skip all online authentication attempts.
 Each successful result identifies the local key, file-provider password, or

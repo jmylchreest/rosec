@@ -109,6 +109,9 @@ pub(crate) fn run(request: PromptRequest) -> Result<()> {
     }
     writeln!(tty)?;
 
+    if request.notice_mode {
+        emit_empty_and_exit();
+    }
     if fields.is_empty() {
         let confirm_label = if request.confirm_label.is_empty() {
             "OK"
@@ -134,7 +137,14 @@ pub(crate) fn run(request: PromptRequest) -> Result<()> {
 
     let mut values: HashMap<String, Zeroizing<String>> = HashMap::new();
 
-    for field in &fields {
+    if request.allow_skip {
+        writeln!(
+            tty,
+            "Leave the first field empty to choose “{}”.",
+            request.cancel_label
+        )?;
+    }
+    for (index, field) in fields.iter().enumerate() {
         let label = if field.label.is_empty() {
             field.id.as_str()
         } else {
@@ -154,6 +164,9 @@ pub(crate) fn run(request: PromptRequest) -> Result<()> {
                 Zeroizing::new(buf.trim_end_matches(['\n', '\r']).to_string())
             }
         };
+        if request.allow_skip && index == 0 && value.is_empty() {
+            std::process::exit(1);
+        }
         values.insert(field.id.clone(), value);
     }
 

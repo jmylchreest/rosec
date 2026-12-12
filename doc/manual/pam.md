@@ -66,7 +66,7 @@ auth optional pam_exec.so expose_authtok quiet /usr/lib/rosec/rosec-pam-unlock
 
 ## If the vault stays locked
 
-- **After boot or a password change:** Unlock the provider online, then repeat enrollment if the cached snapshot expired or the stored password no longer works.
+- **After boot or a password change:** Run `rosec unlock` or `rosec unlock --gui`. Follow the provider sign-in prompt to refresh an expired snapshot. If Rosec offers to restore login-password unlock, verify your Linux login password to use it again at login.
 - **Only in a user-run screen locker:** Check the [daemon identity verifier](#daemon-identity). The optional PAM hook lets the screen unlock even when the vault stays locked.
 - **After replacing a provider token or moving machines:** Enroll again for that installation and account. To inspect or revoke a slot, use `rosec provider <id> password list` or `rosec provider <id> password remove <entry-id>`.
 

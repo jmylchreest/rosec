@@ -109,6 +109,24 @@ const QUARANTINE_THRESHOLD: u32 = 3;
 /// Cap for the exponential backoff window (10 minutes).
 const QUARANTINE_MAX_SECS: u64 = 600;
 
+/// Buttons for a credential dialog or its final, informational screen.
+#[derive(Clone, Copy)]
+pub(crate) enum PromptActions<'a> {
+    Standard,
+    Fields { confirm: &'a str, cancel: &'a str },
+    Notice,
+}
+
+impl<'a> PromptActions<'a> {
+    pub(crate) fn fields(confirm: &'a str, cancel: &'a str) -> Self {
+        Self::Fields { confirm, cancel }
+    }
+
+    pub(crate) fn notice() -> Self {
+        Self::Notice
+    }
+}
+
 pub struct ServiceState {
     /// Registered providers, ordering, and per-provider config (return-attr
     /// patterns and optional collection label).  See [`ProviderRegistry`].
@@ -1334,6 +1352,28 @@ impl ServiceState {
         fields_json: &[serde_json::Value],
         caller: Option<CallerInfo>,
     ) -> Result<HashMap<String, Zeroizing<String>>, FdoError> {
+        self.spawn_guided_prompt(
+            prompt_path,
+            title,
+            message,
+            fields_json,
+            caller,
+            PromptActions::Standard,
+        )?
+        .ok_or_else(|| FdoError::Failed("prompt cancelled".into()))
+    }
+
+    /// A dismissed dialog is a choice for the caller. Subprocess and transport
+    /// failures stay errors so a broken prompt cannot silently skip a provider.
+    pub(crate) fn spawn_guided_prompt(
+        self: &Arc<Self>,
+        prompt_path: &str,
+        title: &str,
+        message: &str,
+        fields_json: &[serde_json::Value],
+        caller: Option<CallerInfo>,
+        actions: PromptActions<'_>,
+    ) -> Result<Option<HashMap<String, Zeroizing<String>>>, FdoError> {
         use std::io::BufRead as _;
 
         tracing::debug!(%prompt_path, %title, "spawn_prompt_fields called");
@@ -1350,11 +1390,12 @@ impl ServiceState {
                  cannot prompt interactively"
             );
             return Err(FdoError::Failed(
-                "headless: no display, no TTY — cannot prompt for 2FA".to_string(),
+                "headless: no display, no TTY — cannot open interactive prompt".to_string(),
             ));
         };
 
-        let json = build_prompt_fields_json(title, message, fields_json, &prompt_cfg, caller);
+        let json =
+            build_prompt_fields_json(title, message, fields_json, &prompt_cfg, caller, actions);
 
         let mut cmd = target
             .command(&program, builtin_prompt, &self.live_config().sandbox)
@@ -1412,8 +1453,11 @@ impl ServiceState {
         self.prompts.clear_pid(&prompt_path_owned, pid);
         let status = status.map_err(|e| FdoError::Failed(format!("rosec-prompt wait: {e}")))?;
 
+        if status.code() == Some(1) {
+            return Ok(None);
+        }
         if !status.success() {
-            return Err(FdoError::Failed("prompt cancelled".to_string()));
+            return Err(FdoError::Failed(format!("prompt exited with {status}")));
         }
 
         let result: HashMap<String, Zeroizing<String>> = if let Some(readers) = response_readers {
@@ -1433,7 +1477,7 @@ impl ServiceState {
             .map_err(|e| FdoError::Failed(format!("rosec-prompt JSON parse: {e}")))?
         };
 
-        Ok(result)
+        Ok(Some(result))
     }
 
     /// Built-in TTY prompt: opens `/dev/tty` directly and collects the
@@ -2962,6 +3006,7 @@ fn build_prompt_fields_json(
     fields: &[serde_json::Value],
     cfg: &PromptConfig,
     caller: Option<CallerInfo>,
+    actions: PromptActions<'_>,
 ) -> String {
     use serde_json::{Value, json};
     let theme = serde_json::to_value(&cfg.theme).unwrap_or_default();
@@ -2970,14 +3015,23 @@ fn build_prompt_fields_json(
     let info = caller
         .map(|c| format_caller_info(&cfg.info_format, &c))
         .unwrap_or_default();
+    let (confirm, cancel) = match actions {
+        PromptActions::Standard => ("Submit", "Cancel"),
+        PromptActions::Fields { confirm, cancel } => (confirm, cancel),
+        PromptActions::Notice => ("Done", ""),
+    };
     let req: Value = json!({
         "title": title,
         "message": message,
         "hint": "",
         "info": info,
         "provider": "",
-        "confirm_label": "Submit",
-        "cancel_label": "Cancel",
+        "confirm_label": confirm,
+        "cancel_label": cancel,
+        "allow_skip": matches!(actions, PromptActions::Fields { .. }),
+        "notice_mode": matches!(actions, PromptActions::Notice),
+        // Older helpers already understand zero-field confirmation dialogs.
+        "confirm_mode": matches!(actions, PromptActions::Notice),
         "fields": fields,
         "theme": theme,
     });
@@ -3006,7 +3060,8 @@ pub(crate) fn map_provider_error(err: ProviderError) -> FdoError {
         // Unavailable carries a reason string already intended for callers
         // (e.g. "provider locked", "network unreachable") — pass it through.
         ProviderError::Unavailable(reason) => FdoError::Failed(reason),
-        error @ ProviderError::OfflineCacheExpired { .. } => FdoError::Failed(error.to_string()),
+        error @ (ProviderError::OfflineCacheExpired { .. }
+        | ProviderError::LocalUnlockSuspended) => FdoError::Failed(error.to_string()),
         // Sentinel string detected by the CLI to trigger the registration retry flow.
         ProviderError::RegistrationRequired => {
             FdoError::Failed("registration_required".to_string())
@@ -3232,6 +3287,12 @@ mod tests {
         file_local: bool,
         native: bool,
         auth_calls: AtomicUsize,
+        last_primary: std::sync::Mutex<Option<Zeroizing<String>>>,
+        auth_hangs: bool,
+        legacy_suspension: bool,
+        repair_test: bool,
+        slot_repaired: AtomicBool,
+        grant_calls: AtomicUsize,
         local_calls: AtomicUsize,
         interactive_local_result: std::sync::Mutex<Option<Result<(), ProviderError>>>,
         sync_results: std::sync::Mutex<VecDeque<Result<(), ProviderError>>>,
@@ -3330,6 +3391,50 @@ mod tests {
         }
 
         // A visible fixture field lets tests drive the real targeted prompt over a socket pair.
+        fn unlock_timeout(&self) -> std::time::Duration {
+            if self.sync.as_ref().is_some_and(|s| s.auth_hangs) {
+                std::time::Duration::from_millis(50)
+            } else {
+                std::time::Duration::from_secs(30)
+            }
+        }
+
+        fn login_password_slot_active(&self) -> Result<bool, ProviderError> {
+            if let Some(sync) = &self.sync
+                && sync.repair_test
+            {
+                return Ok(sync.slot_repaired.load(Ordering::SeqCst));
+            }
+            Ok(self.login_password_slot()?.is_some())
+        }
+
+        async fn enroll_login_password(
+            &self,
+            grant: u128,
+            password: Zeroizing<String>,
+            label: String,
+        ) -> Result<String, ProviderError> {
+            let sync = self.sync.as_ref().unwrap();
+            assert!(sync.repair_test);
+            assert_eq!(grant, 1);
+            assert_eq!(password.as_str(), "fixture-linux");
+            assert_eq!(label, "PAM");
+            sync.slot_repaired.store(true, Ordering::SeqCst);
+            Ok("restored".into())
+        }
+
+        fn login_password_recovery(
+            &self,
+        ) -> Result<rosec_core::LoginPasswordRecovery, ProviderError> {
+            if self.sync.as_ref().is_some_and(|s| s.legacy_suspension) {
+                return Ok(rosec_core::LoginPasswordRecovery::UnknownSuspended);
+            }
+            Ok(match self.login_password_slot()? {
+                Some((_, label)) => rosec_core::LoginPasswordRecovery::Enrolled(label),
+                None => rosec_core::LoginPasswordRecovery::None,
+            })
+        }
+
         fn password_field(&self) -> rosec_core::AuthField {
             rosec_core::AuthField {
                 id: "password",
@@ -3387,10 +3492,9 @@ mod tests {
         }
 
         fn login_password_slot(&self) -> Result<Option<(String, String)>, ProviderError> {
-            Ok(self
-                .caps
-                .contains(&Capability::LoginPassword)
-                .then(|| ("id".into(), "PAM".into())))
+            Ok((self.caps.contains(&Capability::LoginPassword)
+                && !self.sync.as_ref().is_some_and(|s| s.legacy_suspension))
+            .then(|| ("id".into(), "PAM".into())))
         }
 
         async fn unlock_with_login_password(
@@ -3412,8 +3516,14 @@ mod tests {
             result
         }
 
-        async fn unlock(&self, _input: UnlockInput) -> Result<(), ProviderError> {
+        async fn unlock(&self, input: UnlockInput) -> Result<(), ProviderError> {
             if let Some(sync) = &self.sync {
+                if let UnlockInput::Password(password) = input {
+                    *sync.last_primary.lock().unwrap() = Some(password);
+                }
+                if sync.auth_hangs {
+                    std::future::pending::<()>().await;
+                }
                 sync.auth_calls.fetch_add(1, Ordering::SeqCst);
                 sync.locked.store(false, Ordering::SeqCst);
             }
@@ -3425,6 +3535,9 @@ mod tests {
             input: UnlockInput,
             _action: LoginPasswordSlotAction,
         ) -> Result<u128, ProviderError> {
+            if let Some(sync) = &self.sync {
+                sync.grant_calls.fetch_add(1, Ordering::SeqCst);
+            }
             self.unlock(input).await?;
             Ok(1)
         }
@@ -3563,6 +3676,160 @@ mod tests {
         ))
     }
 
+    fn answering_provider_prompts() -> (std::os::unix::net::UnixStream, std::thread::JoinHandle<()>)
+    {
+        use std::io::{Read, Write};
+        let (tty, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let responder = std::thread::spawn(move || {
+            let mut line = Vec::new();
+            let mut byte = [0; 1];
+            while peer.read(&mut byte).is_ok_and(|n| n == 1) {
+                line.push(byte[0]);
+                if line.ends_with(b"Fixture input: ") {
+                    peer.write_all(b"provider-only\n").unwrap();
+                    line.clear();
+                }
+            }
+        });
+        (tty, responder)
+    }
+
+    #[tokio::test]
+    async fn suspended_unlock_restores_only_after_consent_and_pam_verification() {
+        use crate::unlock::{CredentialSink, guided_sign_in};
+        use std::io::{Read, Write};
+        use std::os::fd::{AsRawFd, FromRawFd};
+        for (answer, pam_ok) in [
+            ("", true),
+            ("fixture-linux", false),
+            ("fixture-linux", true),
+        ] {
+            let control = Arc::new(MockSync {
+                repair_test: true,
+                ..Default::default()
+            });
+            control.locked.store(true, Ordering::SeqCst);
+            let provider: Arc<dyn Provider> = Arc::new(MockProvider {
+                sync: Some(Arc::clone(&control)),
+                ..MockProvider::configured("work", &[Capability::LoginPassword])
+            });
+            let state = state_with(vec![Arc::clone(&provider)]).await;
+            let (master, slave) = crate::tty::tests::openpty_pair();
+            // SAFETY: openpty_pair transfers ownership of both descriptors.
+            let mut terminal = unsafe { std::fs::File::from_raw_fd(master) };
+            let slave = unsafe { std::fs::File::from_raw_fd(slave) };
+            let thread = std::thread::spawn(move || {
+                let mut seen = Vec::new();
+                let mut b = [0];
+                while terminal.read(&mut b).is_ok_and(|n| n == 1) {
+                    seen.push(b[0]);
+                    if seen.ends_with(b"Fixture input: ") {
+                        terminal.write_all(b"provider-only\n").unwrap();
+                    }
+                    if seen.ends_with(b"Linux login password: ") {
+                        loop {
+                            // read_hidden deliberately flushes queued input when turning echo off.
+                            let mut mode = std::mem::MaybeUninit::uninit();
+                            if unsafe { libc::tcgetattr(terminal.as_raw_fd(), mode.as_mut_ptr()) }
+                                != 0
+                            {
+                                return seen;
+                            }
+                            if unsafe { mode.assume_init() }.c_lflag & libc::ECHO == 0 {
+                                break;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(1));
+                        }
+                        writeln!(terminal, "{answer}").unwrap();
+                    }
+                }
+                seen
+            });
+            let sink = CredentialSink::tty(slave.as_raw_fd(), None);
+            let verified = AtomicBool::new(false);
+            let message = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                guided_sign_in(
+                    &state,
+                    &sink,
+                    &provider,
+                    "Login-password unlock is paused.",
+                    async |password: &str| {
+                        assert_eq!(password, "fixture-linux");
+                        verified.store(true, Ordering::SeqCst);
+                        anyhow::ensure!(pam_ok, "PAM rejected this login password");
+                        Ok(())
+                    },
+                ),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            drop(slave);
+            let output = String::from_utf8(thread.join().unwrap()).unwrap();
+            assert!(output.contains("unlocked for this session"));
+            assert_eq!(verified.load(Ordering::SeqCst), !answer.is_empty());
+            assert_eq!(
+                control.slot_repaired.load(Ordering::SeqCst),
+                !answer.is_empty() && pam_ok
+            );
+            assert_eq!(control.grant_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(control.auth_calls.load(Ordering::SeqCst), 1);
+            assert!(!control.locked.load(Ordering::SeqCst));
+            assert!(
+                message.contains(if !pam_ok {
+                    "PAM rejected"
+                } else if answer.is_empty() {
+                    "paused"
+                } else {
+                    "ready to use"
+                }),
+                "{message}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn guided_unlock_times_out_legacy_recovery_auth_and_continues() {
+        use crate::unlock::{CredentialSink, unlock_interactive};
+        use std::os::fd::AsRawFd;
+        let hanging = Arc::new(MockSync {
+            auth_hangs: true,
+            legacy_suspension: true,
+            ..Default::default()
+        });
+        hanging.locked.store(true, Ordering::SeqCst);
+        let (healthy, healthy_state) = MockProvider::syncable("next");
+        healthy_state.locked.store(true, Ordering::SeqCst);
+        let providers: Vec<Arc<dyn Provider>> = vec![
+            Arc::new(MockProvider {
+                sync: Some(Arc::clone(&hanging)),
+                ..MockProvider::configured("legacy", &[Capability::LoginPassword])
+            }),
+            healthy,
+        ];
+        let state = state_with(providers).await;
+        let (tty, responder) = answering_provider_prompts();
+        let sink = CredentialSink::tty(tty.as_raw_fd(), None);
+        let results = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            unlock_interactive(state, &sink, false),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        drop(tty);
+        responder.join().unwrap();
+        let legacy = results.iter().find(|r| r.provider_id == "legacy").unwrap();
+        assert!(
+            !legacy.success && legacy.message.contains("timed out"),
+            "{legacy:?}"
+        );
+        assert_eq!(hanging.grant_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(hanging.local_calls.load(Ordering::SeqCst), 0);
+        assert!(results.iter().any(|r| r.provider_id == "next" && r.success));
+    }
+
     #[tokio::test]
     async fn interactive_unlock_routes_each_provider_independently() {
         use crate::unlock::{CredentialSink, unlock_entered_password};
@@ -3623,20 +3890,19 @@ mod tests {
                 counters.push(sync);
             }
             let state = state_with(providers.clone()).await;
-            let tty = std::fs::File::options()
-                .write(true)
-                .open("/dev/null")
-                .unwrap();
+            let (tty, prompt_responder) = answering_provider_prompts();
             let sink = CredentialSink::tty(tty.as_raw_fd(), None);
             let results = unlock_entered_password(
                 &state,
                 &sink,
                 providers,
-                "entered".to_owned().into(),
+                Some("entered".to_owned().into()),
                 local_only,
             )
             .await
             .unwrap();
+            drop(tty);
+            prompt_responder.join().unwrap();
             assert_eq!(
                 results.iter().map(|r| r.success).collect::<Vec<_>>(),
                 [
@@ -3656,6 +3922,16 @@ mod tests {
             assert!(results[8].message.contains("local provider password"));
             for (index, sync) in counters.iter().enumerate() {
                 let online = !local_only && matches!(index, 1 | 3 | 4 | 5);
+                if online {
+                    assert_eq!(
+                        sync.last_primary
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .map(|v| v.as_str()),
+                        Some("provider-only")
+                    );
+                }
                 assert_eq!(
                     sync.auth_calls.load(Ordering::SeqCst),
                     usize::from(online || sync.file_local)
@@ -4021,6 +4297,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn general_unlock_never_submits_the_local_password_to_a_remote_provider() {
+        use crate::unlock::{CredentialSink, unlock_entered_password};
+        use std::{
+            io::Write,
+            os::{fd::AsRawFd, unix::net::UnixStream},
+        };
+        let (provider, control) = MockProvider::syncable("remote");
+        let provider: Arc<dyn Provider> = provider;
+        let state = state_with(vec![Arc::clone(&provider)]).await;
+        let (fd, mut terminal) = UnixStream::pair().unwrap();
+        terminal.write_all(b"\n").unwrap();
+        let sink = CredentialSink::tty(fd.as_raw_fd(), None);
+        let result = unlock_entered_password(
+            &state,
+            &sink,
+            vec![provider],
+            Some("local-only-secret".to_owned().into()),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(control.auth_calls.load(Ordering::SeqCst), 0);
+        assert!(!result[0].success);
+        assert!(result[0].message.contains("skipped"));
+    }
+
+    #[tokio::test]
     async fn interactive_and_targeted_unlock_report_post_auth_sync_outcome() {
         use crate::unlock::{CredentialSink, auth_provider_via, unlock_entered_password};
         use std::io::{Read, Write};
@@ -4050,8 +4353,8 @@ mod tests {
                     .push_back(Err(error.with_detail(reason)));
                 let (fd, mut terminal) = UnixStream::pair().unwrap();
                 let sink = CredentialSink::tty(fd.as_raw_fd(), None);
+                terminal.write_all(b"entered\n").unwrap();
                 let message = if targeted {
-                    terminal.write_all(b"entered\n").unwrap();
                     let result = auth_provider_via(state, &sink, "work", false).await;
                     assert_eq!(result.is_err(), relocks);
                     match result {
@@ -4068,7 +4371,7 @@ mod tests {
                         &state,
                         &sink,
                         vec![provider],
-                        "entered".to_string().into(),
+                        Some("entered".to_string().into()),
                         false,
                     )
                     .await

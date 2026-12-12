@@ -274,7 +274,7 @@ _rosec() {
         'totp:TOTP operations (get code, add seed)'
         'inspect:Show full item detail\: label, attributes, secret'
         'lock:Lock all providers'
-        'unlock:Unlock (triggers GUI/TTY prompt)'
+        'unlock:Unlock providers with local credentials, then prompt separately for online sign-in'
         'enable:Activate rosec as the Secret Service provider'
         'disable:Deactivate rosec (remove D-Bus overrides)'
         'provider:Manage providers'

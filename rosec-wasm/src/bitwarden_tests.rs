@@ -830,7 +830,8 @@ fn bitwarden_sync_remote_logout_fences_restore_before_waiting_for_cache() {
                 .unlock_with_login_password("linux-password".to_owned().into())
                 .await
                 .unwrap_err();
-            assert!(error.to_string().contains("Local unlock is suspended"));
+            assert!(matches!(error.kind(), ProviderError::LocalUnlockSuspended));
+            assert!(!restarted.login_password_slot_active().unwrap());
             drop(restarted);
 
             drop(cache_operation);
@@ -838,6 +839,10 @@ fn bitwarden_sync_remote_logout_fences_restore_before_waiting_for_cache() {
             assert!(change.await.is_err());
             assert!(peer.login_password_slot().unwrap().is_none());
             assert!(provider.login_password_slot().unwrap().is_none());
+            assert!(matches!(
+                peer.login_password_recovery().unwrap(),
+                rosec_core::LoginPasswordRecovery::Enrolled(_)
+            ));
 
             let grant = peer
                 .authenticate_login_password_slot(

@@ -19,9 +19,6 @@ use cache_policy::{Revocations, preserve_orphan_revocation};
 pub use cache_policy::{record_cache_revocations, record_cache_revocations_with_policies};
 pub use startup_policy::prepare_daemon_cache_policy;
 
-pub(crate) const LOCAL_UNLOCK_SUSPENDED: &str =
-    "Local unlock is suspended. Authenticate online and enroll a local unlock method again.";
-
 #[derive(Debug, thiserror::Error)]
 #[error("cannot identify the provider enrollment: {cause}")]
 pub struct EnrollmentUnavailable {
@@ -291,6 +288,9 @@ struct Owner {
     active_epoch: Option<u128>,
     #[serde(default)]
     active_tag: Option<[u8; 32]>,
+    // Revocation can erase the wrapper. Remember only whether recovery should be offered.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    password_recovery: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     hardware: Vec<HardwareSlot>,
     #[serde(default)]
@@ -515,6 +515,7 @@ fn apply_cache_policy(
     {
         batch.record(dir, &owner.binding, id, Some(owner.nonce))?;
         owner.offline_cache_disabled = true;
+        owner.password_recovery = false;
         owner.active_epoch = None;
         owner.active_tag = None;
         owner.hardware.clear();
@@ -726,7 +727,7 @@ impl Enrollment {
         {
             return Ok(epoch);
         }
-        Err(ProviderError::Unavailable(LOCAL_UNLOCK_SUSPENDED.into()))
+        Err(ProviderError::LocalUnlockSuspended)
     }
 
     pub(crate) fn publish_snapshot<T>(
@@ -814,6 +815,7 @@ impl Enrollment {
         save()?;
         owner.active_epoch = Some(epoch);
         owner.active_tag = Some(tag);
+        owner.password_recovery = false;
         self.write_owner(&owner)?;
         self.require_active(tag)?;
         Ok(())
@@ -875,6 +877,9 @@ impl Enrollment {
             owner.snapshot_suspended = check.previous_snapshot_suspended;
             owner.active_epoch = check.previous_epoch;
             owner.active_tag = check.previous_tag;
+            if owner.active_tag.is_some() {
+                owner.password_recovery = false;
+            }
             owner.hardware = check.hardware;
             self.write_owner(&owner)?;
         }
@@ -923,7 +928,24 @@ impl Enrollment {
         )?)
     }
 
+    pub(crate) fn recovery_without_wrapper(
+        &self,
+    ) -> Result<rosec_core::LoginPasswordRecovery, ProviderError> {
+        use rosec_core::LoginPasswordRecovery;
+        let owner = self.current_owner()?;
+        Ok(if owner.offline_cache_disabled {
+            LoginPasswordRecovery::None
+        } else if owner.password_recovery {
+            LoginPasswordRecovery::Enrolled("pam".into())
+        } else if owner.snapshot_suspended || login_slot::has_suspension_marker(&self.storage_id)? {
+            LoginPasswordRecovery::UnknownSuspended
+        } else {
+            LoginPasswordRecovery::None
+        })
+    }
+
     fn suspend_owner(&self, owner: &mut Owner) -> Result<(), ProviderError> {
+        owner.password_recovery |= owner.active_tag.is_some();
         owner.active_epoch = None;
         owner.active_tag = None;
         owner.hardware.clear();
@@ -990,6 +1012,7 @@ impl Enrollment {
                     confirmed_since: None,
                     active_epoch: None,
                     active_tag: None,
+                    password_recovery: false,
                     hardware: Vec::new(),
                     snapshot_key: None,
                     offline_cache_disabled: false,
@@ -1066,7 +1089,7 @@ impl Enrollment {
             return Err(ProviderError::NotSupported);
         }
         if owner.snapshot_suspended {
-            return Err(ProviderError::Unavailable(LOCAL_UNLOCK_SUSPENDED.into()));
+            return Err(ProviderError::LocalUnlockSuspended);
         }
         Ok(())
     }
@@ -1137,6 +1160,7 @@ impl Enrollment {
         if login_slot::has_suspension_marker(&self.storage_id)? {
             owner.hardware.clear();
         }
+        owner.password_recovery = false;
         owner.active_tag = None;
         if owner.hardware.is_empty() {
             owner.active_epoch = None;
@@ -1857,6 +1881,71 @@ pub(crate) mod tests {
             assert!(!marker.exists());
             assert!(owner.require_active(key).is_err());
             assert!(owner.require_active(login).is_err());
+        });
+    }
+
+    #[test]
+    fn password_recovery_hint_survives_wrapper_cleanup_but_cannot_authorize_unlock() {
+        cache::tests::with_tmp_home(|| {
+            let tmp = tempfile::tempdir().unwrap();
+            let config = tmp.path().join("config.toml");
+            fs::write(&config, ENTRY).unwrap();
+            let owner = attach(&config);
+            assert_eq!(
+                owner.recovery_without_wrapper().unwrap(),
+                rosec_core::LoginPasswordRecovery::None
+            );
+            // A legacy suspension marker can outlive the password wrapper.
+            let marker = cache::store_file_path(&owner.storage_id, cache::StoreKind::Vault)
+                .unwrap()
+                .with_extension("login-slots.pending");
+            fs::create_dir_all(marker.parent().unwrap()).unwrap();
+            fs::write(&marker, b"").unwrap();
+            assert_eq!(
+                owner.recovery_without_wrapper().unwrap(),
+                rosec_core::LoginPasswordRecovery::UnknownSuspended
+            );
+            fs::remove_file(marker).unwrap();
+            let (revision, epoch) = owner.authorization().unwrap();
+            let key = cache::derive_cache_key(&[2; 32], "primary", &owner.cache_id).unwrap();
+            let slot = login_slot::LoginSlot::wrap(
+                &owner.binding,
+                &[1; 32],
+                b"linux",
+                key,
+                "test".into(),
+                "PAM".into(),
+            )
+            .unwrap();
+            let tag = slot.tag;
+            owner.save_slot(revision, epoch, slot).unwrap();
+            assert!(owner.login_slot(&owner.binding).unwrap().is_some());
+            let revoked = owner.revoke().unwrap().unwrap();
+            owner.cleanup_revoked(revoked).unwrap();
+            let owner = attach(&config);
+            assert_eq!(
+                owner.recovery_without_wrapper().unwrap(),
+                rosec_core::LoginPasswordRecovery::Enrolled("pam".into())
+            );
+            assert!(matches!(
+                owner.require_active(tag),
+                Err(ProviderError::LocalUnlockSuspended)
+            ));
+            let (fresh, new_epoch) = owner.authorization().unwrap();
+            owner
+                .activate(fresh, new_epoch, [0; 32], tag, || Ok(()))
+                .unwrap();
+            assert_eq!(
+                owner.recovery_without_wrapper().unwrap(),
+                rosec_core::LoginPasswordRecovery::None
+            );
+            owner.require_active(tag).unwrap();
+            let (fresh, new_epoch) = owner.authorization().unwrap();
+            owner.remove_slot(fresh, Some(new_epoch)).unwrap();
+            assert_eq!(
+                owner.recovery_without_wrapper().unwrap(),
+                rosec_core::LoginPasswordRecovery::None
+            );
         });
     }
 

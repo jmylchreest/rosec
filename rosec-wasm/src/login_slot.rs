@@ -77,9 +77,7 @@ pub(crate) fn has_suspension_marker(provider_id: &str) -> Result<bool, ProviderE
 
 pub(crate) fn require_confirmed_slot(provider_id: &str) -> Result<(), ProviderError> {
     if has_suspension_marker(provider_id)? {
-        return Err(ProviderError::Unavailable(
-            crate::enrollment::LOCAL_UNLOCK_SUSPENDED.into(),
-        ));
+        return Err(ProviderError::LocalUnlockSuspended);
     }
     Ok(())
 }

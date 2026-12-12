@@ -189,7 +189,7 @@ EXAMPLES:
     /// Lock all providers
     Lock,
 
-    /// Unlock (triggers GUI/TTY prompt)
+    /// Unlock providers with local credentials, then prompt separately for online sign-in.
     Unlock {
         /// Prompt in `rosec-prompt` dialogs rather than on this terminal.
         ///

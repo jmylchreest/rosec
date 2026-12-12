@@ -285,3 +285,23 @@ for mode in default local-only; do
     [[ $(read_cached_secret) == fixture-secret ]]
 done
 echo 'PASS: interactive and local-only unlock reopened the enrolled cache offline'
+
+# Recreate the marker left by an interrupted legacy session check in this
+# disposable installation. A scoped online sign-in must allow either choice.
+mapfile -t slots < <(find /home/pamtest -type f -name '*.login-slots')
+[[ ${#slots[@]} == 1 ]]
+as_user touch "${slots[0]}.pending"
+for choice in guided-skip guided-restore; do
+    as_user /opt/rosec/bin/rosec lock
+    wait_locked true cached
+    pam_transaction 25 login fixture-login
+    wait_locked true cached
+    as_user timeout 90 python3 /tmp/cli_enrollment.py "$choice"
+    wait_locked false cached
+    [[ $(read_cached_secret) == fixture-secret ]]
+done
+as_user /opt/rosec/bin/rosec lock
+wait_locked true cached
+pam_transaction 0 login fixture-login
+wait_locked false cached
+echo 'PASS: suspended login recovered through one scoped online sign-in, explicit consent and PAM'
