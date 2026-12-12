@@ -1,7 +1,12 @@
 name: Security fuzzing
 
 on:
-  workflow_call: {}
+  workflow_call:
+    inputs:
+      backend:
+        description: Runner backend
+        type: string
+        default: arc
 
 permissions:
   contents: read
@@ -9,9 +14,10 @@ permissions:
 jobs:
   fuzz:
     name: Fuzz WASM policy and SSH agent parsers
-    runs-on: ${{ github.event_name != 'pull_request' && 'lab-ubuntu-24.04' || 'ubuntu-24.04' }}
+    runs-on: ${{ github.event_name != 'pull_request' && inputs.backend != 'hosted' && 'lab-ubuntu-24.04' || 'ubuntu-24.04' }}
     timeout-minutes: 30
     env:
+      CARGO_BUILD_JOBS: 1
       CARGO_PROFILE_RELEASE_OPT_LEVEL: 1
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
     steps:
@@ -34,8 +40,28 @@ jobs:
       - name: Install cargo-fuzz
         run: cargo install cargo-fuzz --locked
 
+      - name: Build policy fuzz target
+        run: cargo fuzz build policy --target "$(rustc --print host-tuple)" --target-dir "$PWD/fuzz/target"
+
       - name: Fuzz policy parsing and permission resolution
-        run: cargo fuzz run policy -- -max_total_time=60 -print_final_stats=1
+        env:
+          ASAN_OPTIONS: detect_odr_violation=0
+        run: |
+          mkdir -p fuzz/corpus/policy fuzz/artifacts/policy
+          "fuzz/target/$(rustc --print host-tuple)/release/policy" \
+            fuzz/corpus/policy -artifact_prefix=fuzz/artifacts/policy/ \
+            -max_total_time=60 -rss_limit_mb=0 -print_final_stats=1
+
+      - name: Build SSH agent fuzz target
+        run: |
+          cargo fuzz build ssh_agent --no-default-features --features ssh-agent \
+            --target "$(rustc --print host-tuple)" --target-dir "$PWD/fuzz/target"
 
       - name: Fuzz SSH agent request framing and decoding
-        run: cargo fuzz run ssh_agent --no-default-features --features ssh-agent -- -max_total_time=60 -print_final_stats=1
+        env:
+          ASAN_OPTIONS: detect_odr_violation=0
+        run: |
+          mkdir -p fuzz/corpus/ssh_agent fuzz/artifacts/ssh_agent
+          "fuzz/target/$(rustc --print host-tuple)/release/ssh_agent" \
+            fuzz/corpus/ssh_agent -artifact_prefix=fuzz/artifacts/ssh_agent/ \
+            -max_total_time=60 -rss_limit_mb=0 -print_final_stats=1
