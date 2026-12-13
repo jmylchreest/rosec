@@ -166,17 +166,22 @@ remembered authentication, and current account-scoped snapshots intact.
 Run `rosec unlock` in a terminal or `rosec unlock --gui` for dialogs.
 Rosec first tries eligible local methods. An enrolled provider can use your
 Linux login password to open its cached vault. Native and local file providers
-can use their local vault keys.
+can use their local vault keys. The opening prompt lists only providers that
+can try a local password. If none can, Rosec goes straight to provider sign-in.
 
 If a provider needs online authentication, Rosec identifies the provider and
 asks for its own credentials. For Bitwarden, enter your Bitwarden master
 password at that prompt and complete any registration or two-step challenge.
-You can skip a provider and continue with the others.
+In the terminal, press Enter at the first empty sign-in field to skip that
+provider and continue with the others.
 
 A successful online sign-in refreshes the offline vault when caching is
 enabled. If an existing login-password enrollment needs repair, Rosec offers
-to restore it. Verify your Linux login password to enable local unlock again,
-or keep the provider unlocked for this session and decide later.
+to restore it. If you already entered a Linux login password during this
+terminal unlock, answer `y` to reuse it for this provider. Otherwise, enter
+your Linux login password at the restore prompt. Rosec verifies it locally
+with PAM before restoring access. Press Enter at either prompt to leave
+the vault unlocked for this session and decide later.
 
 Use `rosec unlock --local-only` to skip all online authentication attempts.
 Each successful result identifies the local key, file-provider password, or

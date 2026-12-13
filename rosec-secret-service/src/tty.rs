@@ -65,9 +65,8 @@ pub async fn prompt_field_on_fd(
 
         match kind.as_str() {
             "password" | "secret" | "totp" => {
-                writer.write_all(prompt_str.as_bytes())?;
-                writer.flush()?;
-                Ok(read_hidden(fd, cancel_fd)?)
+                // Display the prompt after disabling echo and flushing stale input.
+                Ok(rosec_core::tty::read_hidden(&file, cancel_fd, &prompt_str)?)
             }
             _ => {
                 writer.write_all(prompt_str.as_bytes())?;
