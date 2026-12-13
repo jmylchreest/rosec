@@ -72,6 +72,13 @@ pub struct UnlockRequest {
 
     /// The user's master password.
     pub password: String,
+    /// Optional base64-encoded precomputed KDBX password component
+    /// (`SHA-256(UTF-8(password))`, 32 bytes).  When present, the guest must
+    /// use it instead of `password` to open a password-protected database,
+    /// reading any configured key file separately.  Lets a host-managed login
+    /// slot unwrap the database credential without storing the password text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password_component_b64: Option<zeroize::Zeroizing<String>>,
     /// Additional registration fields (for first-time setup).
     #[serde(default)]
     pub registration_fields: Option<HashMap<String, String>>,
@@ -89,6 +96,9 @@ impl Drop for UnlockRequest {
     fn drop(&mut self) {
         use zeroize::Zeroize;
         self.password.zeroize();
+        if let Some(component) = &mut self.password_component_b64 {
+            component.zeroize();
+        }
         for fields in [&mut self.registration_fields, &mut self.auth_fields]
             .into_iter()
             .flatten()
@@ -104,6 +114,7 @@ impl fmt::Debug for UnlockRequest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("UnlockRequest")
             .field("password", &"[REDACTED]")
+            .field("password_component_b64", &"[REDACTED]")
             .field(
                 "registration_fields",
                 &self.registration_fields.as_ref().map(|m| {

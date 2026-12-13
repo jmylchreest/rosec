@@ -20,6 +20,7 @@ For a source build, follow the [PAM installation steps](../installation/from-sou
 - **Local vault:** With the default policy, if your vault password matches your login password, the vault is ready. Otherwise run `rosec provider <id> password add --label pam` and add your login password as another unlock password.
 - **GNOME Keyring:** With `"local"` in the array, if the keyring password matches your Linux password, PAM can unlock it directly.
 - **Cached provider:** Enable offline caching on a [provider that supports enrollment](../providers/capabilities/). Run `rosec provider <id> password add --login-password --label pam` while online. Rosec checks your provider credentials, refreshes its snapshot, and verifies your Linux password through `/etc/pam.d/rosec-enroll`. The shipped verifier uses `pam_unix`; directory-backed accounts need a verifier for their password.
+- **KeePassXC file:** For a password-protected `keepassxc-file` database, run `rosec provider <id> password add --login-password --label pam` while online. Rosec verifies the database password by opening the live `.kdbx` (with any configured key file), then wraps only the 32-byte database password component in a slot bound to this installation — your Linux password can then unlock the database at login without Rosec storing the database password text. Key-file-only databases are not supported.
 
 ### Choose which providers PAM may unlock
 

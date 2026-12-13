@@ -35,7 +35,7 @@ pub async fn run(vault_id: &str) -> Result<()> {
             snapshot_present,
         } => {
             if !snapshot_present {
-                println!("No offline snapshot is present.");
+                println!("No offline snapshot is present (not required for file-backed providers).");
             }
             let keys = super::cache_hardware_labels(&proxy, vault_id).await?;
             cache_keys.extend(keys.iter().map(|(id, _)| id.clone()));

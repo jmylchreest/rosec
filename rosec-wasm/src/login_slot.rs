@@ -10,6 +10,7 @@ const VERSION: u8 = 1;
 const DOMAIN: &[u8] = b"rosec-provider-login-slot-v1";
 const MAX_FILE_BYTES: u64 = 8192;
 pub(crate) const MAX_LABEL_BYTES: usize = 256;
+#[cfg(test)]
 const WRAPPED_BYTES: usize = 80;
 
 #[derive(Serialize, Deserialize)]
@@ -33,10 +34,25 @@ pub(crate) struct LoginSlot {
     pub(crate) key_id: [u8; 32],
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Method {
     LoginPassword,
+    /// Wraps a 32-byte precomputed KDBX password component
+    /// (`SHA-256(UTF-8(database_password))`) instead of a cache key.  Used by
+    /// password-protected `keepassxc-file` providers so a Linux login password
+    /// can unlock the database without Rosec storing the password text.
+    PasswordComponent,
+}
+
+impl Method {
+    /// Plaintext payload length in bytes for this slot method.
+    fn payload_len(&self) -> usize {
+        match self {
+            Method::LoginPassword => 64,
+            Method::PasswordComponent => 32,
+        }
+    }
 }
 
 fn path(provider_id: &str) -> Result<PathBuf, ProviderError> {
@@ -203,27 +219,75 @@ impl LoginSlot {
         id: String,
         label: String,
     ) -> Result<Self, ProviderError> {
+        Self::wrap_payload(
+            binding,
+            machine,
+            password,
+            Method::LoginPassword,
+            data_key.data.as_ref(),
+            key_id(&data_key),
+            id,
+            label,
+        )
+    }
+
+    /// Wrap a 32-byte precomputed KDBX password component.
+    pub(crate) fn wrap_component(
+        binding: &[u8; 32],
+        machine: &[u8],
+        password: &[u8],
+        component: &[u8; 32],
+        id: String,
+        label: String,
+    ) -> Result<Self, ProviderError> {
+        Self::wrap_payload(
+            binding,
+            machine,
+            password,
+            Method::PasswordComponent,
+            component,
+            component_key_id(component),
+            id,
+            label,
+        )
+    }
+
+    fn wrap_payload(
+        binding: &[u8; 32],
+        machine: &[u8],
+        password: &[u8],
+        method: Method,
+        payload: &[u8],
+        key_id: [u8; 32],
+        id: String,
+        label: String,
+    ) -> Result<Self, ProviderError> {
         if password.is_empty() || label.len() > MAX_LABEL_BYTES {
             return Err(ProviderError::InvalidInput(
                 "Empty password or oversized label".into(),
             ));
         }
+        if payload.len() != method.payload_len() {
+            return Err(invalid());
+        }
         let mut slot = Self {
-            method: Method::LoginPassword,
+            method,
             id,
             label,
             salt: rand::random(),
             iv: rand::random(),
             wrapped: Vec::new(),
             tag: [0; 32],
-            key_id: key_id(&data_key),
+            key_id,
         };
         let key = slot.key(machine, password)?;
-        let mut buffer = Zeroizing::new([0u8; WRAPPED_BYTES]);
-        buffer[..64].copy_from_slice(data_key.data.as_ref());
+        // PKCS#7 always appends 1..=16 bytes, so the buffer needs one block
+        // of headroom beyond the payload.
+        let mut buffer = Zeroizing::new(vec![0u8; payload.len() + 16]);
+        buffer[..payload.len()].copy_from_slice(payload);
         let encrypted = Aes256CbcEnc::new_from_slices(key.enc_key(), &slot.iv)
             .map_err(storage_error)?
-            .encrypt_padded::<Pkcs7>(buffer.as_mut(), 64)
+            .encrypt_padded::<Pkcs7>(buffer.as_mut(), payload.len())
             .map_err(|_| invalid())?;
         slot.wrapped = encrypted.to_vec();
         slot.tag = slot.mac(&key, binding)?.finalize().into_bytes().into();
@@ -236,25 +300,77 @@ impl LoginSlot {
         machine: &[u8],
         password: &[u8],
     ) -> Result<CacheKey, ProviderError> {
-        if self.wrapped.len() != WRAPPED_BYTES || self.label.len() > MAX_LABEL_BYTES {
+        let payload = self.unwrap_payload(binding, machine, password)?;
+        let mut data = Zeroizing::new([0u8; 64]);
+        if payload.len() != data.len() {
+            return Err(invalid());
+        }
+        data.copy_from_slice(&payload);
+        Ok(CacheKey { data })
+    }
+
+    /// Unwrap a slot holding a 32-byte precomputed KDBX password component.
+    pub(crate) fn unwrap_component(
+        &self,
+        binding: &[u8; 32],
+        machine: &[u8],
+        password: &[u8],
+    ) -> Result<Zeroizing<[u8; 32]>, ProviderError> {
+        let payload = self.unwrap_payload(binding, machine, password)?;
+        let bytes: [u8; 32] = payload
+            .as_slice()
+            .try_into()
+            .map_err(|_| invalid())?;
+        Ok(Zeroizing::new(bytes))
+    }
+
+    /// Re-wrap this slot's payload under a new login password, preserving the
+    /// method, ID, and label.  Used by PAM password rotation.
+    pub(crate) fn rewrap(
+        &self,
+        binding: &[u8; 32],
+        machine: &[u8],
+        old_password: &[u8],
+        new_password: &[u8],
+    ) -> Result<Self, ProviderError> {
+        let payload = self.unwrap_payload(binding, machine, old_password)?;
+        Self::wrap_payload(
+            binding,
+            machine,
+            new_password,
+            self.method,
+            &payload,
+            self.key_id,
+            self.id.clone(),
+            self.label.clone(),
+        )
+    }
+
+    fn unwrap_payload(
+        &self,
+        binding: &[u8; 32],
+        machine: &[u8],
+        password: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>, ProviderError> {
+        let payload_len = self.method.payload_len();
+        let expected_wrapped = payload_len + (16 - payload_len % 16);
+        if self.wrapped.len() != expected_wrapped || self.label.len() > MAX_LABEL_BYTES {
             return Err(invalid());
         }
         let key = self.key(machine, password)?;
         self.mac(&key, binding)?
             .verify_slice(&self.tag)
             .map_err(|_| ProviderError::AuthFailed)?;
-        let mut buffer = Zeroizing::new([0u8; WRAPPED_BYTES]);
+        let mut buffer = Zeroizing::new(vec![0u8; self.wrapped.len()]);
         buffer.copy_from_slice(&self.wrapped);
         let plaintext = Aes256CbcDec::new_from_slices(key.enc_key(), &self.iv)
             .map_err(storage_error)?
             .decrypt_padded::<Pkcs7>(buffer.as_mut())
             .map_err(|_| invalid())?;
-        let mut data = Zeroizing::new([0u8; 64]);
-        if plaintext.len() != data.len() {
+        if plaintext.len() != payload_len {
             return Err(invalid());
         }
-        data.copy_from_slice(plaintext);
-        Ok(CacheKey { data })
+        Ok(Zeroizing::new(plaintext.to_vec()))
     }
 }
 
@@ -262,6 +378,14 @@ pub(crate) fn key_id(key: &CacheKey) -> [u8; 32] {
     let mut hash = Sha256::new();
     hash.update(b"rosec-provider-login-slot-cache-key-v1");
     hash.update(key.data.as_ref());
+    hash.finalize().into()
+}
+
+/// Domain-separated identifier for a wrapped KDBX password component.
+pub(crate) fn component_key_id(component: &[u8; 32]) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(b"rosec-provider-login-slot-password-component-v1");
+    hash.update(component);
     hash.finalize().into()
 }
 
@@ -274,6 +398,119 @@ pub(crate) fn copy_key(key: &CacheKey) -> CacheKey {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn machine() -> Vec<u8> {
+        b"test-machine-secret".to_vec()
+    }
+
+    #[test]
+    fn password_component_slot_roundtrip() {
+        let binding = [7u8; 32];
+        let component = [42u8; 32];
+        let slot = LoginSlot::wrap_component(
+            &binding,
+            &machine(),
+            b"linux-login",
+            &component,
+            "id-1".into(),
+            "label".into(),
+        )
+        .unwrap();
+        assert_eq!(slot.method, Method::PasswordComponent);
+        let unwrapped = slot
+            .unwrap_component(&binding, &machine(), b"linux-login")
+            .unwrap();
+        assert_eq!(&*unwrapped, &component);
+    }
+
+    #[test]
+    fn password_component_slot_rejects_wrong_password_and_binding() {
+        let binding = [7u8; 32];
+        let component = [42u8; 32];
+        let slot = LoginSlot::wrap_component(
+            &binding,
+            &machine(),
+            b"linux-login",
+            &component,
+            "id-1".into(),
+            "label".into(),
+        )
+        .unwrap();
+        let err = slot
+            .unwrap_component(&binding, &machine(), b"wrong")
+            .unwrap_err();
+        assert!(matches!(err, ProviderError::AuthFailed));
+        let err = slot
+            .unwrap_component(&[8u8; 32], &machine(), b"linux-login")
+            .unwrap_err();
+        assert!(matches!(err, ProviderError::AuthFailed));
+    }
+
+    #[test]
+    fn password_component_slot_is_not_a_cache_key() {
+        let binding = [7u8; 32];
+        let component = [42u8; 32];
+        let slot = LoginSlot::wrap_component(
+            &binding,
+            &machine(),
+            b"linux-login",
+            &component,
+            "id-1".into(),
+            "label".into(),
+        )
+        .unwrap();
+        // The cache-key unwrap path must reject a 32-byte component payload.
+        assert!(slot.unwrap(&binding, &machine(), b"linux-login").is_err());
+        // And a cache-key slot must not unwrap as a component.
+        let data_key = CacheKey {
+            data: Zeroizing::new([9u8; 64]),
+        };
+        let cache_slot = LoginSlot::wrap(
+            &binding,
+            &machine(),
+            b"linux-login",
+            data_key,
+            "id-2".into(),
+            "label".into(),
+        )
+        .unwrap();
+        assert!(
+            cache_slot
+                .unwrap_component(&binding, &machine(), b"linux-login")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn password_component_slot_rewrap_rotates_password() {
+        let binding = [7u8; 32];
+        let component = [42u8; 32];
+        let slot = LoginSlot::wrap_component(
+            &binding,
+            &machine(),
+            b"old-login",
+            &component,
+            "id-1".into(),
+            "label".into(),
+        )
+        .unwrap();
+        let rotated = slot
+            .rewrap(&binding, &machine(), b"old-login", b"new-login")
+            .unwrap();
+        assert_eq!(rotated.method, Method::PasswordComponent);
+        assert_eq!(rotated.id, "id-1");
+        assert_eq!(rotated.label, "label");
+        // Old password no longer opens the rotated slot.
+        assert!(
+            rotated
+                .unwrap_component(&binding, &machine(), b"old-login")
+                .is_err()
+        );
+        let unwrapped = rotated
+            .unwrap_component(&binding, &machine(), b"new-login")
+            .unwrap();
+        assert_eq!(&*unwrapped, &component);
+    }
 
     #[test]
     fn login_slot_save_preserves_unknown_records() {
