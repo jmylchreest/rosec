@@ -3704,7 +3704,7 @@ mod tests {
         answer: &'static str,
     ) -> (std::fs::File, std::thread::JoinHandle<Vec<u8>>) {
         use std::io::{Read, Write};
-        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::os::fd::FromRawFd;
         let (master, slave) = crate::tty::tests::openpty_pair();
         // SAFETY: openpty_pair transfers ownership of both descriptors.
         let mut terminal = unsafe { std::fs::File::from_raw_fd(master) };
@@ -3718,18 +3718,7 @@ mod tests {
                     terminal.write_all(provider_answer).unwrap();
                 }
                 if seen.ends_with(b"Linux login password: ") || seen.ends_with(b"[y/N]: ") {
-                    loop {
-                        // read_hidden deliberately flushes queued input when turning echo off.
-                        let mut mode = std::mem::MaybeUninit::uninit();
-                        if unsafe { libc::tcgetattr(terminal.as_raw_fd(), mode.as_mut_ptr()) } != 0
-                        {
-                            return seen;
-                        }
-                        if unsafe { mode.assume_init() }.c_lflag & libc::ECHO == 0 {
-                            break;
-                        }
-                        std::thread::sleep(std::time::Duration::from_millis(1));
-                    }
+                    // A prompt must be ready for input immediately, even for a fast paste.
                     writeln!(terminal, "{answer}").unwrap();
                 }
             }
@@ -3802,7 +3791,10 @@ mod tests {
             (false, "fixture-linux", false),
             (false, "fixture-linux", true),
             (true, "", true),
+            (true, "n", true),
+            (true, "maybe", true),
             (true, "y", false),
+            (true, "Y", true),
             (true, "yes", true),
         ] {
             let control = Arc::new(MockSync {
@@ -3846,10 +3838,13 @@ mod tests {
             assert!(!output.contains("Press Enter with"));
             assert!(!output.contains("Vault unlocked."));
             assert_eq!(output.matches("Sign in to").count(), 1);
-            assert_eq!(verified.load(Ordering::SeqCst), !answer.is_empty());
+            assert!(!output.contains("fixture-linux"));
+            let consent = matches!(answer, "fixture-linux" | "y" | "Y" | "yes");
+            assert_eq!(verified.load(Ordering::SeqCst), consent);
+            assert_eq!(login.is_some(), pam_ok && (reuse || consent));
             assert_eq!(
                 control.slot_repaired.load(Ordering::SeqCst),
-                !answer.is_empty() && pam_ok
+                consent && pam_ok
             );
             assert_eq!(control.grant_calls.load(Ordering::SeqCst), 1);
             assert_eq!(control.auth_calls.load(Ordering::SeqCst), 1);
@@ -3857,7 +3852,7 @@ mod tests {
             assert!(
                 message.contains(if !pam_ok {
                     "PAM rejected"
-                } else if answer.is_empty() {
+                } else if !consent {
                     "paused"
                 } else {
                     "Linux login unlock restored"

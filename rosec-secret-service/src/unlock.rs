@@ -737,7 +737,7 @@ async fn restore_login_access(
             let answer = sink
                 .prompt_field(
                     state,
-                    &format!("{action} unlock at Linux login using the same password?"),
+                    &format!("{action} unlock with the Linux login password entered earlier?"),
                     "y/N",
                     "secret",
                 )
