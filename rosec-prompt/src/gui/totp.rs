@@ -68,7 +68,7 @@ pub(super) fn run(request: PromptRequest) -> Result<()> {
         update,
         view,
     )
-    .title("rosec prompt")
+    .title(|_: &TotpApp| crate::i18n::tr("window.title"))
     .subscription(subscription)
     .window(iced::window::Settings {
         size: iced::Size::new(380.0, 190.0),
@@ -338,7 +338,7 @@ fn view(state: &TotpApp) -> iced::Element<'_, TotpMessage> {
     let is_confirm = state.confirm_label.is_some();
 
     let subtitle: Element<'_, TotpMessage> = if is_confirm {
-        text("Does this match your authenticator?")
+        text(crate::i18n::tr("totp.confirm"))
             .size(font_size)
             .color(state.label_color)
             .font(state.font)
@@ -346,7 +346,7 @@ fn view(state: &TotpApp) -> iced::Element<'_, TotpMessage> {
             .align_x(iced::alignment::Horizontal::Center)
             .into()
     } else {
-        text(format!("Expires in {}s", state.remaining))
+        text(crate::i18n::tr("totp.expires").replace("{seconds}", &state.remaining.to_string()))
             .size(font_size)
             .color(state.label_color)
             .font(state.font)
@@ -355,7 +355,10 @@ fn view(state: &TotpApp) -> iced::Element<'_, TotpMessage> {
             .into()
     };
 
-    let primary_label = state.confirm_label.as_deref().unwrap_or("Copy");
+    let primary_label = match state.confirm_label.as_deref() {
+        Some(label) => label.to_string(),
+        None => crate::i18n::tr("action.copy"),
+    };
     let primary_btn = button(
         text(primary_label)
             .size(font_size)
@@ -380,7 +383,11 @@ fn view(state: &TotpApp) -> iced::Element<'_, TotpMessage> {
         TotpMessage::CopyToClipboard
     });
 
-    let cancel_label = if is_confirm { "Cancel" } else { "Close" };
+    let cancel_label = if is_confirm {
+        crate::i18n::tr("action.cancel")
+    } else {
+        crate::i18n::tr("action.close")
+    };
     let cancel_btn = button(
         text(cancel_label)
             .size(font_size)

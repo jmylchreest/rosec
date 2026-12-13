@@ -1,0 +1,18 @@
+{
+  "window.title": "RoSec",
+  "field.password": "Password",
+  "action.cancel": "Cancel",
+  "action.ok": "OK",
+  "action.copy": "Copy",
+  "action.close": "Close",
+  "action.scan": "Scan",
+  "hint.provider": "Provider",
+  "totp.confirm": "Does this code match your authenticator?",
+  "totp.expires": "Expires in {seconds}s",
+  "qr.initial": "Position the QR code on your screen, then click Scan",
+  "qr.scanning": "Scanning...",
+  "qr.error.screenshot": "Screenshot failed: {error}. Ensure xdg-desktop-portal is running.",
+  "qr.error.helper": "Screenshot helper panicked.",
+  "qr.error.timeout": "Screenshot timed out. Portal may be unresponsive.",
+  "qr.error.not_found": "No otpauth:// QR code found on screen. Try again."
+}

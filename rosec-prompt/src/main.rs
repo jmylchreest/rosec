@@ -48,6 +48,7 @@
 
 mod gui;
 mod helpers;
+mod i18n;
 mod output;
 mod request;
 mod sandbox;
