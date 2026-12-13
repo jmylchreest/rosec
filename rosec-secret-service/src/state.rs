@@ -3291,6 +3291,7 @@ mod tests {
         auth_hangs: bool,
         legacy_suspension: bool,
         repair_test: bool,
+        missing_snapshot: bool,
         slot_repaired: AtomicBool,
         grant_calls: AtomicUsize,
         local_calls: AtomicUsize,
@@ -3397,6 +3398,10 @@ mod tests {
             } else {
                 std::time::Duration::from_secs(30)
             }
+        }
+
+        fn has_login_password_snapshot(&self) -> bool {
+            !self.sync.as_ref().is_some_and(|s| s.missing_snapshot)
         }
 
         fn login_password_slot_active(&self) -> Result<bool, ProviderError> {
@@ -3694,15 +3699,111 @@ mod tests {
         (tty, responder)
     }
 
+    fn unlock_terminal(
+        provider_answer: &'static [u8],
+        answer: &'static str,
+    ) -> (std::fs::File, std::thread::JoinHandle<Vec<u8>>) {
+        use std::io::{Read, Write};
+        use std::os::fd::{AsRawFd, FromRawFd};
+        let (master, slave) = crate::tty::tests::openpty_pair();
+        // SAFETY: openpty_pair transfers ownership of both descriptors.
+        let mut terminal = unsafe { std::fs::File::from_raw_fd(master) };
+        let slave = unsafe { std::fs::File::from_raw_fd(slave) };
+        let thread = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            let mut b = [0];
+            while terminal.read(&mut b).is_ok_and(|n| n == 1) {
+                seen.push(b[0]);
+                if seen.ends_with(b"Fixture input: ") {
+                    terminal.write_all(provider_answer).unwrap();
+                }
+                if seen.ends_with(b"Linux login password: ") || seen.ends_with(b"[y/N]: ") {
+                    loop {
+                        // read_hidden deliberately flushes queued input when turning echo off.
+                        let mut mode = std::mem::MaybeUninit::uninit();
+                        if unsafe { libc::tcgetattr(terminal.as_raw_fd(), mode.as_mut_ptr()) } != 0
+                        {
+                            return seen;
+                        }
+                        if unsafe { mode.assume_init() }.c_lflag & libc::ECHO == 0 {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                    writeln!(terminal, "{answer}").unwrap();
+                }
+            }
+            seen
+        });
+        (slave, thread)
+    }
+
+    #[tokio::test]
+    async fn unlock_prompts_only_for_usable_local_snapshots() {
+        use crate::unlock::{CredentialSink, unlock_interactive};
+        use std::os::fd::AsRawFd;
+        for mixed in [false, true] {
+            let mut providers: Vec<Arc<dyn Provider>> = Vec::new();
+            for id in ["paused", "missing", "active"] {
+                if !mixed && id == "active" {
+                    continue;
+                }
+                let control = Arc::new(MockSync {
+                    repair_test: id == "paused",
+                    missing_snapshot: id == "missing",
+                    ..Default::default()
+                });
+                control.locked.store(true, Ordering::SeqCst);
+                if id == "active" {
+                    *control.interactive_local_result.lock().unwrap() = Some(Ok(()));
+                }
+                providers.push(Arc::new(MockProvider {
+                    sync: Some(control),
+                    ..MockProvider::configured(id, &[Capability::LoginPassword])
+                }));
+            }
+            let state = state_with(providers).await;
+            let (tty, thread) = unlock_terminal(b"\n", "entered");
+            let sink = CredentialSink::tty(tty.as_raw_fd(), None);
+            let results = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                unlock_interactive(state, &sink, false),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            drop(tty);
+            let output = String::from_utf8(thread.join().unwrap()).unwrap();
+            let opening = output.split("Sign in to").next().unwrap();
+            assert!(
+                !opening.contains("paused") && !opening.contains("missing"),
+                "{output}"
+            );
+            assert_eq!(opening.contains("active"), mixed);
+            assert_eq!(
+                output.matches("Linux login password").count(),
+                usize::from(mixed)
+            );
+            assert!(!output.contains("No eligible"));
+            assert_eq!(results.iter().filter(|r| r.message == "skipped").count(), 2);
+            assert_eq!(
+                results.iter().filter(|r| r.success).count(),
+                usize::from(mixed)
+            );
+        }
+    }
+
     #[tokio::test]
     async fn suspended_unlock_restores_only_after_consent_and_pam_verification() {
         use crate::unlock::{CredentialSink, guided_sign_in};
-        use std::io::{Read, Write};
-        use std::os::fd::{AsRawFd, FromRawFd};
-        for (answer, pam_ok) in [
-            ("", true),
-            ("fixture-linux", false),
-            ("fixture-linux", true),
+        use std::os::fd::AsRawFd;
+        for (reuse, answer, pam_ok) in [
+            (false, "", true),
+            (false, "fixture-linux", false),
+            (false, "fixture-linux", true),
+            (true, "", true),
+            (true, "y", false),
+            (true, "yes", true),
         ] {
             let control = Arc::new(MockSync {
                 repair_test: true,
@@ -3714,38 +3815,9 @@ mod tests {
                 ..MockProvider::configured("work", &[Capability::LoginPassword])
             });
             let state = state_with(vec![Arc::clone(&provider)]).await;
-            let (master, slave) = crate::tty::tests::openpty_pair();
-            // SAFETY: openpty_pair transfers ownership of both descriptors.
-            let mut terminal = unsafe { std::fs::File::from_raw_fd(master) };
-            let slave = unsafe { std::fs::File::from_raw_fd(slave) };
-            let thread = std::thread::spawn(move || {
-                let mut seen = Vec::new();
-                let mut b = [0];
-                while terminal.read(&mut b).is_ok_and(|n| n == 1) {
-                    seen.push(b[0]);
-                    if seen.ends_with(b"Fixture input: ") {
-                        terminal.write_all(b"provider-only\n").unwrap();
-                    }
-                    if seen.ends_with(b"Linux login password: ") {
-                        loop {
-                            // read_hidden deliberately flushes queued input when turning echo off.
-                            let mut mode = std::mem::MaybeUninit::uninit();
-                            if unsafe { libc::tcgetattr(terminal.as_raw_fd(), mode.as_mut_ptr()) }
-                                != 0
-                            {
-                                return seen;
-                            }
-                            if unsafe { mode.assume_init() }.c_lflag & libc::ECHO == 0 {
-                                break;
-                            }
-                            std::thread::sleep(std::time::Duration::from_millis(1));
-                        }
-                        writeln!(terminal, "{answer}").unwrap();
-                    }
-                }
-                seen
-            });
+            let (slave, thread) = unlock_terminal(b"provider-only\n", answer);
             let sink = CredentialSink::tty(slave.as_raw_fd(), None);
+            let mut login = reuse.then(|| "fixture-linux".to_string().into());
             let verified = AtomicBool::new(false);
             let message = tokio::time::timeout(
                 std::time::Duration::from_secs(5),
@@ -3754,6 +3826,7 @@ mod tests {
                     &sink,
                     &provider,
                     "Login-password unlock is paused.",
+                    &mut login,
                     async |password: &str| {
                         assert_eq!(password, "fixture-linux");
                         verified.store(true, Ordering::SeqCst);
@@ -3767,7 +3840,12 @@ mod tests {
             .unwrap();
             drop(slave);
             let output = String::from_utf8(thread.join().unwrap()).unwrap();
-            assert!(output.contains("unlocked for this session"));
+            assert!(output.contains("Enter to skip"), "{output}");
+            assert_eq!(output.contains("[y/N]"), reuse);
+            assert_eq!(output.contains("Linux login password: "), !reuse);
+            assert!(!output.contains("Press Enter with"));
+            assert!(!output.contains("Vault unlocked."));
+            assert_eq!(output.matches("Sign in to").count(), 1);
             assert_eq!(verified.load(Ordering::SeqCst), !answer.is_empty());
             assert_eq!(
                 control.slot_repaired.load(Ordering::SeqCst),
@@ -3782,7 +3860,7 @@ mod tests {
                 } else if answer.is_empty() {
                     "paused"
                 } else {
-                    "ready to use"
+                    "Linux login unlock restored"
                 }),
                 "{message}"
             );
@@ -3895,7 +3973,10 @@ mod tests {
             let results = unlock_entered_password(
                 &state,
                 &sink,
-                providers,
+                providers
+                    .into_iter()
+                    .map(crate::unlock::UnlockTarget::new)
+                    .collect(),
                 Some("entered".to_owned().into()),
                 local_only,
             )
@@ -4312,7 +4393,7 @@ mod tests {
         let result = unlock_entered_password(
             &state,
             &sink,
-            vec![provider],
+            vec![crate::unlock::UnlockTarget::new(provider)],
             Some("local-only-secret".to_owned().into()),
             false,
         )
@@ -4370,7 +4451,7 @@ mod tests {
                     let results = unlock_entered_password(
                         &state,
                         &sink,
-                        vec![provider],
+                        vec![crate::unlock::UnlockTarget::new(provider)],
                         Some("entered".to_string().into()),
                         false,
                     )
