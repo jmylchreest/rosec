@@ -22,7 +22,7 @@ sha2 = { workspace = true }
 aes = { workspace = true }
 cbc = { workspace = true }
 hkdf = { workspace = true }
-crypto-bigint = { version = "=0.7.11", features = ["zeroize"] }
+crypto-bigint = { version = "=0.7.12", features = ["zeroize"] }
 rand = { workspace = true }
 futures-util = { workspace = true }
 libc = { workspace = true }
