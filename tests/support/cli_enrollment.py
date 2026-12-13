@@ -64,6 +64,8 @@ def answer(terminal, prompt, password):
     while prompt not in output:
         try:
             output += os.read(terminal, 4096)
+            if prompt == b"Master Password" and b"Linux login password:" in output:
+                raise RuntimeError("Unexpected Linux password prompt before provider sign-in")
         except OSError as error:
             if error.errno != errno.EIO:
                 raise
@@ -104,8 +106,8 @@ else:
             if guided:
                 run_interactive(
                     ["unlock"],
-                    [(b"Linux login password", b"fixture-login"),
-                     (b"Master Password", master_password),
+                    # The only provider is suspended, so sign in before offering repair.
+                    [(b"Master Password", master_password),
                      (b"Linux login password", b"" if sys.argv[1] == "guided-skip" else b"fixture-login")],
                 )
                 if (server.password_grants, server.rejected_password_grants) != (1, 0):
