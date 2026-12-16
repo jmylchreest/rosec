@@ -48,6 +48,8 @@ pub struct SshManager {
     fuse: Mutex<MountState>,
     ssh_dir: PathBuf,
     agent_sock: PathBuf,
+    // Drop after the mount so a new daemon cannot race the old unmount.
+    _ownership: Option<Arc<AgentLock>>,
 }
 
 impl std::fmt::Debug for SshManager {
@@ -58,10 +60,23 @@ impl std::fmt::Debug for SshManager {
     }
 }
 
+#[derive(Debug)]
+struct AgentLock(std::fs::File);
+
+impl Drop for AgentLock {
+    fn drop(&mut self) {
+        // A concurrent fork can temporarily retain the open file description
+        // until exec. Release explicitly so the next startup can claim it now.
+        if let Err(error) = self.0.unlock() {
+            warn!(%error, "failed to release SSH agent lock");
+        }
+    }
+}
+
 /// D-Bus name ownership is per bus, but several buses can share a runtime
 /// directory. Serialize stale socket recovery and keep the lock for the
 /// listener lifetime. Never unlink the lock file, even after shutdown.
-async fn claim_agent_socket(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+async fn claim_agent_socket(path: &std::path::Path) -> std::io::Result<AgentLock> {
     use std::io::{Error, ErrorKind};
     use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 
@@ -72,6 +87,7 @@ async fn claim_agent_socket(path: &std::path::Path) -> std::io::Result<std::fs::
         .mode(0o600)
         .open(path.with_extension("sock.lock"))?;
     lock.try_lock()?;
+    let lock = AgentLock(lock);
 
     // Older daemons do not hold the lock. Only a refused connection to
     // the same socket is evidence that it is safe to recover the path.
@@ -144,7 +160,7 @@ impl SshManager {
         }
 
         let ownership = match claim_agent_socket(&agent_sock).await {
-            Ok(lock) => lock,
+            Ok(lock) => Arc::new(lock),
             Err(error) => {
                 warn!(path = %agent_sock.display(), %error, "cannot claim SSH agent socket, disabling SSH agent and FUSE");
                 return None;
@@ -156,9 +172,17 @@ impl SshManager {
         {
             let agent =
                 SshAgent::new(Arc::clone(&store), agent_sock.clone()).with_confirm(confirm_cb);
+            let serve = match agent.bind() {
+                Ok(serve) => serve,
+                Err(error) => {
+                    warn!(%error, "SSH agent bind failed, disabling SSH agent and FUSE");
+                    return None;
+                }
+            };
+            let listener_lock = Arc::clone(&ownership);
             tokio::spawn(async move {
-                let _ownership = ownership;
-                if let Err(e) = agent.listen().await {
+                let _ownership = listener_lock;
+                if let Err(e) = serve.await {
                     warn!("SSH agent listener exited: {e}");
                 }
             });
@@ -175,6 +199,7 @@ impl SshManager {
             }),
             ssh_dir,
             agent_sock,
+            _ownership: Some(ownership),
         })
     }
 
@@ -482,18 +507,40 @@ mod socket_tests {
     }
 
     #[tokio::test]
-    async fn preserve_live_legacy_listener_and_recover_after_exit() {
+    async fn preserve_live_legacy_listener() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("agent.sock");
-        let listener = UnixListener::bind(&path).unwrap();
+        let _listener = UnixListener::bind(&path).unwrap();
         assert_eq!(
             claim_agent_socket(&path).await.unwrap_err().kind(),
             std::io::ErrorKind::AddrInUse
         );
         UnixStream::connect(&path).unwrap();
-        drop(listener);
+    }
+
+    #[tokio::test]
+    async fn recover_stale_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.sock");
+        // Bind without listening so even a concurrently forked process
+        // cannot keep a listener alive through an inherited descriptor.
+        tokio::net::UnixSocket::new_stream()
+            .unwrap()
+            .bind(&path)
+            .unwrap();
         let _owner = claim_agent_socket(&path).await.unwrap();
         UnixListener::bind(&path).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires host /dev/fuse and fusermount3"]
+    fn mounted_fuse_preserves_agent_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.sock");
+        let mount = rosec_fuse::mount(&dir.path().join("mount"), path.clone()).unwrap();
+        let _replacement = UnixListener::bind(&path).unwrap();
+        drop(mount);
+        UnixStream::connect(&path).unwrap();
     }
 
     #[tokio::test]
@@ -525,6 +572,7 @@ mod revocation_tests {
             }),
             ssh_dir: PathBuf::new(),
             agent_sock: PathBuf::new(),
+            _ownership: None,
         });
         let provider = Arc::new(DelayedProvider {
             locked: false.into(),
@@ -572,6 +620,7 @@ mod revocation_tests {
             }),
             ssh_dir: mountpoint.clone(),
             agent_sock: temp.path().join("agent.sock"),
+            _ownership: None,
         });
         let provider = Arc::new(DelayedProvider {
             locked: false.into(),
@@ -689,6 +738,7 @@ mod keepassxc_tests {
             }),
             ssh_dir: temp.path().join("ssh"),
             agent_sock: socket.clone(),
+            _ownership: None,
         };
         manager.register_provider(&provider);
         assert_eq!(provider.list_ssh_keys().await.unwrap().len(), 2);
