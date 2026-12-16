@@ -58,6 +58,47 @@ impl std::fmt::Debug for SshManager {
     }
 }
 
+/// D-Bus name ownership is per bus, but several buses can share a runtime
+/// directory. Serialize stale socket recovery and keep the lock for the
+/// listener lifetime. Never unlink the lock file, even after shutdown.
+async fn claim_agent_socket(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::io::{Error, ErrorKind};
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
+
+    let lock = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .open(path.with_extension("sock.lock"))?;
+    lock.try_lock()?;
+
+    // Older daemons do not hold the lock. Only a refused connection to
+    // the same socket is evidence that it is safe to recover the path.
+    let original = match path.symlink_metadata() {
+        Ok(meta) if meta.file_type().is_socket() => meta,
+        Ok(_) => return Err(Error::new(ErrorKind::AlreadyExists, "not a socket")),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(lock),
+        Err(e) => return Err(e),
+    };
+    match tokio::time::timeout(
+        Duration::from_secs(1),
+        tokio::net::UnixStream::connect(path),
+    )
+    .await?
+    {
+        Ok(_) => return Err(ErrorKind::AddrInUse.into()),
+        Err(e) if e.kind() == ErrorKind::ConnectionRefused => {}
+        Err(e) => return Err(e),
+    }
+    let current = path.symlink_metadata()?;
+    if (original.dev(), original.ino()) != (current.dev(), current.ino()) {
+        return Err(ErrorKind::AddrInUse.into());
+    }
+    std::fs::remove_file(path)?;
+    Ok(lock)
+}
+
 impl SshManager {
     pub fn register_provider(&self, provider: &Arc<dyn Provider>) {
         self.gate.register(provider);
@@ -102,12 +143,13 @@ impl SshManager {
             return None;
         }
 
-        // Remove stale socket from a previous run.
-        if agent_sock.exists()
-            && let Err(e) = std::fs::remove_file(&agent_sock)
-        {
-            warn!(path = %agent_sock.display(), "failed to remove stale agent socket: {e}");
-        }
+        let ownership = match claim_agent_socket(&agent_sock).await {
+            Ok(lock) => lock,
+            Err(error) => {
+                warn!(path = %agent_sock.display(), %error, "cannot claim SSH agent socket, disabling SSH agent and FUSE");
+                return None;
+            }
+        };
 
         let store = KeyStore::new();
 
@@ -115,6 +157,7 @@ impl SshManager {
             let agent =
                 SshAgent::new(Arc::clone(&store), agent_sock.clone()).with_confirm(confirm_cb);
             tokio::spawn(async move {
+                let _ownership = ownership;
                 if let Err(e) = agent.listen().await {
                     warn!("SSH agent listener exited: {e}");
                 }
@@ -421,6 +464,50 @@ pub(super) async fn confirm_sign(
         "confirm_mode": true,
     });
     prompt.confirm_request(request_json).await
+}
+
+#[cfg(test)]
+mod socket_tests {
+    use super::claim_agent_socket;
+    use std::os::unix::net::{UnixListener, UnixStream};
+
+    #[tokio::test]
+    async fn concurrent_startup_cannot_claim_socket_before_bind() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.sock");
+        let owner = claim_agent_socket(&path).await.unwrap();
+        assert!(claim_agent_socket(&path).await.is_err());
+        drop(owner);
+        claim_agent_socket(&path).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn preserve_live_legacy_listener_and_recover_after_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        assert_eq!(
+            claim_agent_socket(&path).await.unwrap_err().kind(),
+            std::io::ErrorKind::AddrInUse
+        );
+        UnixStream::connect(&path).unwrap();
+        drop(listener);
+        let _owner = claim_agent_socket(&path).await.unwrap();
+        UnixListener::bind(&path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn preserve_unexpected_files_and_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.sock");
+        std::fs::write(&path, "keep").unwrap();
+        assert!(claim_agent_socket(&path).await.is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "keep");
+        let link = dir.path().join("link.sock");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert!(claim_agent_socket(&link).await.is_err());
+        assert!(link.is_symlink());
+    }
 }
 
 #[cfg(test)]
