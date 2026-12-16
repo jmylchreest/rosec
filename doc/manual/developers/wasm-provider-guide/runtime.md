@@ -259,7 +259,7 @@ filesystem containing `$XDG_DATA_HOME/rosec` (default `~/.local/share/rosec`) to
 support `renameat2` with `RENAME_NOREPLACE`. Reading an existing key does not
 require this support.
 
-The shared runtime requires Rust 1.96. Default guest calls retain a 180-second
+The shared runtime requires Rust 1.97. Default guest calls retain a 180-second
 execution limit for slow KeePass KDFs; callers allow another five seconds. Proton
 uses 60/65 seconds and an 8 MiB response cap. Blocking HTTP requests have a
 10-second cap within the guest execution deadline. A request timeout returns

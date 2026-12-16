@@ -13,7 +13,7 @@ archive. See `rosec-protonpass/UPSTREAM.txt` for provenance and distribution ins
 ## Development checks
 
 Run these commands from the repository root. Rust with the `wasm32-wasip1` target
-and Rust 1.96 or newer for the native host are required. The fixture feature is off by default and must not be distributed.
+and Rust 1.97 or newer for the native host are required. The fixture feature is off by default and must not be distributed.
 
 ```sh
 # Production endpoint restrictions; distinct output avoids confusing test builds.
