@@ -5,9 +5,13 @@ pub struct PrivateBus {
 }
 impl PrivateBus {
     pub fn new() -> Self {
+        Self::with_args(&[])
+    }
+    pub fn with_args(args: &[&str]) -> Self {
         use std::io::BufRead;
         let child = std::process::Command::new("dbus-daemon")
             .args(["--session", "--nofork", "--print-address=1"])
+            .args(args)
             .stdout(std::process::Stdio::piped())
             .spawn()
             .expect("start private test bus (requires dbus-daemon)");
