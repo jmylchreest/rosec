@@ -339,34 +339,6 @@ async fn run() -> Result<()> {
         });
     }
 
-    // When running on a private bus, spawn a watcher that polls for the
-    // session bus and migrates to it when available.
-    #[cfg(feature = "private-socket")]
-    if let bus::BusMode::Private { ref socket_path } = bus_mode {
-        if bus_config.no_migrate {
-            tracing::info!(
-                socket = %socket_path.display(),
-                "rosecd ready on private bus (migration disabled)"
-            );
-        } else {
-            tracing::info!(
-                socket = %socket_path.display(),
-                interval_ms = bus_config.migrate_interval.as_millis() as u64,
-                "rosecd ready on private bus, watching for session bus"
-            );
-            let watcher_state = Arc::clone(&state);
-            let interval = bus_config.migrate_interval;
-            tokio::spawn(async move {
-                bus::session_bus_watcher(watcher_state, interval).await;
-            });
-        }
-    } else {
-        tracing::info!("rosecd ready on session bus");
-    }
-
-    #[cfg(not(feature = "private-socket"))]
-    tracing::info!("rosecd ready on session bus");
-
     // Config file watcher — hot-reload providers when config.toml changes.
     {
         let watch_state = Arc::clone(&state);
@@ -406,8 +378,41 @@ async fn run() -> Result<()> {
     let autolock_totp = totp_manager.clone();
     tokio::spawn(autolock_loop(autolock_state, autolock_ssh, autolock_totp));
 
-    shutdown_signal().await;
-    tracing::info!("received shutdown signal, locking all providers before exit");
+    let bus_closed = async {
+        // Follow migration before watching the serving connection. A failed name
+        // claim leaves the private broker active.
+        #[cfg(feature = "private-socket")]
+        if let bus::BusMode::Private { ref socket_path } = bus_mode {
+            if bus_config.no_migrate {
+                tracing::info!(
+                    socket = %socket_path.display(),
+                    "rosecd ready on private bus (migration disabled)"
+                );
+            } else {
+                tracing::info!(
+                    socket = %socket_path.display(),
+                    interval_ms = bus_config.migrate_interval.as_millis() as u64,
+                    "rosecd ready on private bus, watching for session bus"
+                );
+                tokio::select! {
+                    _ = conn.closed() => return,
+                    _ = bus::session_bus_watcher(Arc::clone(&state), bus_config.migrate_interval) => {}
+                }
+            }
+        } else {
+            tracing::info!("rosecd ready on session bus");
+        }
+
+        #[cfg(not(feature = "private-socket"))]
+        tracing::info!("rosecd ready on session bus");
+
+        state.conn().closed().await;
+    };
+    tokio::select! {
+        _ = shutdown_signal() => tracing::info!("received shutdown signal"),
+        _ = bus_closed => tracing::info!("serving D-Bus connection closed"),
+    }
+    tracing::info!("locking all providers before exit");
     if let Some(ref sm) = ssh_manager {
         sm.clear();
     }
