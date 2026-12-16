@@ -29,34 +29,34 @@ exclude = [
 [workspace.package]
 version = "0.2.2"
 edition = "2024"
-rust-version = "1.96"
+rust-version = "1.97"
 license = "MIT"
 repository = "https://github.com/jmylchreest/rosec"
 
 [workspace.dependencies]
 anyhow = "1.0.105"
 thiserror = "2.0.21"
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
-tracing = "0.1.44"
-tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter", "fmt"] }
 async-trait = "0.1.92"
 zeroize = { version = "1.9.2", features = ["serde"] }
 iced = { version = "0.14.0", default-features = false, features = ["tiny-skia", "tokio", "x11", "wayland", "advanced", "advanced-shaping"] }
-tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "time", "sync", "signal", "process"] }
+tokio = { version = "1.54.2", features = ["macros", "rt-multi-thread", "time", "sync", "signal", "process"] }
 wait-timeout = "0.2"
 landlock = "0.4.8"
 crossbeam-channel = "0.5"
 toml = "1.2.3"
 sha1 = "0.11.0"
-sha2 = "0.11.2"
+sha2 = "0.11.3"
 data-encoding = "2.11.1"
 aes = { version = "0.9.4", features = ["zeroize"] }
 cbc = { version = "0.2.1", features = ["alloc", "zeroize"] }
 hmac = "0.13.0"
 hkdf = "0.13.0"
 base64 = "0.23.1"
-rand = "0.10.4"
+rand = "0.10.5"
 block-padding = "0.4.2"
 num-bigint = "0.5.1"
 libc = "0.2"
@@ -66,7 +66,7 @@ tokio-websockets = { version = "0.13", features = ["client", "rustls-native-root
 wildmatch = "2.7.0"
 chrono = { version = "0.4", features = ["serde"] }
 semver = { version = "1", features = ["serde"] }
-minisign = "0.10"
+minisign = "0.11"
 minisign-verify = "0.3"
 pbkdf2 = "0.13.0"
 tempfile = "3"
@@ -74,12 +74,12 @@ clap = { version = "4", features = ["derive", "wrap_help"] }
 url = "2"
 
 # Hoisted from per-crate declarations to ensure version consistency
-zbus = { version = "6.5.0", features = ["tokio"] }
+zbus = { version = "6.6.0", features = ["tokio"] }
 uuid = { version = "1.29.3", features = ["v4"] }
 notify = "9"
 busd = "0.8"
 ssh-key = { version = "0.7.0", features = ["crypto", "encryption"] }
-fuser = "0.19.0"
+fuser = "0.20.0"
 signature = "3.0.0"
 
 # Dev dependencies for git hooks

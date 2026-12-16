@@ -797,7 +797,8 @@ mod tests {
 
     fn signed_bundle(dir: &Path, kind: &str) -> (PluginBundle, String) {
         let wasm = write_bundle(dir, kind);
-        let kp = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+        let kp = minisign::KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519)
+            .unwrap();
         PluginBundle::load(&wasm)
             .unwrap()
             .sign_with(&kp.sk, None)
@@ -806,7 +807,7 @@ mod tests {
     }
 
     fn other_key() -> String {
-        minisign::KeyPair::generate_unencrypted_keypair()
+        minisign::KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519)
             .unwrap()
             .pk
             .to_base64()

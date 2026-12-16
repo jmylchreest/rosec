@@ -136,8 +136,9 @@ fn keygen(args: &KeygenArgs) -> Result<()> {
     // with `rsign generate -W`, so keys move freely between this tool and
     // rsign. The "encrypted" generator is also the one that writes the key
     // checksum serialization depends on.
-    let keypair = KeyPair::generate_encrypted_keypair(Some(password))
-        .map_err(|e| anyhow::anyhow!("keypair generation failed: {e}"))?;
+    let keypair =
+        KeyPair::generate_encrypted_keypair(minisign::KeyAlgorithm::Ed25519, Some(password))
+            .map_err(|e| anyhow::anyhow!("keypair generation failed: {e}"))?;
 
     let comment = format!("rosec WASM plugin signing key: {}", args.prefix);
     let sk_box = keypair
@@ -428,7 +429,7 @@ mod tests {
     fn sign_verify_roundtrip() {
         let dir = tempfile::tempdir().unwrap();
         let wasm = write_bundle(dir.path(), "test_plugin", "test");
-        let kp = KeyPair::generate_unencrypted_keypair().unwrap();
+        let kp = KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519).unwrap();
         sign_bundle(&wasm, &kp.sk);
 
         let bundle = PluginBundle::load(&wasm).unwrap();
@@ -441,7 +442,7 @@ mod tests {
     fn tampered_policy_fails_verification() {
         let dir = tempfile::tempdir().unwrap();
         let wasm = write_bundle(dir.path(), "test_plugin", "test");
-        let kp = KeyPair::generate_unencrypted_keypair().unwrap();
+        let kp = KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519).unwrap();
         sign_bundle(&wasm, &kp.sk);
 
         // Tamper: policy grants an extra host after signing.
@@ -459,7 +460,7 @@ mod tests {
     fn tampered_wasm_fails_verification() {
         let dir = tempfile::tempdir().unwrap();
         let wasm = write_bundle(dir.path(), "test_plugin", "test");
-        let kp = KeyPair::generate_unencrypted_keypair().unwrap();
+        let kp = KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519).unwrap();
         sign_bundle(&wasm, &kp.sk);
 
         std::fs::write(&wasm, b"\0asm-DIFFERENT-module").unwrap();
@@ -472,10 +473,10 @@ mod tests {
     fn wrong_key_fails_verification() {
         let dir = tempfile::tempdir().unwrap();
         let wasm = write_bundle(dir.path(), "test_plugin", "test");
-        let kp = KeyPair::generate_unencrypted_keypair().unwrap();
+        let kp = KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519).unwrap();
         sign_bundle(&wasm, &kp.sk);
 
-        let other = KeyPair::generate_unencrypted_keypair().unwrap();
+        let other = KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519).unwrap();
         let bundle = PluginBundle::load(&wasm).unwrap();
         assert!(bundle.verify_signature_with(&other.pk.to_base64()).is_err());
     }
@@ -516,7 +517,7 @@ mod tests {
     /// dialect; load_secret_key falls back to the no-KDF path for them.
     #[test]
     fn loads_kdf_none_key_via_fallback() {
-        let kp = KeyPair::generate_unencrypted_keypair().unwrap();
+        let kp = KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let key_path = dir.path().join("unencrypted.key");
         std::fs::write(&key_path, kp.sk.to_box(None).unwrap().into_string()).unwrap();

@@ -4,9 +4,9 @@ runs:
   using: composite
   steps:
     - uses: dtolnay/rust-toolchain@stable
-    - uses: jmylchreest/colophon@b58cf99d7c2330eb8d7cbc8c502f56a297aeb319
+    - uses: jmylchreest/colophon@d1cdef5927ae59bd0487b30b77fafc2077d7b32f
       with:
-        version: v0.0.38
+        version: v0.0.49
     - name: Render and verify Pages
       shell: bash
       env:
