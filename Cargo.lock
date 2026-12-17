@@ -4224,7 +4224,7 @@ dependencies = [
 
 [[package]]
 name = "rosec"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -4252,14 +4252,14 @@ dependencies = [
 
 [[package]]
 name = "rosec-cli-spec"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "clap",
 ]
 
 [[package]]
 name = "rosec-core"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "aes",
  "anyhow",
@@ -4292,7 +4292,7 @@ dependencies = [
 
 [[package]]
 name = "rosec-events"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "rosec-core",
  "tokio",
@@ -4300,7 +4300,7 @@ dependencies = [
 
 [[package]]
 name = "rosec-fuse"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "anyhow",
  "fuser",
@@ -4314,7 +4314,7 @@ dependencies = [
 
 [[package]]
 name = "rosec-gendoc"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "anyhow",
  "clap",
@@ -4330,7 +4330,7 @@ dependencies = [
 
 [[package]]
 name = "rosec-pam"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "anyhow",
  "libc",
@@ -4344,7 +4344,7 @@ dependencies = [
 
 [[package]]
 name = "rosec-prompt"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "anyhow",
  "ashpd",
@@ -4364,7 +4364,7 @@ dependencies = [
 
 [[package]]
 name = "rosec-secret-service"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "aes",
  "anyhow",
@@ -4394,7 +4394,7 @@ dependencies = [
 
 [[package]]
 name = "rosec-ssh-agent"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "anyhow",
  "libc",
@@ -4409,7 +4409,7 @@ dependencies = [
 
 [[package]]
 name = "rosec-tools"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "anyhow",
  "clap",
@@ -4425,7 +4425,7 @@ dependencies = [
 
 [[package]]
 name = "rosec-uhid"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4446,7 +4446,7 @@ dependencies = [
 
 [[package]]
 name = "rosec-vault"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "aes",
  "anyhow",
@@ -4473,7 +4473,7 @@ dependencies = [
 
 [[package]]
 name = "rosec-wasm"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "aes",
  "anyhow",
@@ -4516,7 +4516,7 @@ dependencies = [
 
 [[package]]
 name = "rosecd"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "anyhow",
  "async-trait",

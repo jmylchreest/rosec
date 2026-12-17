@@ -421,7 +421,7 @@ dependencies = [
 
 [[package]]
 name = "rosec-bitwarden-sm"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "aes",
  "base64 0.23.1",
