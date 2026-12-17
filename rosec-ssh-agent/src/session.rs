@@ -2,6 +2,7 @@
 
 use std::future::Future;
 use std::io;
+use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, RwLock};
@@ -20,6 +21,25 @@ use crate::protocol::{self, Backend, Identity, RSA_SHA2_256, RSA_SHA2_512, SignR
 /// Returns `true` to allow the signing operation, `false` to deny it.
 pub type ConfirmCallback =
     Arc<dyn Fn(String, String) -> Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync>;
+
+/// Remove only the socket bound by this listener, including on task cancellation.
+/// A replacement at the same path belongs to a different listener.
+struct BoundSocket {
+    path: PathBuf,
+    device: u64,
+    inode: u64,
+}
+
+impl Drop for BoundSocket {
+    fn drop(&mut self) {
+        if let Ok(meta) = self.path.symlink_metadata()
+            && (meta.dev(), meta.ino()) == (self.device, self.inode)
+            && let Err(error) = std::fs::remove_file(&self.path)
+        {
+            warn!(%error, path = %self.path.display(), "failed to remove SSH socket");
+        }
+    }
+}
 
 /// Rosec policy adapter for the Unix SSH agent server.
 #[derive(Clone)]
@@ -126,6 +146,11 @@ impl SshAgent {
 
     /// Bind the Unix socket and start accepting connections.
     pub async fn listen(self) -> anyhow::Result<()> {
+        self.bind()?.await
+    }
+
+    /// Finish binding before the daemon advertises SSH or mounts its export.
+    pub fn bind(self) -> anyhow::Result<impl Future<Output = anyhow::Result<()>> + Send> {
         let bind_result = crate::sandbox::bind_with_tight_umask(|| {
             tokio::net::UnixListener::bind(&self.socket_path)
         });
@@ -133,12 +158,21 @@ impl SshAgent {
         let listener =
             bind_result.with_context(|| format!("bind SSH agent socket {:?}", self.socket_path))?;
 
+        let meta = self.socket_path.symlink_metadata()?;
+        let socket = BoundSocket {
+            path: self.socket_path.clone(),
+            device: meta.dev(),
+            inode: meta.ino(),
+        };
         crate::sandbox::lock_socket_perms(&self.socket_path)
             .with_context(|| format!("chmod 0600 {:?}", self.socket_path))?;
 
-        protocol::serve(listener, self, protocol::Limits::default())
-            .await
-            .context("SSH agent listener")
+        Ok(async move {
+            let _socket = socket;
+            protocol::serve(listener, self, protocol::Limits::default())
+                .await
+                .context("SSH agent listener")
+        })
     }
 }
 
@@ -256,6 +290,23 @@ mod tests {
     use crate::keystore::build_entry;
     use signature::Verifier;
     use ssh_key::{PrivateKey, private::Ed25519Keypair};
+
+    #[tokio::test]
+    async fn listener_cleanup_preserves_replacement_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.sock");
+        let bind = || SshAgent::new(KeyStore::new(), path.clone()).bind();
+        let old = bind().unwrap();
+        assert!(bind().is_err());
+        std::os::unix::net::UnixStream::connect(&path).unwrap();
+
+        std::fs::remove_file(&path).unwrap();
+        let replacement = bind().unwrap();
+        drop(old);
+        std::os::unix::net::UnixStream::connect(&path).unwrap();
+        drop(replacement);
+        assert!(!path.exists());
+    }
 
     #[tokio::test]
     async fn duplicate_key_respects_confirmation_on_either_copy() {

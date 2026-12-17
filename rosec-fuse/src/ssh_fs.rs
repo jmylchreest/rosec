@@ -405,16 +405,13 @@ impl Filesystem for SshFuse {
 
 /// A handle to a mounted FUSE filesystem.
 ///
-/// Dropping this handle unmounts the filesystem via `fusermount3 -u` and
-/// removes the agent socket file.  The `BackgroundSession` drop handles the
-/// kernel-side unmount; we call `fusermount3 -u` as a belt-and-suspenders
-/// cleanup in case the kernel mount outlives the process (e.g. on panic).
+/// The mount owns only the filesystem. Its lifetime is independent of the
+/// SSH listener, which owns the socket named in the generated configuration.
 pub struct MountHandle {
     session: Option<BackgroundSession>,
     /// Shared reference to the filesystem for calling [`SshFuse::update`].
     pub fuse: Arc<SshFuse>,
     mountpoint: PathBuf,
-    agent_sock: PathBuf,
 }
 
 impl std::fmt::Debug for MountHandle {
@@ -436,10 +433,6 @@ impl Drop for MountHandle {
         let _ = std::process::Command::new("fusermount3")
             .args(["-u", self.mountpoint.to_string_lossy().as_ref()])
             .output();
-
-        if self.agent_sock.exists() {
-            let _ = std::fs::remove_file(&self.agent_sock);
-        }
     }
 }
 
@@ -486,7 +479,7 @@ pub fn mount(mountpoint: &Path, agent_sock: PathBuf) -> anyhow::Result<MountHand
         .with_context(|| format!("create FUSE mountpoint {:?}", mountpoint))?;
 
     let keys_by_name_dir = mountpoint.join("keys").join("by-name");
-    let fuse = Arc::new(SshFuse::new(agent_sock.clone(), keys_by_name_dir));
+    let fuse = Arc::new(SshFuse::new(agent_sock, keys_by_name_dir));
 
     let mut config = Config::default();
     config.mount_options = crate::sandbox::mount_options("rosec-ssh");
@@ -514,7 +507,6 @@ pub fn mount(mountpoint: &Path, agent_sock: PathBuf) -> anyhow::Result<MountHand
         session: Some(session),
         fuse,
         mountpoint: mountpoint.to_path_buf(),
-        agent_sock,
     })
 }
 
