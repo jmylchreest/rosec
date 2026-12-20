@@ -30,9 +30,13 @@ podman run --rm -v "$PWD:/src:ro" -w /src docker.io/nixos/nix:2.28.5 \
 ```
 
 The container uses an unsandboxed Nix build. The **Nix packaging** workflow
-in GitHub Actions runs only on manual dispatch. It checks the pinned package
-and providers on x86-64. Select `arm64` for a second native build and test
-on an ARM64 runner. Select `unstable` to check current nixos-unstable on x86-64.
+in GitHub Actions checks the pinned package and providers on native x86-64
+and ARM64 runners when a stable tag such as `v1.2.3` is pushed. Prerelease
+tags and snapshots skip this workflow. It runs independently of release
+publication.
+
+Manual runs default to x86-64. Select `arm64` to include the native ARM64
+runner and `unstable` to check current nixos-unstable on x86-64.
 
 ## Manual NixOS smoke test
 
@@ -42,7 +46,7 @@ On x86-64 Linux with KVM, run the [VM test](smoke.nix) from the repository root.
 nix build -L .#nixos-smoke
 ```
 
-Only the explicit smoke build boots the two VMs. The manual workflow and
+Only the explicit smoke build boots the two VMs. The packaging workflow and
 `nix flake check` run without KVM.
 
 - The [login VM](login.py) exercises on-demand D-Bus activation, portal registration,
@@ -61,7 +65,10 @@ are outside the scope of the test.
 
 ## Update dependencies
 
-Run `nix flake update nixpkgs`, rerun the checks and commit the lockfile.
+Dependabot checks `flake.lock` monthly and opens a PR when the pinned
+nixpkgs input has an update. To test the new pin before merging, run
+**Nix packaging** on the PR branch with `arm64` selected. For an out-of-cycle
+update, run `nix flake update nixpkgs`, rerun the checks and commit the lockfile.
 Keep the provider list in sync with the Justfile and the VM assertions.
 The package version comes from Cargo.toml. Each guest has its own Cargo.lock.
 
