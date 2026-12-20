@@ -4337,6 +4337,7 @@ dependencies = [
  "nix",
  "rosec-core",
  "rustix 1.1.6",
+ "tempfile",
  "tokio",
  "zbus",
  "zeroize",
