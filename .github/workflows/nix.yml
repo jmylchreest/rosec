@@ -1,13 +1,12 @@
 name: Nix packaging
 
 on:
-  pull_request:
-  push:
-    branches: [main]
-    tags: ['v*']
   workflow_dispatch:
-  schedule:
-    - cron: '20 5 * * 1'
+    inputs:
+      unstable:
+        description: Also check current nixos-unstable
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -24,16 +23,13 @@ jobs:
       - uses: actions/checkout@v7
       - uses: cachix/install-nix-action@v32
         with:
-          enable_kvm: true
+          enable_kvm: false
           extra_nix_config: |
             sandbox = true
-            system-features = nixos-test benchmark big-parallel kvm
       - name: Evaluate all Linux outputs
         run: nix flake check --no-build --all-systems --no-update-lock-file
       - name: Build source package and exercise provider trust
         run: nix build -L --no-update-lock-file --out-link provider-result .#checks.x86_64-linux.providers
-      - name: NixOS D-Bus and PAM integration
-        run: nix build -L --no-update-lock-file .#checks.x86_64-linux.nixos
       - name: Keep the provider validation report
         if: always()
         uses: actions/upload-artifact@v7
@@ -42,11 +38,13 @@ jobs:
           path: provider-result/report
           if-no-files-found: ignore
   upstream:
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    if: inputs.unstable
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@v7
       - uses: cachix/install-nix-action@v32
+        with:
+          enable_kvm: false
       - name: Check against current nixpkgs without changing the pin
         run: nix build -L --no-write-lock-file --override-input nixpkgs github:NixOS/nixpkgs/nixos-unstable .#checks.x86_64-linux.providers

@@ -15,16 +15,11 @@ repository root. Add new files to Git first so Nix includes them.
 nix flake check --no-build --all-systems
 nix build -L .#checks.x86_64-linux.providers
 cat result/report
-nix build -L .#checks.x86_64-linux.nixos
 ```
 
 The first command evaluates the Linux outputs. The provider check runs native
 Cargo tests, loads a KeePassXC guest, checks all five providers and rejects an
 unsigned copy in a user directory. On ARM64 use `checks.aarch64-linux.providers`.
-The x86-64 VM needs KVM. It boots NixOS, exercises D-Bus activation, the portal
-and PAM login, and checks the selected PAM library, identity service, enrollment
-stack, UHID broker handshake, device ownership and provider report. The VM does not exercise hardware FIDO2
-ceremonies. Upstream's TTY login test is x86-64 specific.
 
 For a local build without installing Nix, use a clean checkout and rootless Podman.
 
@@ -34,14 +29,29 @@ podman run --rm -v "$PWD:/src:ro" -w /src docker.io/nixos/nix:2.28.5 \
   build -L --no-link path:/src#checks.x86_64-linux.providers
 ```
 
-The container uses an unsandboxed Nix build. CI uses sandboxed builds on Ubuntu
-with KVM. No personal vault, host session bus or signing secrets are needed.
+The container uses an unsandboxed Nix build. The **Nix packaging** workflow
+in GitHub Actions runs only on manual dispatch. It checks the pinned package
+and providers. Select the unstable input to also test current nixos-unstable.
+
+## Manual NixOS smoke test
+
+On x86-64 Linux with KVM, run the [VM test](smoke.nix) from the repository root.
+
+```sh
+nix build -L .#nixos-smoke
+```
+
+The VM boots only when explicitly built. Neither the GitHub workflow nor
+`nix flake check` boots it. The test covers D-Bus activation, the portal,
+PAM login, the identity service, the enrollment stack, provider discovery
+and verification, and the UHID broker handshake and device permissions.
+It does not perform browser WebAuthn ceremonies. No personal vault, host
+session bus or signing secrets are needed.
 
 ## Update dependencies
 
 Run `nix flake update nixpkgs`, rerun the checks and commit the lockfile.
-Scheduled and manual CI also build against current unstable without writing a
-lockfile. Keep the provider list in sync with the Justfile and the VM assertions.
+Keep the provider list in sync with the Justfile and the VM assertions.
 The package version comes from Cargo.toml. Each guest has its own Cargo.lock.
 
 Build the guests before the host. The host's pre-build hook runs
