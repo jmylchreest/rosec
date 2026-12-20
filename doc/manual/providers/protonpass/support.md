@@ -53,7 +53,7 @@ network request fails. Cancellation/traps may prevent remote logout; lock does n
 revoke the registered PAT. Worker cancellation, timeout and malformed responses
 invalidate the guest before later requests can access its state.
 
-The host uses Extism 1.42.0 with Wasmtime 50 (50.0.4 or newer) and requires Rust 1.97 or newer.
+The host uses Extism 1.42.0 with Wasmtime 50 (50.0.5 or newer) and requires Rust 1.97 or newer.
 Both host and guest cap Proton responses at 8 MiB. Guest execution is capped at
 60 seconds, caller waits at 65 seconds, and individual HTTP operations at 10 seconds.
 Secret cleanup covers owned guest allocations and rosec transport buffers, but

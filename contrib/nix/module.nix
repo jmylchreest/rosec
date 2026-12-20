@@ -16,6 +16,13 @@ in {
   config = lib.mkIf cfg.enable {
     services.rosec.package = lib.mkDefault packages.${pkgs.stdenv.hostPlatform.system}.default;
 
+    # SSH and FIDO clients may run before the first Secret Service request.
+    systemd.user.services.rosecd.wantedBy = [ "default.target" ];
+    # Keep the setuid fusermount3 wrapper available in the NixOS unit drop-in.
+    systemd.user.services.rosecd.environment.PATH = lib.mkForce
+      "${config.security.wrapperDir}:/run/current-system/sw/bin";
+    programs.fuse.enable = true;
+
     # Enrollment checks the Unix password without invoking pam_rosec recursively.
     security.pam.services = {
       rosec-enroll.text = builtins.readFile ../pam/rosec-enroll;

@@ -15,7 +15,22 @@ let
       wasm = "${builtins.replaceStrings [ "-" ] [ "_" ] crate}.wasm";
     in pkgs.pkgsCross.wasi32.rustPlatform.buildRustPackage {
       pname = crate;
-      inherit version src;
+      inherit version;
+      # Each WASI crate has an independent lockfile. Proton Pass also needs
+      # its native dev-dependency manifests for offline Cargo metadata.
+      src = lib.fileset.toSource {
+        root = ../..;
+        fileset = lib.fileset.unions ([
+          (../../. + "/${crate}")
+        ] ++ lib.optionals (name == "protonpass") [
+          ../../Cargo.toml
+          ../../rosec-core/Cargo.toml
+          ../../rosec-core/src/lib.rs
+          ../../rosec-wasm/Cargo.toml
+          ../../rosec-wasm/src/lib.rs
+          ../protonpass-notices.py
+        ]);
+      };
       sourceRoot = "source/${crate}";
       cargoLock.lockFile = ../../. + "/${crate}/Cargo.lock";
       nativeBuildInputs = [ pkgs.lld ] ++ lib.optional (name == "protonpass") pkgs.python3;
@@ -27,12 +42,21 @@ let
         mv $out/bin/${wasm} $out/lib/rosec/providers/
         cp ${wasm}.policy.toml $out/lib/rosec/providers/
         ${lib.optionalString (name == "protonpass") ''
-          python ../contrib/protonpass-notices.py --source-revision ${lib.escapeShellArg revision} \
+          python ../contrib/protonpass-notices.py --omit-source \
             "$out/share/doc/rosec-protonpass"
         ''}
       '';
     }) names;
-  providers = pkgs.symlinkJoin { name = "rosec-providers-${version}"; paths = guests; };
+  # The checkout revision changes even when the guest sources are identical.
+  # Record it when assembling the bundle so guest compilation stays cacheable.
+  providers = pkgs.symlinkJoin {
+    name = "rosec-providers-${version}";
+    paths = guests;
+    postBuild = ''
+      printf 'Source commit: %s\nRepository: https://github.com/jmylchreest/rosec\n' \
+        ${lib.escapeShellArg revision} > "$out/share/doc/rosec-protonpass/SOURCE.txt"
+    '';
+  };
   rosec = pkgs.rustPlatform.buildRustPackage {
     pname = "rosec";
     inherit version src;
@@ -101,7 +125,7 @@ let
     '';
     postCheck = ''
       cargo test --release --locked --offline --target ${pkgs.stdenv.hostPlatform.rust.rustcTarget} \
-        -p rosec-wasm keepassxc_totp -- --ignored
+        --workspace --lib keepassxc_totp -- --ignored
     '';
     postBuild = ''
       make -C contrib/pam ROSEC_PAM_UNLOCK_PATH=$out/libexec/rosec/rosec-pam-unlock

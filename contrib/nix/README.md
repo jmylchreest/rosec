@@ -31,7 +31,8 @@ podman run --rm -v "$PWD:/src:ro" -w /src docker.io/nixos/nix:2.28.5 \
 
 The container uses an unsandboxed Nix build. The **Nix packaging** workflow
 in GitHub Actions runs only on manual dispatch. It checks the pinned package
-and providers. Select the unstable input to also test current nixos-unstable.
+and providers on x86-64. Select `arm64` for a second native build and test
+on an ARM64 runner. Select `unstable` to check current nixos-unstable on x86-64.
 
 ## Manual NixOS smoke test
 
@@ -41,18 +42,31 @@ On x86-64 Linux with KVM, run the [VM test](smoke.nix) from the repository root.
 nix build -L .#nixos-smoke
 ```
 
-The VM boots only when explicitly built. Neither the GitHub workflow nor
-`nix flake check` boots it. The test covers D-Bus activation, the portal,
-PAM login, the identity service, the enrollment stack, provider discovery
-and verification, and the UHID broker handshake and device permissions.
-It does not perform browser WebAuthn ceremonies. No personal vault, host
-session bus or signing secrets are needed.
+Only the explicit smoke build boots the two VMs. The manual workflow and
+`nix flake check` run without KVM.
+
+- The upstream VM exercises on-demand D-Bus activation, portal registration,
+  PAM login, the identity service, provider verification and the UHID broker.
+  It disables automatic startup to exercise D-Bus activation.
+- The [desktop VM](desktop.py) keeps the module defaults. It checks automatic
+  startup with PAM and UHID off, opens a vault written by the pinned nixpkgs
+  release, compares SSH agent and FUSE public keys, checks the TOTP mount,
+  and enrolls a cached Bitwarden fixture for offline unlock.
+
+Tests use disposable accounts and a loopback server. No personal vault,
+host session bus or signing secrets are needed. Browser WebAuthn ceremonies
+are outside the scope of the test.
 
 ## Update dependencies
 
 Run `nix flake update nixpkgs`, rerun the checks and commit the lockfile.
 Keep the provider list in sync with the Justfile and the VM assertions.
 The package version comes from Cargo.toml. Each guest has its own Cargo.lock.
+
+Each guest builds from its own directory. Proton Pass also includes the
+minimal workspace files needed to resolve its native test dependencies.
+The combined bundle adds the source revision after compilation, so a new
+commit alone does not invalidate the five guest builds.
 
 Build the guests before the host. The host's pre-build hook runs
 `rosec-package-wasm manifest` against each guest's immutable store path and
