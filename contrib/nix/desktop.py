@@ -1,5 +1,4 @@
 # Keep this first assertion independent of Secret Service activation and PAM.
-import shlex
 
 
 def alice(command):
@@ -32,7 +31,17 @@ with subtest("Open a vault written by the nixpkgs release after switching to the
         "test \"$(busctl --user --acquired list | awk '/^org.freedesktop.secrets / {print $2}')\" = "
         "\"$(systemctl --user show -p MainPID --value previous-rosecd.service)\""
     ), timeout=30)
-    desktop.succeed(alice("printf upgrade-value | secret-tool store --label=Upgrade application upgrade"))
+    # The old nixpkgs daemon intermittently rejects a libsecret session
+    # before the write. Retry only that legacy error during fixture setup.
+    for attempt in range(12):
+        status, output = desktop.execute(alice(
+            "printf upgrade-value | secret-tool store --label=Upgrade application upgrade 2>&1"
+        ))
+        if status == 0:
+            break
+        assert "client DH public key must be 128 bytes, got 129" in output, output
+    else:
+        raise AssertionError("Could not create the upgrade fixture with the nixpkgs daemon")
     desktop.succeed(alice("systemctl --user stop previous-rosecd.service"))
     desktop.succeed(alice("systemctl --user start rosecd.service"))
     desktop.succeed(alice("secret-tool lookup application upgrade | grep -Fx upgrade-value"))
@@ -47,6 +56,7 @@ with subtest("SSH agent and FUSE exports agree on the generated public key"):
         'cd "$XDG_RUNTIME_DIR/rosec" && mountpoint -q ssh && mountpoint -q totp && '
         'test -d totp/by-name && ' + agent + " | cut -d' ' -f2 | grep -Fxf - <(cut -d' ' -f2 ssh/keys/by-name/SmokeKey.pub)"
     ), timeout=60)
+    desktop.succeed(alice('export SSH_AUTH_SOCK="$XDG_RUNTIME_DIR/rosec/agent.sock"; ssh-add -l'))
 
 
 with subtest("Enroll a cached provider and reopen it offline using the login password"):

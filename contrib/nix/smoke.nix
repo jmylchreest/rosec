@@ -5,10 +5,16 @@ let
     inherit (pkgs) lib;
   };
 in
-# Reuse the contributor's real D-Bus/PAM login test with our checkout.
+# Reuse the nixpkgs login fixture with our checkout.
 pkgs.testers.runNixOSTest {
   imports = [ upstreamTest ];
   defaults = {
+    environment.etc."rosec/local.toml".text = ''
+      [[provider]]
+      id = "local"
+      kind = "local"
+      path = "/home/alice/.local/share/rosec/providers/local.vault"
+    '';
     virtualisation.cores = 4;
     virtualisation.memorySize = 3072;
   };
@@ -16,14 +22,18 @@ pkgs.testers.runNixOSTest {
   nodes.machine = {
     imports = [ module ];
     services.rosec.uhid.enable = true;
-    # Preserve the upstream test of on-demand D-Bus activation after it
-    # creates the vault configuration. The desktop node tests auto-start.
-    systemd.user.services.rosecd.wantedBy = pkgs.lib.mkForce [];
   };
   testScript = pkgs.lib.mkForce ({ nodes, ... }:
-    upstreamTest.testScript { inherit nodes; } + ''
-      with subtest("Login and enrollment use the selected package"):
+    let user = nodes.machine.users.users.alice; in
+    ''
+      login_password = ${builtins.toJSON user.password}
+      login_uid = ${toString user.uid}
+    '' + builtins.readFile ./login.py + ''
+      with subtest("PAM is configured with pam_rosec"):
           stack = machine.succeed("cat /etc/pam.d/login")
+          for phase in ("auth", "password", "session"):
+              assert re.search(rf"^{phase}\s+.*pam_rosec", stack, re.MULTILINE), stack
+      with subtest("Login and enrollment use the selected package"):
           assert stack.count("${rosec}/lib/security/pam_rosec.so") == 3, stack
           machine.succeed("grep -F pam_unix.so /etc/pam.d/rosec-enroll")
           machine.succeed("busctl --system call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus StartServiceByName su org.rosec.PamIdentity1 0")

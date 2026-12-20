@@ -70,6 +70,21 @@ for configuration after enabling the broker. Set `fido2 = true` under `[service]
 in your Rosec configuration and restart `rosecd` to request a virtual device.
 The system option alone leaves the user feature off.
 
+## Use the SSH agent
+
+The NixOS module starts `rosecd` at login. To use its SSH agent in the current
+shell, set the socket and list the available key fingerprints.
+
+```bash
+export SSH_AUTH_SOCK="$XDG_RUNTIME_DIR/rosec/agent.sock"
+ssh-add -l
+```
+
+Add the export to your shell profile to keep using Rosec in new sessions.
+If the agent reports no identities, unlock your vault and check that it contains
+an SSH key. To select keys per host or override an existing `IdentityAgent`
+setting, see [Hooking it up to OpenSSH](../../ssh-agent/#hooking-it-up-to-openssh).
+
 ## Update
 
 ```bash

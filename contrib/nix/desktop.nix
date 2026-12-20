@@ -21,12 +21,6 @@
     "rosec/label-key".source = pkgs.writeShellScript "label-key" ''
       ${pkgs.gnused}/bin/sed -i 's/^label = ""$/label = "SmokeKey"/' "$1"
     '';
-    "rosec/local.toml".text = ''
-      [[provider]]
-      id = "local"
-      kind = "local"
-      path = "/home/alice/.local/share/rosec/providers/local.vault"
-    '';
     "rosec/cached.toml".text = ''
       [[provider]]
       id = "cached"

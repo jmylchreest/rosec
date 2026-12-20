@@ -4,7 +4,7 @@ See the [installation guide](../../doc/manual/installation/nix.md) for the NixOS
 module and CLI. The flake builds the checkout independently of the
 [nixpkgs package](https://github.com/NixOS/nixpkgs/tree/master/pkgs/by-name/ro/rosec).
 Mikilio contributed the original [package, module and VM test](https://github.com/NixOS/nixpkgs/pull/519494).
-We reuse the module and test from the revision in `flake.lock`.
+We reuse the module and login fixture from the revision in `flake.lock`.
 
 ## Test from Linux
 
@@ -45,9 +45,11 @@ nix build -L .#nixos-smoke
 Only the explicit smoke build boots the two VMs. The manual workflow and
 `nix flake check` run without KVM.
 
-- The upstream VM exercises on-demand D-Bus activation, portal registration,
+- The [login VM](login.py) exercises on-demand D-Bus activation, portal registration,
   PAM login, the identity service, provider verification and the UHID broker.
-  It disables automatic startup to exercise D-Bus activation.
+  It stops the daemon to test D-Bus activation, then locks the vault, removes
+  the password helper and ends the session. A fresh TTY login must retrieve
+  the secret with `rosec get --no-unlock` using normal service startup.
 - The [desktop VM](desktop.py) keeps the module defaults. It checks automatic
   startup with PAM and UHID off, opens a vault written by the pinned nixpkgs
   release, compares SSH agent and FUSE public keys, checks the TOTP mount,
