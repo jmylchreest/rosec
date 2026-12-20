@@ -640,18 +640,17 @@ pub(crate) mod tests {
         with_tmp_home(|| {
             let key = derive_cache_key(&test_machine_key(), "pw", "test-prov").unwrap();
             let plaintext = b"opaque cache blob from guest";
+            let before = SystemTime::now();
             let write_time = write_cache_file("test-prov", &key, plaintext).unwrap();
 
             let (recovered, cache_time) = read_cache_file("test-prov", &key, DEFAULT_MAX_CACHE_AGE)
                 .unwrap()
                 .unwrap();
             assert_eq!(recovered.as_slice(), plaintext);
-            // Cache time should be close to write time (within a second).
-            let delta = write_time
-                .duration_since(cache_time)
-                .or_else(|_| cache_time.duration_since(write_time))
-                .unwrap_or(Duration::ZERO);
-            assert!(delta < Duration::from_secs(2));
+            // The stored timestamp has whole-second precision and precedes
+            // sync_all, which can take seconds on a busy build filesystem.
+            let seconds = |t: SystemTime| t.duration_since(UNIX_EPOCH).unwrap().as_secs();
+            assert!((seconds(before)..=seconds(write_time)).contains(&seconds(cache_time)));
         });
     }
 

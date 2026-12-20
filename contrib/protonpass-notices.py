@@ -12,7 +12,7 @@ def run(*args, cwd=None):
     return subprocess.check_output(args, cwd=cwd, text=True)
 
 
-def collect_notices(notices, *, exist_ok=False):
+def collect_notices(notices, *, exist_ok=False, source_revision=None):
     root = Path(__file__).resolve().parents[1]
     guest = root / "rosec-protonpass"
     notices.mkdir(parents=True, exist_ok=exist_ok)
@@ -56,7 +56,7 @@ def collect_notices(notices, *, exist_ok=False):
             shutil.copyfile(path, target)
         inventory.append({k: package[k] for k in ("name", "version", "license", "repository")})
     (notices / "dependencies.json").write_text(json.dumps(inventory, indent=2) + "\n")
-    commit = run("git", "rev-parse", "HEAD", cwd=root).strip()
+    commit = source_revision or run("git", "rev-parse", "HEAD", cwd=root).strip()
     (notices / "SOURCE.txt").write_text(
         f"Source commit: {commit}\nRepository: https://github.com/jmylchreest/rosec\n"
     )
@@ -66,8 +66,9 @@ def collect_notices(notices, *, exist_ok=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("notices", type=Path, help="new output directory")
+    parser.add_argument("--source-revision", help="revision for builds from a source tree without .git")
     args = parser.parse_args()
-    collect_notices(args.notices.resolve())
+    collect_notices(args.notices.resolve(), source_revision=args.source_revision)
 
 
 if __name__ == "__main__":

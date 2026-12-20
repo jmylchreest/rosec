@@ -19,6 +19,10 @@ rosec integrates multiple secret backends into one secure desktop experience on 
 
 ## Install
 
+### Nix and NixOS
+
+[Install with the Rosec flake](doc/manual/installation/nix.md) for all five WASM providers, NixOS service integration and optional PAM unlock and FIDO2 support.
+
 ### Arch Linux (AUR)
 
 ```bash
