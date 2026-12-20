@@ -5,6 +5,10 @@ title: "Installation"
 
 Install the CLI and daemon, enable Rosec for your desktop session, then add your first provider.
 
+## Nix and NixOS
+
+[Install with the Rosec flake](nix/) for all five WASM providers, NixOS service integration and optional PAM unlock and FIDO2 support.
+
 ## Arch Linux (AUR)
 
 ```bash

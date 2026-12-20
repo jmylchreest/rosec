@@ -1,0 +1,58 @@
+name: Nix packaging
+
+on:
+  workflow_dispatch:
+    inputs:
+      arm64:
+        description: Also build and test the package on native ARM64 Linux
+        type: boolean
+        default: false
+      unstable:
+        description: Also check current nixos-unstable
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nix-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  packaging:
+    strategy:
+      fail-fast: false
+      matrix:
+        system: ${{ fromJSON(inputs.arm64 && '["x86_64-linux","aarch64-linux"]' || '["x86_64-linux"]') }}
+    runs-on: ${{ matrix.system == 'aarch64-linux' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v7
+      - uses: cachix/install-nix-action@v32
+        with:
+          enable_kvm: false
+          extra_nix_config: |
+            sandbox = true
+      - name: Evaluate all Linux outputs
+        run: nix flake check --no-build --all-systems --no-update-lock-file
+      - name: Build source package and exercise provider trust
+        run: nix build -L --no-update-lock-file --out-link provider-result .#checks.${{ matrix.system }}.providers
+      - name: Keep the provider validation report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: nix-provider-report-${{ matrix.system }}
+          path: provider-result/report
+          if-no-files-found: ignore
+  upstream:
+    if: inputs.unstable
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v7
+      - uses: cachix/install-nix-action@v32
+        with:
+          enable_kvm: false
+      - name: Check against current nixpkgs without changing the pin
+        run: nix build -L --no-write-lock-file --override-input nixpkgs github:NixOS/nixpkgs/nixos-unstable .#checks.x86_64-linux.providers
