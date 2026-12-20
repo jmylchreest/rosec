@@ -69,6 +69,10 @@ fn check_daemon_executable(executable: &std::path::Path, running: (u64, u64)) ->
             "configured rosecd must be under a trusted system installation"
         );
     }
+    check_executable_identity(&installed, running)
+}
+
+fn check_executable_identity(installed: &std::fs::Metadata, running: (u64, u64)) -> Result<()> {
     anyhow::ensure!(
         (installed.dev(), installed.ino()) == running,
         "D-Bus peer executable differs from the installed rosecd"
@@ -169,11 +173,25 @@ mod tests {
     }
 
     #[test]
-    fn only_matches_the_configured_executable_inode() {
-        let installed = std::path::Path::new("/usr/bin/false");
-        let expected = installed.metadata().unwrap();
-        let other = std::fs::metadata("/usr/bin/true").unwrap();
-        assert!(check_daemon_executable(installed, (expected.dev(), expected.ino())).is_ok());
-        assert!(check_daemon_executable(installed, (other.dev(), other.ino())).is_err());
+    fn executable_identity_requires_both_device_and_inode() {
+        // A build sandbox need not contain a trusted system installation.
+        let installed = std::env::current_exe().unwrap().metadata().unwrap();
+        let (dev, ino) = (installed.dev(), installed.ino());
+        check_executable_identity(&installed, (dev, ino)).unwrap();
+        assert!(check_executable_identity(&installed, (dev, ino ^ 1)).is_err());
+        assert!(check_executable_identity(&installed, (dev ^ 1, ino)).is_err());
+    }
+
+    #[test]
+    fn matching_identity_does_not_trust_a_writable_installation() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let executable = dir.path().join("rosecd");
+        std::fs::write(&executable, b"fixture").unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o775)).unwrap();
+        let installed = executable.metadata().unwrap();
+        assert!(check_daemon_executable(&executable, (installed.dev(), installed.ino())).is_err());
     }
 }

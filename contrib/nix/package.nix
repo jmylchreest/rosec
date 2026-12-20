@@ -71,10 +71,6 @@ let
       substituteInPlace rosec/src/status.rs \
         --replace-fail /usr/lib/security/pam_rosec.so "$out/lib/security/pam_rosec.so" \
         --replace-fail /usr/lib/rosec/rosec-pam-unlock "$out/libexec/rosec/rosec-pam-unlock"
-      # true and false can resolve to the same multicall coreutils inode.
-      substituteInPlace rosec-pam/src/lib.rs \
-        --replace-fail /usr/bin/false ${pkgs.coreutils}/bin/false \
-        --replace-fail /usr/bin/true ${pkgs.bash}/bin/bash
       substituteInPlace rosec-secret-service/tests/prompt_target.rs \
         --replace-fail /usr/bin/env ${pkgs.coreutils}/bin/env
       # Built-in prompts clear the environment, including the build PATH.
