@@ -71,6 +71,21 @@ where
         reply.ok();
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn release(
+        &self,
+        req: &Request,
+        ino: INodeNo,
+        fh: FileHandle,
+        flags: OpenFlags,
+        lock_owner: Option<LockOwner>,
+        flush: bool,
+        reply: ReplyEmpty,
+    ) {
+        self.0
+            .release(req, ino, fh, flags, lock_owner, flush, reply);
+    }
+
     fn readdir(
         &self,
         req: &Request,
