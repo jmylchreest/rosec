@@ -136,19 +136,26 @@ impl Snapshot {
         for entry in entries {
             let pubkey = entry.public_key_openssh.as_bytes().to_vec();
 
-            // by-name/<item-name>.pub
+            // by-name/<item-name>.pub — deduplicate when multiple vault items
+            // share the same sanitised name, matching by-fingerprint and by-host.
             let name_file = format!("{}.pub", sanitise_filename(&entry.item_name));
-            let ino_name = alloc_ino();
-            snap.files.insert(
-                ino_name,
-                VirtFile {
-                    content: pubkey.clone(),
-                },
-            );
-            snap.dir_children
-                .get_mut(&INO_BY_NAME)
-                .expect("by-name initialised")
-                .push((name_file, ino_name, false));
+            let name_exists = snap
+                .dir_children
+                .get(&INO_BY_NAME)
+                .is_some_and(|v| v.iter().any(|(n, _, _)| n == &name_file));
+            if !name_exists {
+                let ino_name = alloc_ino();
+                snap.files.insert(
+                    ino_name,
+                    VirtFile {
+                        content: pubkey.clone(),
+                    },
+                );
+                snap.dir_children
+                    .get_mut(&INO_BY_NAME)
+                    .expect("by-name initialised")
+                    .push((name_file, ino_name, false));
+            }
 
             // by-fingerprint/<fp>.pub — one file per unique fingerprint (multiple
             // vault items may share the same key material).
@@ -569,5 +576,40 @@ mod tests {
         }
         let allowed = std::str::from_utf8(&cleared.files[&INO_ALLOWED_SIGNERS].content).unwrap();
         assert!(allowed.lines().all(|line| line.starts_with('#')));
+    }
+
+    #[test]
+    fn by_name_deduplicates_identical_item_names() {
+        let key = PrivateKey::from(Ed25519Keypair::from_seed(&[7; 32]));
+        let entry1 = build_entry(
+            key.clone(),
+            "item-1".into(),
+            "shared-name".into(),
+            "provider".into(),
+            vec![],
+            vec![],
+            None,
+            false,
+            None,
+        )
+        .unwrap();
+        let entry2 = build_entry(
+            key,
+            "item-2".into(),
+            "shared-name".into(),
+            "provider".into(),
+            vec![],
+            vec![],
+            None,
+            false,
+            None,
+        )
+        .unwrap();
+        let socket = Path::new("/run/user/1000/rosec/agent.sock");
+        let by_name = Path::new("/run/user/1000/rosec/ssh/keys/by-name");
+        let snapshot = Snapshot::build(&[&entry1, &entry2], socket, by_name);
+        let children = &snapshot.dir_children[&INO_BY_NAME];
+        assert_eq!(children.len(), 1);
+        assert_eq!(children[0].0, "shared-name.pub");
     }
 }
