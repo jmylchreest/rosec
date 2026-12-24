@@ -1,0 +1,18 @@
+{
+  "window.title": "RoSec",
+  "field.password": "Password",
+  "action.cancel": "Annulla",
+  "action.ok": "OK",
+  "action.copy": "Copia",
+  "action.close": "Chiudi",
+  "action.scan": "Scansiona",
+  "hint.provider": "Provider",
+  "totp.confirm": "Il codice corrisponde alla tua app di autenticazione?",
+  "totp.expires": "Scade tra {seconds}s",
+  "qr.initial": "Posiziona il codice QR sullo schermo, poi premi Scansiona",
+  "qr.scanning": "Scansione in corso...",
+  "qr.error.screenshot": "Acquisizione screenshot non riuscita: {error}. Verifica che xdg-desktop-portal sia attivo.",
+  "qr.error.helper": "Il processo di acquisizione dello screenshot si è interrotto in modo anomalo.",
+  "qr.error.timeout": "Tempo di acquisizione scaduto. Il portale potrebbe non rispondere.",
+  "qr.error.not_found": "Nessun codice QR otpauth:// trovato sullo schermo. Riprova."
+}

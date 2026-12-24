@@ -73,7 +73,7 @@ pub(super) fn run(request: PromptRequest) -> Result<()> {
         update,
         view,
     )
-    .title("rosec prompt")
+    .title(|_: &SelectApp| crate::i18n::tr("window.title"))
     .subscription(subscription)
     .window(iced::window::Settings {
         size: iced::Size::new(420.0, height),
@@ -300,7 +300,7 @@ fn view(state: &SelectApp) -> iced::Element<'_, SelectMessage> {
         .into();
 
     let cancel_btn = button(
-        text("Cancel")
+        text(crate::i18n::tr("action.cancel"))
             .size(font_size)
             .width(Length::Fill)
             .align_x(iced::alignment::Horizontal::Center)
