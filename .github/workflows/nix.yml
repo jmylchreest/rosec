@@ -1,6 +1,8 @@
 name: Nix packaging
 
 on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
   workflow_dispatch:
     inputs:
       arm64:
@@ -21,10 +23,11 @@ concurrency:
 
 jobs:
   packaging:
+    if: github.event_name == 'workflow_dispatch' || !github.event.deleted
     strategy:
       fail-fast: false
       matrix:
-        system: ${{ fromJSON(inputs.arm64 && '["x86_64-linux","aarch64-linux"]' || '["x86_64-linux"]') }}
+        system: ${{ fromJSON((github.event_name == 'push' || inputs.arm64) && '["x86_64-linux","aarch64-linux"]' || '["x86_64-linux"]') }}
     runs-on: ${{ matrix.system == 'aarch64-linux' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     timeout-minutes: 180
     steps:
@@ -46,7 +49,7 @@ jobs:
           path: provider-result/report
           if-no-files-found: ignore
   upstream:
-    if: inputs.unstable
+    if: github.event_name == 'workflow_dispatch' && inputs.unstable
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     steps:
