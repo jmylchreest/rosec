@@ -14,7 +14,7 @@
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context as _;
@@ -55,10 +55,20 @@ impl std::fmt::Debug for TotpEntry {
     }
 }
 
+fn totp_params_eq(a: &TotpParams, b: &TotpParams) -> bool {
+    a.secret.as_slice() == b.secret.as_slice()
+        && a.algorithm == b.algorithm
+        && a.encoding == b.encoding
+        && a.digits == b.digits
+        && a.period == b.period
+        && a.issuer == b.issuer
+        && a.account == b.account
+}
+
 /// Snapshot of the TOTP filesystem.
 ///
 /// Unlike the SSH FUSE, file content is NOT stored — codes are generated
-/// dynamically from `TotpParams` on each `read()`.
+/// dynamically from `TotpParams` on each `open()`.
 struct Snapshot {
     /// Inode → TotpParams for dynamic code generation.
     params: HashMap<u64, TotpParams>,
@@ -66,6 +76,11 @@ struct Snapshot {
     file_sizes: HashMap<u64, u64>,
     /// Children of each directory: `(name, child_ino, is_dir)`.
     dir_children: HashMap<u64, Vec<(String, u64, bool)>>,
+    /// Logical path `(parent_ino, filename)` mapped to its current inode.
+    ino_by_path: HashMap<(u64, String), u64>,
+    /// Strictly monotonic counter for dynamic inodes. Never reset so an old
+    /// inode number can never alias a different entry or secret.
+    next_ino: u64,
 }
 
 impl Default for Snapshot {
@@ -74,6 +89,8 @@ impl Default for Snapshot {
             params: HashMap::new(),
             file_sizes: HashMap::new(),
             dir_children: HashMap::new(),
+            ino_by_path: HashMap::new(),
+            next_ino: INO_DYNAMIC_START,
         };
         for &ino in STATIC_DIRS {
             snap.dir_children.insert(ino, Vec::new());
@@ -83,8 +100,36 @@ impl Default for Snapshot {
 }
 
 impl Snapshot {
-    fn build<'a>(entries: impl IntoIterator<Item = &'a TotpEntry>) -> Self {
-        let mut snap = Self::default();
+    /// Reuse `prev`'s inode only when the same `(parent_ino, filename)` has
+    /// identical `TotpParams`; otherwise allocate a fresh monotonic inode.
+    fn alloc_ino(
+        &mut self,
+        prev: &Snapshot,
+        parent_ino: u64,
+        filename: &str,
+        params: &TotpParams,
+    ) -> u64 {
+        let key = (parent_ino, filename.to_string());
+        if let Some(&old_ino) = prev.ino_by_path.get(&key)
+            && prev
+                .params
+                .get(&old_ino)
+                .is_some_and(|old| totp_params_eq(old, params))
+        {
+            self.ino_by_path.insert(key, old_ino);
+            return old_ino;
+        }
+        let ino = self.next_ino;
+        self.next_ino = self.next_ino.saturating_add(1);
+        self.ino_by_path.insert(key, ino);
+        ino
+    }
+
+    fn build<'a>(entries: impl IntoIterator<Item = &'a TotpEntry>, prev: &Snapshot) -> Self {
+        let mut snap = Self {
+            next_ino: prev.next_ino,
+            ..Self::default()
+        };
 
         let root = snap
             .dir_children
@@ -93,18 +138,18 @@ impl Snapshot {
         root.push(("by-name".to_string(), INO_BY_NAME, true));
         root.push(("by-id".to_string(), INO_BY_ID, true));
 
-        let mut next_ino = INO_DYNAMIC_START;
-        let mut alloc_ino = || {
-            let ino = next_ino;
-            next_ino += 1;
-            ino
-        };
+        let mut sorted_entries: Vec<&TotpEntry> = entries.into_iter().collect();
+        sorted_entries.sort_by(|a, b| {
+            a.item_name
+                .cmp(&b.item_name)
+                .then_with(|| a.item_id.cmp(&b.item_id))
+        });
 
         // Track used filenames per directory to detect collisions.
         let mut used_names: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut used_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
 
-        for entry in entries {
+        for entry in sorted_entries {
             let size = (entry.params.digits + 1) as u64; // code + newline
 
             // by-name/<item-name>.code — dedup with numeric suffix on collision
@@ -117,7 +162,7 @@ impl Snapshot {
             }
             used_names.insert(name_file.clone());
 
-            let ino_name = alloc_ino();
+            let ino_name = snap.alloc_ino(prev, INO_BY_NAME, &name_file, &entry.params);
             snap.params.insert(ino_name, entry.params.clone());
             snap.file_sizes.insert(ino_name, size);
             snap.dir_children
@@ -135,7 +180,7 @@ impl Snapshot {
             }
             used_ids.insert(id_file.clone());
 
-            let ino_id = alloc_ino();
+            let ino_id = snap.alloc_ino(prev, INO_BY_ID, &id_file, &entry.params);
             snap.params.insert(ino_id, entry.params.clone());
             snap.file_sizes.insert(ino_id, size);
             snap.dir_children
@@ -191,38 +236,45 @@ impl SynthSnapshot for Snapshot {
         }
     }
 
-    fn contains_file(&self, ino: u64) -> bool {
-        self.params.contains_key(&ino)
-    }
-
-    fn read_file(&self, ino: u64, offset: u64, size: u32) -> Result<Zeroizing<Vec<u8>>, Errno> {
-        let params = self.params.get(&ino).ok_or(Errno::ENOENT)?;
-        // Generate the code fresh on every read.
-        let code = rosec_core::totp::generate_code_now(params).map_err(|e| {
-            warn!(error = %e, "TOTP code generation failed");
-            Errno::EIO
-        })?;
-        let content = Zeroizing::new(format!("{}\n", code.as_str()));
-        let bytes = content.as_bytes();
-        let start = (offset as usize).min(bytes.len());
-        let end = (start + size as usize).min(bytes.len());
-        Ok(Zeroizing::new(bytes[start..end].to_vec()))
-    }
-
     fn file_count(&self) -> u64 {
         self.params.len() as u64
     }
 }
 
+struct OpenTotpHandle {
+    /// Inode this handle was opened against. Used to revoke handles when the
+    /// entry is removed or replaced with new parameters.
+    ino: u64,
+    content: Zeroizing<Vec<u8>>,
+}
+
+struct OpenHandles {
+    next_fh: u64,
+    files: HashMap<u64, OpenTotpHandle>,
+}
+
+impl Default for OpenHandles {
+    fn default() -> Self {
+        Self {
+            next_fh: 1,
+            files: HashMap::new(),
+        }
+    }
+}
+
 /// The TOTP FUSE filesystem object.
+///
+/// Lock order: `snapshot` before `handles`.
 pub struct TotpFuse {
     snapshot: RwLock<Snapshot>,
+    handles: Mutex<OpenHandles>,
 }
 
 impl Default for TotpFuse {
     fn default() -> Self {
         Self {
             snapshot: RwLock::new(Snapshot::default()),
+            handles: Mutex::new(OpenHandles::default()),
         }
     }
 }
@@ -238,11 +290,50 @@ impl TotpFuse {
     }
 
     /// Rebuild using borrowed entries without copying their secret parameters.
+    ///
+    /// Any open handles whose inode was removed or replaced are revoked so
+    /// already-open descriptors fail closed instead of serving stale codes.
     pub fn update_refs(&self, entries: &[&TotpEntry]) {
-        let snap = Snapshot::build(entries.iter().copied());
         match self.snapshot.write() {
-            Ok(mut guard) => *guard = snap,
+            Ok(mut guard) => {
+                let snap = Snapshot::build(entries.iter().copied(), &guard);
+                if let Ok(mut handles) = self.handles.lock() {
+                    handles
+                        .files
+                        .retain(|_, h| snap.params.contains_key(&h.ino));
+                }
+                *guard = snap;
+            }
             Err(e) => warn!("TOTP FUSE snapshot lock poisoned: {e}"),
+        }
+    }
+
+    fn open_file(&self, ino: u64) -> Result<u64, Errno> {
+        let snap = self.snapshot.read().map_err(|_| Errno::EIO)?;
+        let params = snap.params.get(&ino).ok_or(Errno::ENOENT)?;
+        let code = rosec_core::totp::generate_code_now(params).map_err(|e| {
+            warn!(error = %e, "TOTP code generation failed");
+            Errno::EIO
+        })?;
+        let content = Zeroizing::new(format!("{}\n", code.as_str()).into_bytes());
+        let mut handles = self.handles.lock().map_err(|_| Errno::EIO)?;
+        let fh = handles.next_fh;
+        handles.next_fh = handles.next_fh.saturating_add(1);
+        handles.files.insert(fh, OpenTotpHandle { ino, content });
+        Ok(fh)
+    }
+
+    fn read_handle(&self, fh: u64, offset: u64, size: u32) -> Result<Zeroizing<Vec<u8>>, Errno> {
+        let handles = self.handles.lock().map_err(|_| Errno::EIO)?;
+        let handle = handles.files.get(&fh).ok_or(Errno::ESTALE)?;
+        Ok(Zeroizing::new(
+            tree::slice_bytes(&handle.content, offset, size).to_vec(),
+        ))
+    }
+
+    fn release_handle(&self, fh: u64) {
+        if let Ok(mut handles) = self.handles.lock() {
+            handles.files.remove(&fh);
         }
     }
 }
@@ -268,7 +359,10 @@ impl Filesystem for TotpFuse {
         _kill_suid_gid: bool,
         reply: ReplyOpen,
     ) {
-        tree::open(&self.snapshot, ino, reply);
+        match self.open_file(ino.0) {
+            Ok(fh) => tree::open_direct(fh, reply),
+            Err(e) => reply.error(e),
+        }
     }
 
     fn opendir(&self, _req: &Request, ino: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {
@@ -278,15 +372,32 @@ impl Filesystem for TotpFuse {
     fn read(
         &self,
         _req: &Request,
-        ino: INodeNo,
-        _fh: FileHandle,
+        _ino: INodeNo,
+        fh: FileHandle,
         offset: u64,
         size: u32,
         _flags: OpenFlags,
         _lock_owner: Option<LockOwner>,
         reply: ReplyData,
     ) {
-        tree::read(&self.snapshot, ino, offset, size, reply);
+        match self.read_handle(fh.0, offset, size) {
+            Ok(bytes) => reply.data(&bytes),
+            Err(e) => reply.error(e),
+        }
+    }
+
+    fn release(
+        &self,
+        _req: &Request,
+        _ino: INodeNo,
+        fh: FileHandle,
+        _flags: OpenFlags,
+        _lock_owner: Option<LockOwner>,
+        _flush: bool,
+        reply: ReplyEmpty,
+    ) {
+        self.release_handle(fh.0);
+        reply.ok();
     }
 
     fn readdir(
@@ -373,4 +484,78 @@ pub fn totp_mount(mountpoint: &Path) -> anyhow::Result<TotpMountHandle> {
         fuse,
         mountpoint: mountpoint.to_path_buf(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rosec_core::totp::{TotpAlgorithm, TotpEncoding};
+
+    fn fixture_entry(id: &str, name: &str, secret: &[u8]) -> TotpEntry {
+        TotpEntry {
+            item_id: id.to_string(),
+            item_name: name.to_string(),
+            params: TotpParams {
+                secret: Zeroizing::new(secret.to_vec()),
+                algorithm: TotpAlgorithm::Sha1,
+                encoding: TotpEncoding::Decimal,
+                digits: 6,
+                period: 30,
+                issuer: None,
+                account: None,
+            },
+        }
+    }
+
+    #[test]
+    fn inodes_are_stable_and_handles_revoke_on_clear_or_change() {
+        let fuse = TotpFuse::new();
+        let entry_a = fixture_entry("id-a", "alpha", b"secret-alpha");
+        let entry_b = fixture_entry("id-b", "beta", b"secret-beta");
+
+        fuse.update(&[entry_a, entry_b]);
+        let (alpha_ino_1, beta_ino_1) = {
+            let snap = fuse.snapshot.read().unwrap();
+            (
+                snap.lookup_in_dir(INO_BY_NAME, "alpha.code").unwrap(),
+                snap.lookup_in_dir(INO_BY_NAME, "beta.code").unwrap(),
+            )
+        };
+
+        // Reordering entries keeps identical inodes.
+        let entry_a = fixture_entry("id-a", "alpha", b"secret-alpha");
+        let entry_b = fixture_entry("id-b", "beta", b"secret-beta");
+        fuse.update(&[entry_b, entry_a]);
+        {
+            let snap = fuse.snapshot.read().unwrap();
+            assert_eq!(
+                snap.lookup_in_dir(INO_BY_NAME, "alpha.code").unwrap(),
+                alpha_ino_1
+            );
+            assert_eq!(
+                snap.lookup_in_dir(INO_BY_NAME, "beta.code").unwrap(),
+                beta_ino_1
+            );
+        }
+
+        // Open alpha.code, then rotate its secret. Inode changes and old handle is revoked.
+        let fh = fuse.open_file(alpha_ino_1).unwrap();
+        let first_read = fuse.read_handle(fh, 0, 16).unwrap();
+        assert_eq!(first_read.len(), 7);
+
+        let entry_a_rotated = fixture_entry("id-a", "alpha", b"secret-alpha-new");
+        fuse.update(&[entry_a_rotated]);
+        let alpha_ino_2 = {
+            let snap = fuse.snapshot.read().unwrap();
+            snap.lookup_in_dir(INO_BY_NAME, "alpha.code").unwrap()
+        };
+        assert_ne!(alpha_ino_2, alpha_ino_1);
+        assert_ne!(alpha_ino_2, beta_ino_1);
+        assert_eq!(fuse.read_handle(fh, 0, 16).unwrap_err(), Errno::ESTALE);
+
+        // Open new handle, then clear (lock). Handle fails closed with ESTALE.
+        let fh2 = fuse.open_file(alpha_ino_2).unwrap();
+        fuse.update(&[]);
+        assert_eq!(fuse.read_handle(fh2, 0, 16).unwrap_err(), Errno::ESTALE);
+    }
 }

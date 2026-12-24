@@ -18,10 +18,12 @@ use fuser::{
     Errno, FileAttr, FileHandle, FileType, FopenFlags, Generation, INodeNo, ReplyAttr, ReplyData,
     ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs,
 };
-use zeroize::Zeroizing;
 
 /// Attribute/entry cache lifetime handed back to the kernel.
-const TTL: Duration = Duration::from_secs(1);
+///
+/// Zero prevents the kernel from serving stale dentries or attributes across
+/// snapshot rebuilds, locks, or revocations.
+const TTL: Duration = Duration::ZERO;
 
 /// Build a read-only [`FileAttr`] for a synthetic inode (dirs `0o500`, files
 /// `0o400`, owned by the mounting user).
@@ -69,13 +71,6 @@ pub trait SynthSnapshot: Send + Sync {
     fn is_dir(&self, ino: u64) -> bool;
     /// The parent of an inode (the root is its own parent).
     fn parent_ino(&self, ino: u64) -> u64;
-    /// Whether an inode names a readable file.
-    fn contains_file(&self, ino: u64) -> bool;
-    /// Bytes for `[offset, offset + size)` of a file — stored or generated.
-    /// Wrapped in `Zeroizing` so sensitive content (e.g. TOTP codes) is
-    /// scrubbed once the reply has been sent; `Err(errno)` distinguishes a
-    /// missing file (`ENOENT`) from a content-generation failure (`EIO`).
-    fn read_file(&self, ino: u64, offset: u64, size: u32) -> Result<Zeroizing<Vec<u8>>, Errno>;
     /// Number of files, for `statfs`.
     fn file_count(&self) -> u64;
 
@@ -137,13 +132,19 @@ pub fn access<S: SynthSnapshot>(lock: &RwLock<S>, ino: INodeNo, reply: ReplyEmpt
     }
 }
 
-pub fn open<S: SynthSnapshot>(lock: &RwLock<S>, ino: INodeNo, reply: ReplyOpen) {
-    let snap = snapshot!(lock, reply);
-    if snap.contains_file(ino.0) {
-        reply.opened(FileHandle(0), FopenFlags::empty());
-    } else {
-        reply.error(Errno::ENOENT);
-    }
+/// Return the `[offset, offset + size)` subslice of `bytes`.
+pub fn slice_bytes(bytes: &[u8], offset: u64, size: u32) -> &[u8] {
+    let start = usize::try_from(offset)
+        .unwrap_or(bytes.len())
+        .min(bytes.len());
+    let end = start.saturating_add(size as usize).min(bytes.len());
+    &bytes[start..end]
+}
+
+/// Reply to `open` with a per-open handle and direct I/O enabled so the kernel
+/// never caches stale file data or truncates reads against a stale `i_size`.
+pub fn open_direct(fh: u64, reply: ReplyOpen) {
+    reply.opened(FileHandle(fh), FopenFlags::FOPEN_DIRECT_IO);
 }
 
 pub fn opendir<S: SynthSnapshot>(lock: &RwLock<S>, ino: INodeNo, reply: ReplyOpen) {
@@ -155,18 +156,8 @@ pub fn opendir<S: SynthSnapshot>(lock: &RwLock<S>, ino: INodeNo, reply: ReplyOpe
     }
 }
 
-pub fn read<S: SynthSnapshot>(
-    lock: &RwLock<S>,
-    ino: INodeNo,
-    offset: u64,
-    size: u32,
-    reply: ReplyData,
-) {
-    let snap = snapshot!(lock, reply);
-    match snap.read_file(ino.0, offset, size) {
-        Ok(bytes) => reply.data(&bytes),
-        Err(e) => reply.error(e),
-    }
+pub fn read_slice(bytes: &[u8], offset: u64, size: u32, reply: ReplyData) {
+    reply.data(slice_bytes(bytes, offset, size));
 }
 
 pub fn readdir<S: SynthSnapshot>(

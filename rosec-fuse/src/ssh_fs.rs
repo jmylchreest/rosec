@@ -25,7 +25,7 @@
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Context as _;
@@ -36,7 +36,6 @@ use fuser::{
 };
 use rosec_ssh_agent::KeyEntry;
 use tracing::warn;
-use zeroize::Zeroizing;
 
 use crate::config::build_config_snippets;
 use crate::fs::ArcFs;
@@ -71,7 +70,7 @@ static STATIC_DIRS: &[u64] = &[
 /// A file entry in the virtual filesystem.
 #[derive(Debug, Clone)]
 struct VirtFile {
-    content: Vec<u8>,
+    content: Arc<[u8]>,
 }
 
 /// Snapshot of the virtual filesystem built from the current key store state.
@@ -81,6 +80,11 @@ struct Snapshot {
     files: HashMap<u64, VirtFile>,
     /// Children of each directory inode: (name, child_ino, is_dir).
     dir_children: HashMap<u64, Vec<(String, u64, bool)>>,
+    /// Logical path `(parent_ino, filename)` mapped to its current inode.
+    ino_by_path: HashMap<(u64, String), u64>,
+    /// Strictly monotonic counter for dynamic inodes. Never reset so an old
+    /// inode number can never alias a different file or revision.
+    next_ino: u64,
     /// Modification time for all entries.
     mtime: SystemTime,
 }
@@ -90,6 +94,8 @@ impl Default for Snapshot {
         let mut snap = Self {
             files: HashMap::new(),
             dir_children: HashMap::new(),
+            ino_by_path: HashMap::new(),
+            next_ino: INO_DYNAMIC_START,
             mtime: UNIX_EPOCH,
         };
         for &ino in STATIC_DIRS {
@@ -100,16 +106,57 @@ impl Default for Snapshot {
 }
 
 impl Snapshot {
-    fn build(entries: &[&KeyEntry], agent_sock: &Path, keys_by_name_dir: &Path) -> Self {
+    /// Reuse `prev`'s inode only when the same `(parent_ino, filename)` has
+    /// identical bytes; otherwise allocate a fresh monotonic inode number.
+    fn alloc_ino(
+        &mut self,
+        prev: &Snapshot,
+        parent_ino: u64,
+        filename: &str,
+        content: &[u8],
+    ) -> u64 {
+        let key = (parent_ino, filename.to_string());
+        if let Some(&old_ino) = prev.ino_by_path.get(&key)
+            && prev
+                .files
+                .get(&old_ino)
+                .is_some_and(|f| f.content.as_ref() == content)
+        {
+            self.ino_by_path.insert(key, old_ino);
+            return old_ino;
+        }
+        let ino = self.next_ino;
+        self.next_ino = self.next_ino.saturating_add(1);
+        self.ino_by_path.insert(key, ino);
+        ino
+    }
+
+    fn build(
+        entries: &[&KeyEntry],
+        agent_sock: &Path,
+        keys_by_name_dir: &Path,
+        prev: &Snapshot,
+    ) -> Self {
         let mtime = SystemTime::now();
         let mut snap = Snapshot {
             files: HashMap::new(),
             dir_children: HashMap::new(),
+            ino_by_path: HashMap::new(),
+            next_ino: prev.next_ino,
             mtime,
         };
         for &ino in STATIC_DIRS {
             snap.dir_children.insert(ino, Vec::new());
         }
+
+        let mut sorted_entries: Vec<&KeyEntry> = entries.to_vec();
+        sorted_entries.sort_by(|a, b| {
+            a.item_name
+                .cmp(&b.item_name)
+                .then_with(|| a.item_id.cmp(&b.item_id))
+                .then_with(|| a.provider_id.cmp(&b.provider_id))
+                .then_with(|| a.fingerprint.cmp(&b.fingerprint))
+        });
 
         let root = snap
             .dir_children
@@ -126,15 +173,8 @@ impl Snapshot {
         keys.push(("by-fingerprint".to_string(), INO_BY_FINGERPRINT, true));
         keys.push(("by-host".to_string(), INO_BY_HOST, true));
 
-        let mut next_ino = INO_DYNAMIC_START;
-        let mut alloc_ino = || {
-            let ino = next_ino;
-            next_ino += 1;
-            ino
-        };
-
-        for entry in entries {
-            let pubkey = entry.public_key_openssh.as_bytes().to_vec();
+        for entry in &sorted_entries {
+            let pubkey: Arc<[u8]> = Arc::from(entry.public_key_openssh.as_bytes());
 
             // by-name/<item-name>.pub — deduplicate when multiple vault items
             // share the same sanitised name, matching by-fingerprint and by-host.
@@ -144,11 +184,11 @@ impl Snapshot {
                 .get(&INO_BY_NAME)
                 .is_some_and(|v| v.iter().any(|(n, _, _)| n == &name_file));
             if !name_exists {
-                let ino_name = alloc_ino();
+                let ino_name = snap.alloc_ino(prev, INO_BY_NAME, &name_file, &pubkey);
                 snap.files.insert(
                     ino_name,
                     VirtFile {
-                        content: pubkey.clone(),
+                        content: Arc::clone(&pubkey),
                     },
                 );
                 snap.dir_children
@@ -165,11 +205,11 @@ impl Snapshot {
                 .get(&INO_BY_FINGERPRINT)
                 .is_some_and(|v| v.iter().any(|(n, _, _)| n == &fp_file));
             if !fp_exists {
-                let ino_fp = alloc_ino();
+                let ino_fp = snap.alloc_ino(prev, INO_BY_FINGERPRINT, &fp_file, &pubkey);
                 snap.files.insert(
                     ino_fp,
                     VirtFile {
-                        content: pubkey.clone(),
+                        content: Arc::clone(&pubkey),
                     },
                 );
                 snap.dir_children
@@ -188,11 +228,11 @@ impl Snapshot {
                 if exists {
                     continue; // dedup — conflict resolution picks winner in config.d
                 }
-                let ino_host = alloc_ino();
+                let ino_host = snap.alloc_ino(prev, INO_BY_HOST, &host_file, &pubkey);
                 snap.files.insert(
                     ino_host,
                     VirtFile {
-                        content: pubkey.clone(),
+                        content: Arc::clone(&pubkey),
                     },
                 );
                 snap.dir_children
@@ -203,16 +243,12 @@ impl Snapshot {
         }
 
         // config.d/ snippets
-        let snippets = build_config_snippets(entries, agent_sock, keys_by_name_dir);
+        let snippets = build_config_snippets(&sorted_entries, agent_sock, keys_by_name_dir);
         for snippet in snippets {
             let filename = format!("{}.conf", snippet.filename_stem);
-            let ino = alloc_ino();
-            snap.files.insert(
-                ino,
-                VirtFile {
-                    content: snippet.content.into_bytes(),
-                },
-            );
+            let content: Arc<[u8]> = Arc::from(snippet.content.into_bytes());
+            let ino = snap.alloc_ino(prev, INO_CONFIG_D, &filename, &content);
+            snap.files.insert(ino, VirtFile { content });
             snap.dir_children
                 .get_mut(&INO_CONFIG_D)
                 .expect("config.d initialised")
@@ -227,7 +263,7 @@ impl Snapshot {
         let mut allowed_lines: Vec<String> = Vec::new();
         let mut seen: std::collections::HashSet<(String, String)> =
             std::collections::HashSet::new();
-        for entry in entries {
+        for entry in &sorted_entries {
             if entry.signing_principals.is_empty() {
                 continue;
             }
@@ -265,7 +301,7 @@ impl Snapshot {
         snap.files.insert(
             INO_ALLOWED_SIGNERS,
             VirtFile {
-                content: allowed_content.into_bytes(),
+                content: Arc::from(allowed_content.into_bytes()),
             },
         );
 
@@ -304,19 +340,22 @@ impl SynthSnapshot for Snapshot {
         }
     }
 
-    fn contains_file(&self, ino: u64) -> bool {
-        self.files.contains_key(&ino)
-    }
-
-    fn read_file(&self, ino: u64, offset: u64, size: u32) -> Result<Zeroizing<Vec<u8>>, Errno> {
-        let f = self.files.get(&ino).ok_or(Errno::ENOENT)?;
-        let start = (offset as usize).min(f.content.len());
-        let end = (start + size as usize).min(f.content.len());
-        Ok(Zeroizing::new(f.content[start..end].to_vec()))
-    }
-
     fn file_count(&self) -> u64 {
         self.files.len() as u64
+    }
+}
+
+struct OpenHandles {
+    next_fh: u64,
+    files: HashMap<u64, Arc<[u8]>>,
+}
+
+impl Default for OpenHandles {
+    fn default() -> Self {
+        Self {
+            next_fh: 1,
+            files: HashMap::new(),
+        }
     }
 }
 
@@ -324,8 +363,11 @@ impl SynthSnapshot for Snapshot {
 ///
 /// `Filesystem` in fuser 0.17 takes `&self` — interior mutability via
 /// `RwLock` lets us swap the snapshot on updates.
+///
+/// Lock order: `snapshot` before `handles`.
 pub struct SshFuse {
     snapshot: RwLock<Snapshot>,
+    handles: Mutex<OpenHandles>,
     agent_sock: PathBuf,
     keys_by_name_dir: PathBuf,
 }
@@ -335,6 +377,7 @@ impl SshFuse {
     pub fn new(agent_sock: PathBuf, keys_by_name_dir: PathBuf) -> Self {
         Self {
             snapshot: RwLock::new(Snapshot::default()),
+            handles: Mutex::new(OpenHandles::default()),
             agent_sock,
             keys_by_name_dir,
         }
@@ -344,10 +387,39 @@ impl SshFuse {
     ///
     /// Call this after each vault sync or lock/unlock event.
     pub fn update(&self, entries: &[&KeyEntry]) {
-        let snap = Snapshot::build(entries, &self.agent_sock, &self.keys_by_name_dir);
         match self.snapshot.write() {
-            Ok(mut guard) => *guard = snap,
+            Ok(mut guard) => {
+                let snap =
+                    Snapshot::build(entries, &self.agent_sock, &self.keys_by_name_dir, &guard);
+                *guard = snap;
+            }
             Err(e) => warn!("FUSE snapshot lock poisoned: {e}"),
+        }
+    }
+
+    fn open_file(&self, ino: u64) -> Result<u64, Errno> {
+        let content = {
+            let snap = self.snapshot.read().map_err(|_| Errno::EIO)?;
+            snap.files
+                .get(&ino)
+                .map(|f| Arc::clone(&f.content))
+                .ok_or(Errno::ENOENT)?
+        };
+        let mut handles = self.handles.lock().map_err(|_| Errno::EIO)?;
+        let fh = handles.next_fh;
+        handles.next_fh = handles.next_fh.saturating_add(1);
+        handles.files.insert(fh, content);
+        Ok(fh)
+    }
+
+    fn get_handle(&self, fh: u64) -> Result<Arc<[u8]>, Errno> {
+        let handles = self.handles.lock().map_err(|_| Errno::EIO)?;
+        handles.files.get(&fh).map(Arc::clone).ok_or(Errno::ESTALE)
+    }
+
+    fn release_handle(&self, fh: u64) {
+        if let Ok(mut handles) = self.handles.lock() {
+            handles.files.remove(&fh);
         }
     }
 }
@@ -373,7 +445,10 @@ impl Filesystem for SshFuse {
         _kill_suid_gid: bool,
         reply: ReplyOpen,
     ) {
-        tree::open(&self.snapshot, ino, reply);
+        match self.open_file(ino.0) {
+            Ok(fh) => tree::open_direct(fh, reply),
+            Err(e) => reply.error(e),
+        }
     }
 
     fn opendir(&self, _req: &Request, ino: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {
@@ -383,15 +458,32 @@ impl Filesystem for SshFuse {
     fn read(
         &self,
         _req: &Request,
-        ino: INodeNo,
-        _fh: FileHandle,
+        _ino: INodeNo,
+        fh: FileHandle,
         offset: u64,
         size: u32,
         _flags: OpenFlags,
         _lock_owner: Option<LockOwner>,
         reply: ReplyData,
     ) {
-        tree::read(&self.snapshot, ino, offset, size, reply);
+        match self.get_handle(fh.0) {
+            Ok(bytes) => tree::read_slice(&bytes, offset, size, reply),
+            Err(e) => reply.error(e),
+        }
+    }
+
+    fn release(
+        &self,
+        _req: &Request,
+        _ino: INodeNo,
+        fh: FileHandle,
+        _flags: OpenFlags,
+        _lock_owner: Option<LockOwner>,
+        _flush: bool,
+        reply: ReplyEmpty,
+    ) {
+        self.release_handle(fh.0);
+        reply.ok();
     }
 
     fn readdir(
@@ -540,13 +632,14 @@ mod tests {
         .unwrap();
         let socket = Path::new("/run/user/1000/rosec/agent.sock");
         let by_name = Path::new("/run/user/1000/rosec/ssh/keys/by-name");
-        let snapshot = Snapshot::build(&[&entry], socket, by_name);
+        let prev = Snapshot::default();
+        let snapshot = Snapshot::build(&[&entry], socket, by_name, &prev);
         for dir in [INO_BY_NAME, INO_BY_FINGERPRINT, INO_BY_HOST] {
             let children = &snapshot.dir_children[&dir];
             assert_eq!(children.len(), 1);
             assert!(!children[0].2);
             assert_eq!(
-                snapshot.files[&children[0].1].content,
+                snapshot.files[&children[0].1].content.as_ref(),
                 entry.public_key_openssh.as_bytes()
             );
         }
@@ -562,7 +655,7 @@ mod tests {
         )));
         assert!(config.contains("IdentitiesOnly yes"));
         assert_eq!(
-            snapshot.files[&INO_ALLOWED_SIGNERS].content,
+            snapshot.files[&INO_ALLOWED_SIGNERS].content.as_ref(),
             format!(
                 "fixture@example.test namespaces=\"git\" {}\n",
                 entry.public_key_openssh
@@ -570,7 +663,7 @@ mod tests {
             .as_bytes()
         );
 
-        let cleared = Snapshot::build(&[], socket, by_name);
+        let cleared = Snapshot::build(&[], socket, by_name, &snapshot);
         for dir in [INO_BY_NAME, INO_BY_FINGERPRINT, INO_BY_HOST, INO_CONFIG_D] {
             assert!(cleared.dir_children[&dir].is_empty());
         }
@@ -607,9 +700,94 @@ mod tests {
         .unwrap();
         let socket = Path::new("/run/user/1000/rosec/agent.sock");
         let by_name = Path::new("/run/user/1000/rosec/ssh/keys/by-name");
-        let snapshot = Snapshot::build(&[&entry1, &entry2], socket, by_name);
+        let prev = Snapshot::default();
+        let snapshot = Snapshot::build(&[&entry1, &entry2], socket, by_name, &prev);
         let children = &snapshot.dir_children[&INO_BY_NAME];
         assert_eq!(children.len(), 1);
         assert_eq!(children[0].0, "shared-name.pub");
+    }
+
+    #[test]
+    fn inodes_are_stable_for_unchanged_files_and_never_reused_on_change() {
+        let socket = Path::new("/run/user/1000/rosec/agent.sock");
+        let by_name = Path::new("/run/user/1000/rosec/ssh/keys/by-name");
+        let entry_a = build_entry(
+            PrivateKey::from(Ed25519Keypair::from_seed(&[1; 32])),
+            "id-a".into(),
+            "alpha".into(),
+            "provider".into(),
+            vec!["alpha.test".into()],
+            vec![],
+            Some("root".into()),
+            false,
+            None,
+        )
+        .unwrap();
+        let entry_b = build_entry(
+            PrivateKey::from(Ed25519Keypair::from_seed(&[2; 32])),
+            "id-b".into(),
+            "beta".into(),
+            "provider".into(),
+            vec!["beta.test".into()],
+            vec![],
+            Some("root".into()),
+            false,
+            None,
+        )
+        .unwrap();
+
+        let fuse = SshFuse::new(socket.to_path_buf(), by_name.to_path_buf());
+        fuse.update(&[&entry_a, &entry_b]);
+        let (alpha_ino_1, beta_ino_1, alpha_bytes_1) = {
+            let snap = fuse.snapshot.read().unwrap();
+            let a = snap.lookup_in_dir(INO_CONFIG_D, "alpha.conf").unwrap();
+            let b = snap.lookup_in_dir(INO_CONFIG_D, "beta.conf").unwrap();
+            (a, b, snap.files[&a].content.clone())
+        };
+
+        // Reordering input entries keeps identical inodes.
+        fuse.update(&[&entry_b, &entry_a]);
+        {
+            let snap = fuse.snapshot.read().unwrap();
+            assert_eq!(
+                snap.lookup_in_dir(INO_CONFIG_D, "alpha.conf").unwrap(),
+                alpha_ino_1
+            );
+            assert_eq!(
+                snap.lookup_in_dir(INO_CONFIG_D, "beta.conf").unwrap(),
+                beta_ino_1
+            );
+        }
+
+        // Open alpha.conf, then replace it with shorter content and remove beta.
+        let fh = fuse.open_file(alpha_ino_1).unwrap();
+        let entry_a_changed = build_entry(
+            PrivateKey::from(Ed25519Keypair::from_seed(&[1; 32])),
+            "id-a".into(),
+            "alpha".into(),
+            "provider".into(),
+            vec!["a.t".into()],
+            vec![],
+            None,
+            false,
+            None,
+        )
+        .unwrap();
+        fuse.update(&[&entry_a_changed]);
+
+        let alpha_ino_2 = {
+            let snap = fuse.snapshot.read().unwrap();
+            snap.lookup_in_dir(INO_CONFIG_D, "alpha.conf").unwrap()
+        };
+        assert_ne!(alpha_ino_2, alpha_ino_1);
+        assert_ne!(alpha_ino_2, beta_ino_1);
+
+        // Open handle still reads the complete original snapshot bytes.
+        let opened_bytes = fuse.get_handle(fh).unwrap();
+        assert_eq!(opened_bytes.as_ref(), alpha_bytes_1.as_ref());
+
+        // After release, reading the closed handle fails with ESTALE.
+        fuse.release_handle(fh);
+        assert_eq!(fuse.get_handle(fh).unwrap_err(), Errno::ESTALE);
     }
 }
