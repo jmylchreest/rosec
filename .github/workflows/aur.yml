@@ -22,6 +22,11 @@ on:
         description: Existing stable release tag
         required: true
         type: string
+      validate:
+        description: Preview validation depth
+        type: choice
+        options: [metadata, build, full]
+        default: metadata
       publish:
         description: Publish the stable packages from this tag
         type: boolean
@@ -37,8 +42,9 @@ jobs:
     if: github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && !inputs.publish)
     permissions:
       contents: read
-    uses: jmylchreest/gha/.github/workflows/aur.yml@b84b86cc2fabed53a24692d7ef4dc52edb685221 # v1.0.0
+    uses: jmylchreest/gha/.github/workflows/aur.yml@f6508da279949b16702ef366b806f0594766a94b
     with:
+      validate: ${{ inputs.validate || 'full' }}
       config: &recipes |
         defaults:
           architectures: [any]
