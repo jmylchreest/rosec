@@ -44,75 +44,26 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
 
-      - name: Determine version
-        id: version
+      - id: git_version
+        uses: jmylchreest/gha-extract-git-version@4dd16f8fe33387e385fc272b89a5ba122bcf0be0
+      - id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAGGED: ${{ steps.git_version.outputs.is_tagged }}
+          RELEASE: ${{ steps.git_version.outputs.is_release }}
+          PRERELEASE: ${{ steps.git_version.outputs.matched_tag == 'true' && steps.git_version.outputs.is_prerelease == 'true' }}
+          VERSION: ${{ steps.git_version.outputs.version }}
+          VERSION_TAG: ${{ steps.git_version.outputs.version_tag }}
         run: |
-          SHOULD_SKIP=false
-          IS_PRERELEASE=false
-
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            # Tag push — stable release or pre-release
-            VERSION="${GITHUB_REF_NAME#v}"
-            VERSION_TAG="${GITHUB_REF_NAME}"
-
-            # Pre-release if version contains a pre-release suffix
-            # e.g. v0.1.0-alpha.1, v0.1.0-rc.1, v0.1.0-beta
-            if [[ "$VERSION" =~ -[a-zA-Z] ]]; then
-              IS_RELEASE=false
-              IS_PRERELEASE=true
-            else
-              IS_RELEASE=true
-              IS_PRERELEASE=false
-            fi
-
-          else
-            IS_RELEASE=false
-
-            # On main: skip if this commit already carries a stable release tag
-            # (avoids double-building when the release commit lands on main)
-            if [[ "${GITHUB_REF}" == refs/heads/main ]]; then
-              EXISTING_TAG=$(git tag --points-at HEAD | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -1 || true)
-              if [[ -n "$EXISTING_TAG" ]]; then
-                echo "Commit already has release tag ${EXISTING_TAG} — skipping snapshot build"
-                SHOULD_SKIP=true
-              fi
-            fi
-
-            # Snapshot version derived from git history:
-            #   version     = {major}.{minor}.{next_patch}-dev.{commits}+{hash}
-            #   version_tag = v{major}.{minor}.{next_patch}-dev.{commits}
-            #
-            # The '+hash' suffix is valid semver build metadata and used in
-            # artifact names, but omitted from the git tag because GitHub does
-            # not allow '+' in tag names.
-            DESCRIBE=$(git describe --tags --long --match 'v[0-9]*.[0-9]*.[0-9]*' --exclude '*-*' --exclude '*+*' 2>/dev/null || true)
-            if [[ $DESCRIBE =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)-([0-9]+)-g([a-f0-9]+)$ ]]; then
-              MAJOR=${BASH_REMATCH[1]}
-              MINOR=${BASH_REMATCH[2]}
-              PATCH=${BASH_REMATCH[3]}
-              COMMITS=${BASH_REMATCH[4]}
-              HASH=${BASH_REMATCH[5]}
-              NEXT_PATCH=$((PATCH + 1))
-              VERSION="${MAJOR}.${MINOR}.${NEXT_PATCH}-dev.${COMMITS}+${HASH}"
-              VERSION_TAG="v${MAJOR}.${MINOR}.${NEXT_PATCH}-dev.${COMMITS}"
-            else
-              VERSION="0.0.0-dev.0+${GITHUB_SHA:0:7}"
-              VERSION_TAG="v0.0.0-dev.0"
-            fi
+          echo "commit=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "version_tag=$VERSION_TAG" >> "$GITHUB_OUTPUT"
+          echo "is_release=$RELEASE" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=$PRERELEASE" >> "$GITHUB_OUTPUT"
+          echo "should_skip=false" >> "$GITHUB_OUTPUT"
+          if [[ $GITHUB_REF == refs/heads/main && $TAGGED == true ]]; then
+            echo 'should_skip=true' >> "$GITHUB_OUTPUT"
           fi
-
-          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-          echo "should_skip=${SHOULD_SKIP}"     >> "$GITHUB_OUTPUT"
-          echo "is_release=${IS_RELEASE}"       >> "$GITHUB_OUTPUT"
-          echo "is_prerelease=${IS_PRERELEASE}" >> "$GITHUB_OUTPUT"
-          echo "version=${VERSION}"             >> "$GITHUB_OUTPUT"
-          echo "version_tag=${VERSION_TAG}"     >> "$GITHUB_OUTPUT"
-
-          echo "Version:       ${VERSION}"
-          echo "Version tag:   ${VERSION_TAG}"
-          echo "Is release:    ${IS_RELEASE}"
-          echo "Is prerelease: ${IS_PRERELEASE}"
-          echo "Should skip:   ${SHOULD_SKIP}"
 
           # Manual runs remain available to intentionally rebuild the same commit.
           if [ "$GITHUB_EVENT_NAME" = schedule ]; then
@@ -128,8 +79,6 @@ jobs:
   # ---------------------------------------------------------------------------
   # Security and CI checks must pass before any build or release job
   # ---------------------------------------------------------------------------
-        env:
-          GH_TOKEN: ${{ github.token }}
     permissions:
       contents: read
       actions: read
@@ -608,201 +557,19 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
   # ---------------------------------------------------------------------------
-  # AUR package update (disabled — enable by removing `if: false`)
-  #
-  # Requires:
-  #   - AUR_SSH_KEY secret: SSH private key with push access to the AUR package
-  #   - The AUR package must already be registered
-  # ---------------------------------------------------------------------------
-  # The AUR publishing action runs in Docker, which ARC does not provide.
   aur-publish:
-    name: Publish to AUR
-    runs-on: ubuntu-latest
-    needs:
-      - prepare
-      - release
+    needs: [prepare, release]
     if: needs.prepare.outputs.is_release == 'true'
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
+    permissions:
+      contents: write
+    uses: ./.github/workflows/aur.yml
+    with:
+      release-tag: ${{ github.ref_name }}
+    secrets:
+      AUR_SSH_KEY: ${{ secrets.AUR_SSH_KEY }}
+      AUR_USERNAME: ${{ secrets.AUR_USERNAME }}
+      AUR_EMAIL: ${{ secrets.AUR_EMAIL }}
 
-      - name: Download GNU release artifacts
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          pattern: rosec-*-unknown-linux-gnu
-          merge-multiple: true
-          path: artifacts
-
-      - name: Render PKGBUILD from verified native checksums
-        env:
-          VERSION: ${{ needs.prepare.outputs.version }}
-        run: bash contrib/aur/render-binary-pkgbuild.sh contrib/aur/PKGBUILD-bin "$VERSION" artifacts > PKGBUILD-rendered
-
-      - name: Publish to AUR
-        uses: KSXGitHub/github-actions-deploy-aur@084b0d9b15415bf9cdb65d44dad1efe37a354050 # v4.2.0
-        with:
-          pkgname: rosec-bin
-          pkgbuild: ${{ github.workspace }}/PKGBUILD-rendered
-          assets: contrib/aur/rosec.install
-          commit_username: ${{ secrets.AUR_USERNAME }}
-          commit_email: ${{ secrets.AUR_EMAIL }}
-          ssh_private_key: ${{ secrets.AUR_SSH_KEY }}
-          commit_message: "Update to ${{ needs.prepare.outputs.version }}"
-          force_push: true
-
-  # ---------------------------------------------------------------------------
-  # AUR rosec-uhid-bin package (optional FIDO2 broker)
-  #
-  # Separate package: only users who want the WebAuthn/passkey virtual
-  # authenticator install it. It reuses the main release tarball (which carries
-  # the rosec-uhid binary and the contrib/uhid units + modules-load file).
-  # ---------------------------------------------------------------------------
-  aur-publish-uhid:
-    name: Publish rosec-uhid-bin to AUR
-    runs-on: ubuntu-latest
-    needs:
-      - prepare
-      - release
-    if: needs.prepare.outputs.is_release == 'true'
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-
-      - name: Download GNU release artifacts
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          pattern: rosec-*-unknown-linux-gnu
-          merge-multiple: true
-          path: artifacts
-
-      - name: Render PKGBUILD from verified native checksums
-        env:
-          VERSION: ${{ needs.prepare.outputs.version }}
-        run: bash contrib/aur/render-binary-pkgbuild.sh contrib/aur/PKGBUILD-uhid-bin "$VERSION" artifacts > PKGBUILD-rendered
-
-      - name: Publish to AUR
-        uses: KSXGitHub/github-actions-deploy-aur@084b0d9b15415bf9cdb65d44dad1efe37a354050 # v4.2.0
-        with:
-          pkgname: rosec-uhid-bin
-          pkgbuild: ${{ github.workspace }}/PKGBUILD-rendered
-          assets: contrib/aur/rosec-uhid.install
-          commit_username: ${{ secrets.AUR_USERNAME }}
-          commit_email: ${{ secrets.AUR_EMAIL }}
-          ssh_private_key: ${{ secrets.AUR_SSH_KEY }}
-          commit_message: "Update to ${{ needs.prepare.outputs.version }}"
-          force_push: true
-
-  # ---------------------------------------------------------------------------
-  # AUR provider -bin packages
-  #
-  # Each WASM provider gets its own AUR package. The PKGBUILD templates use
-  # @VERSION@ and @WASM_SHA256@ placeholders rendered from the release.
-  # ---------------------------------------------------------------------------
-  aur-publish-providers:
-    name: Publish provider -bin to AUR
-    runs-on: ubuntu-latest
-    needs:
-      - prepare
-      - release
-    if: needs.prepare.outputs.is_release == 'true'
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - provider: bitwarden-pm
-            pkgbuild: contrib/aur/PKGBUILD-provider-bitwarden-pm-bin
-            aur_name: rosec-provider-bitwarden-pm-bin
-          - provider: bitwarden-sm
-            pkgbuild: contrib/aur/PKGBUILD-provider-bitwarden-sm-bin
-            aur_name: rosec-provider-bitwarden-sm-bin
-          - provider: gnome-keyring
-            pkgbuild: contrib/aur/PKGBUILD-provider-gnome-keyring-bin
-            aur_name: rosec-provider-gnome-keyring-bin
-          - provider: protonpass
-            pkgbuild: contrib/aur/PKGBUILD-provider-protonpass-bin
-            aur_name: rosec-provider-protonpass-bin
-          - provider: keepassxc-file
-            pkgbuild: contrib/aur/PKGBUILD-provider-keepassxc-file-bin
-            aur_name: rosec-provider-keepassxc-file-bin
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-
-      - name: Download WASM provider artifacts
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          name: rosec-wasm-providers
-          path: artifacts
-
-      - name: Compute WASM checksum
-        id: checksums
-        run: |
-          VERSION="${{ needs.prepare.outputs.version }}"
-          ARCHIVE="artifacts/rosec-provider-${{ matrix.provider }}-${VERSION}.wasm.tar.gz"
-          WASM_SHA=$(sha256sum "${ARCHIVE}" | awk '{print $1}')
-          echo "wasm_sha=${WASM_SHA}" >> "$GITHUB_OUTPUT"
-
-      - name: Render PKGBUILD from template
-        run: |
-          VERSION="${{ needs.prepare.outputs.version }}"
-          sed \
-            -e "s|@VERSION@|${VERSION}|g" \
-            -e "s|@WASM_SHA256@|${{ steps.checksums.outputs.wasm_sha }}|g" \
-            ${{ matrix.pkgbuild }} > "$GITHUB_WORKSPACE/PKGBUILD-rendered"
-
-      - name: Publish to AUR
-        uses: KSXGitHub/github-actions-deploy-aur@084b0d9b15415bf9cdb65d44dad1efe37a354050 # v4.2.0
-        with:
-          pkgname: ${{ matrix.aur_name }}
-          pkgbuild: ${{ github.workspace }}/PKGBUILD-rendered
-          commit_username: ${{ secrets.AUR_USERNAME }}
-          commit_email: ${{ secrets.AUR_EMAIL }}
-          ssh_private_key: ${{ secrets.AUR_SSH_KEY }}
-          commit_message: "Update to ${{ needs.prepare.outputs.version }}"
-          force_push: true
-
-  # ---------------------------------------------------------------------------
-  # AUR rosec-uhid-git (VCS source package for the FIDO2 broker)
-  #
-  # The -git counterpart to rosec-uhid-bin: builds the broker from source HEAD.
-  # ---------------------------------------------------------------------------
-  aur-publish-uhid-git:
-    name: Publish rosec-uhid-git to AUR
-    runs-on: ubuntu-latest
-    needs:
-      - prepare
-      - release
-    if: needs.prepare.outputs.is_release == 'true'
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-
-      - name: Render PKGBUILD from template
-        run: |
-          VERSION="${{ needs.prepare.outputs.version }}"
-          sed \
-            -e "s|@VERSION@|${VERSION}|g" \
-            contrib/aur/PKGBUILD-uhid-git > "$GITHUB_WORKSPACE/PKGBUILD-uhid-git-rendered"
-
-      - name: Publish to AUR
-        uses: KSXGitHub/github-actions-deploy-aur@084b0d9b15415bf9cdb65d44dad1efe37a354050 # v4.2.0
-        with:
-          pkgname: rosec-uhid-git
-          pkgbuild: ${{ github.workspace }}/PKGBUILD-uhid-git-rendered
-          assets: contrib/aur/rosec-uhid.install
-          commit_username: ${{ secrets.AUR_USERNAME }}
-          commit_email: ${{ secrets.AUR_EMAIL }}
-          ssh_private_key: ${{ secrets.AUR_SSH_KEY }}
-          commit_message: "Update to ${{ needs.prepare.outputs.version }}"
-          force_push: true
 concurrency:
   group: release-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}

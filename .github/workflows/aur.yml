@@ -1,0 +1,99 @@
+name: Arch packages
+on:
+  workflow_call:
+    inputs:
+      release-tag:
+        type: string
+        required: true
+    secrets:
+      AUR_SSH_KEY:
+        required: false
+      AUR_USERNAME:
+        required: false
+      AUR_EMAIL:
+        required: false
+  pull_request:
+    paths:
+      - 'contrib/aur/**'
+      - '.github/workflows/**'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing stable release tag
+        required: true
+        type: string
+      publish:
+        description: Publish the stable packages from this tag
+        type: boolean
+        default: false
+  push:
+    branches: [main]
+    paths: ['contrib/aur/**', '.github/workflows/aur.yml', 'LICENSE']
+
+permissions:
+  contents: read
+jobs:
+  preview:
+    if: github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && !inputs.publish)
+    permissions:
+      contents: read
+    uses: jmylchreest/gha/.github/workflows/aur.yml@b84b86cc2fabed53a24692d7ef4dc52edb685221 # v1.0.0
+    with:
+      config: &recipes |
+        defaults:
+          architectures: [any]
+          archive: '{name}-{version}.wasm.tar.gz'
+          license: MIT
+          provides: ['{name}']
+          depends: [rosec]
+          binaries: []
+          readme: false
+          license-file: false
+        packages:
+          rosec-provider-bitwarden-pm-bin:
+            description: Bitwarden Password Manager provider for rosec with sync and SSH keys
+            files:
+              rosec_bitwarden_pm.wasm: usr/lib/rosec/providers/rosec_bitwarden_pm.wasm
+              rosec_bitwarden_pm.wasm.policy.toml: usr/lib/rosec/providers/rosec_bitwarden_pm.wasm.policy.toml
+              rosec_bitwarden_pm.wasm.minisig: usr/lib/rosec/providers/rosec_bitwarden_pm.wasm.minisig
+          rosec-provider-gnome-keyring-bin:
+            description: Read-only GNOME Keyring provider for rosec
+            files:
+              rosec_gnome_keyring.wasm: usr/lib/rosec/providers/rosec_gnome_keyring.wasm
+              rosec_gnome_keyring.wasm.policy.toml: usr/lib/rosec/providers/rosec_gnome_keyring.wasm.policy.toml
+              rosec_gnome_keyring.wasm.minisig: usr/lib/rosec/providers/rosec_gnome_keyring.wasm.minisig
+          rosec-provider-keepassxc-file-bin:
+            description: Experimental read-only KeePassXC file provider for rosec
+            files:
+              rosec_keepassxc_file.wasm: usr/lib/rosec/providers/rosec_keepassxc_file.wasm
+              rosec_keepassxc_file.wasm.policy.toml: usr/lib/rosec/providers/rosec_keepassxc_file.wasm.policy.toml
+              rosec_keepassxc_file.wasm.minisig: usr/lib/rosec/providers/rosec_keepassxc_file.wasm.minisig
+      packages: rosec-bin rosec-git rosec-provider-bitwarden-pm-bin rosec-provider-bitwarden-sm-bin rosec-provider-gnome-keyring-bin rosec-provider-keepassxc-file-bin rosec-provider-protonpass-bin rosec-uhid-bin rosec-uhid-git
+      tag: ${{ inputs.tag || 'v0.2.4' }}
+  stable:
+    if: inputs.release-tag != '' || (github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main')
+    permissions:
+      contents: write
+    uses: jmylchreest/gha/.github/workflows/aur.yml@b84b86cc2fabed53a24692d7ef4dc52edb685221 # v1.0.0
+    with:
+      config: *recipes
+      packages: rosec-bin rosec-provider-bitwarden-pm-bin rosec-provider-bitwarden-sm-bin rosec-provider-gnome-keyring-bin rosec-provider-keepassxc-file-bin rosec-provider-protonpass-bin rosec-uhid-bin
+      tag: ${{ inputs.release-tag || inputs.tag }}
+      publish: true
+      extra-recipes: rosec-git rosec-uhid-git
+    secrets:
+      aur_key: ${{ secrets.AUR_SSH_KEY }}
+      author: ${{ secrets.AUR_USERNAME }}
+      email: ${{ secrets.AUR_EMAIL }}
+  vcs:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+    uses: jmylchreest/gha/.github/workflows/aur.yml@b84b86cc2fabed53a24692d7ef4dc52edb685221 # v1.0.0
+    with:
+      packages: rosec-git rosec-uhid-git
+      publish: true
+    secrets:
+      aur_key: ${{ secrets.AUR_SSH_KEY }}
+      author: ${{ secrets.AUR_USERNAME }}
+      email: ${{ secrets.AUR_EMAIL }}
