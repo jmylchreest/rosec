@@ -562,16 +562,13 @@ jobs:
     if: needs.prepare.outputs.is_release == 'true'
     permissions:
       contents: write
-    uses: jmylchreest/gha/.github/workflows/aur.yml@6a37f7851f5db405b9619c22e28ffa700ea405b0
+    uses: ./.github/workflows/aur.yml
     with:
-      packages: rosec-bin rosec-provider-bitwarden-pm-bin rosec-provider-bitwarden-sm-bin rosec-provider-gnome-keyring-bin rosec-provider-keepassxc-file-bin rosec-provider-protonpass-bin rosec-uhid-bin
-      tag: ${{ github.ref_name }}
-      publish: true
-      extra-recipes: rosec-git rosec-uhid-git
+      release-tag: ${{ github.ref_name }}
     secrets:
-      aur_key: ${{ secrets.AUR_SSH_KEY }}
-      author: ${{ secrets.AUR_USERNAME }}
-      email: ${{ secrets.AUR_EMAIL }}
+      AUR_SSH_KEY: ${{ secrets.AUR_SSH_KEY }}
+      AUR_USERNAME: ${{ secrets.AUR_USERNAME }}
+      AUR_EMAIL: ${{ secrets.AUR_EMAIL }}
 
 concurrency:
   group: release-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
