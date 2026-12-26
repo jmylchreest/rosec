@@ -111,6 +111,13 @@ jobs:
       - name: Test release asset collection and AUR rendering
         run: bash tests/test_release_assets.sh
 
+      - name: Checkout the version implementation under test
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: jmylchreest/gha-extract-git-version
+          ref: ae488acb29a83b8d0e39d5ad534a98f782ff3377
+          path: .version-action
+          persist-credentials: false
       - name: Test snapshot version derivation
         run: bash tests/test_release_version.sh
 

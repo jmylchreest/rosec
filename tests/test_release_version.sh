@@ -4,9 +4,11 @@ repo=$(cd "$(dirname "$0")/.." && pwd)
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
 
-# Exercise the actual prepare step without publishing a release.
-sed -n '/^      - name: Determine version$/,/^        env:$/s/^          //p' \
-    "$repo/.github/workflows/release.yml" > "$tmp/version.sh"
+# Exercise the version action pinned by the production workflow.
+action=${VERSION_ACTION:-"$repo/.version-action"}
+test -f "$action/version.sh" || { echo "Set VERSION_ACTION to the gha-extract-git-version checkout" >&2; exit 1; }
+pin=$(sed -n 's|.*uses: jmylchreest/gha-extract-git-version@||p' "$repo/.github/workflows/release.yml")
+test "$(git -C "$action" rev-parse HEAD)" = "$pin"
 
 cd "$tmp"
 git init -q -b main
@@ -17,7 +19,7 @@ commit() {
 
 version() {
     GITHUB_REF="$1" GITHUB_REF_NAME="${1##*/}" GITHUB_SHA="$(git rev-parse HEAD)" \
-        GITHUB_EVENT_NAME=workflow_dispatch GITHUB_OUTPUT="$tmp/output" bash "$tmp/version.sh"
+        GITHUB_EVENT_NAME=workflow_dispatch GITHUB_OUTPUT="$tmp/output" bash "$action/version.sh"
 }
 
 check() {
@@ -27,10 +29,15 @@ check() {
     grep -Fx "version_tag=$3" "$tmp/output"
     grep -Fx "is_release=$4" "$tmp/output"
     grep -Fx "is_prerelease=$5" "$tmp/output"
+    if [[ "$1" == refs/heads/* ]]; then
+        grep -Fx 'matched_tag=false' "$tmp/output"
+    else
+        grep -Fx 'matched_tag=true' "$tmp/output"
+    fi
 }
 
 commit initial
-check refs/heads/main "0.0.0-dev.0+$(git rev-parse --short=7 HEAD)" v0.0.0-dev.0 false false
+check refs/heads/main "0.0.1-dev.1+$(git rev-parse --short=7 HEAD)" v0.0.1-dev.1 false true
 git -c tag.gpgSign=false tag v0.1.0
 check refs/tags/v0.1.0 0.1.0 v0.1.0 true false
 commit rolling
@@ -42,7 +49,7 @@ CARGO_PKG_VERSION=0.2.0-rc.1 rustc "$repo/build_info.rs" -o "$tmp/build-info"
 "$tmp/build-info" | grep -Fx 'cargo:rustc-env=ROSEC_VERSION=0.2.0-rc.1'
 commit development
 expected="0.1.1-dev.3+$(git rev-parse --short HEAD)"
-check refs/heads/main "$expected" v0.1.1-dev.3 false false
+check refs/heads/main "$expected" v0.1.1-dev.3 false true
 "$tmp/build-info" | grep -Fx "cargo:rustc-env=ROSEC_VERSION=$expected"
 
 for recipe in PKGBUILD PKGBUILD-git PKGBUILD-uhid-git; do
