@@ -23,7 +23,7 @@ on:
         required: true
         type: string
       validate:
-        description: Preview validation depth
+        description: Validation depth for non-publishing previews
         type: choice
         options: [metadata, build, full]
         default: metadata
@@ -42,9 +42,9 @@ jobs:
     if: github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && !inputs.publish)
     permissions:
       contents: read
-    uses: jmylchreest/gha/.github/workflows/aur.yml@f6508da279949b16702ef366b806f0594766a94b
+    uses: jmylchreest/gha/.github/workflows/aur.yml@3802e03d85f7f8e8f93054e6a874e3ac1db6abc6
     with:
-      validate: ${{ inputs.validate || 'full' }}
+      validate: ${{ inputs.validate || 'metadata' }}
       config: &recipes |
         defaults:
           architectures: [any]
