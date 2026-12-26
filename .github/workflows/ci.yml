@@ -115,7 +115,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: jmylchreest/gha-extract-git-version
-          ref: ae488acb29a83b8d0e39d5ad534a98f782ff3377
+          ref: 4dd16f8fe33387e385fc272b89a5ba122bcf0be0
           path: .version-action
           persist-credentials: false
       - name: Test snapshot version derivation

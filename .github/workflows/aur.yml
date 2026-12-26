@@ -25,7 +25,7 @@ jobs:
     if: github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && !inputs.publish)
     permissions:
       contents: read
-    uses: jmylchreest/gha/.github/workflows/aur.yml@d94c78e59088474081882a40273000530b35b246
+    uses: jmylchreest/gha/.github/workflows/aur.yml@d0b073dd993b21674dfc673e76d98ed2131a96d9
     with:
       packages: rosec-bin rosec-git rosec-provider-bitwarden-pm-bin rosec-provider-bitwarden-sm-bin rosec-provider-gnome-keyring-bin rosec-provider-keepassxc-file-bin rosec-provider-protonpass-bin rosec-uhid-bin rosec-uhid-git
       tag: ${{ inputs.tag || 'v0.2.4' }}
@@ -33,7 +33,7 @@ jobs:
     if: (github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main')
     permissions:
       contents: read
-    uses: jmylchreest/gha/.github/workflows/aur.yml@d94c78e59088474081882a40273000530b35b246
+    uses: jmylchreest/gha/.github/workflows/aur.yml@d0b073dd993b21674dfc673e76d98ed2131a96d9
     with:
       packages: rosec-bin rosec-provider-bitwarden-pm-bin rosec-provider-bitwarden-sm-bin rosec-provider-gnome-keyring-bin rosec-provider-keepassxc-file-bin rosec-provider-protonpass-bin rosec-uhid-bin
       tag: ${{ inputs.tag || github.ref_name }}
@@ -46,7 +46,7 @@ jobs:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     permissions:
       contents: read
-    uses: jmylchreest/gha/.github/workflows/aur.yml@d94c78e59088474081882a40273000530b35b246
+    uses: jmylchreest/gha/.github/workflows/aur.yml@d0b073dd993b21674dfc673e76d98ed2131a96d9
     with:
       packages: rosec-git rosec-uhid-git
       publish: true

@@ -56,6 +56,11 @@ for recipe in PKGBUILD PKGBUILD-git PKGBUILD-uhid-git; do
     # shellcheck source=/dev/null
     source "$repo/contrib/aur/$recipe"
     mkdir -p "$tmp/packages"
+    if [[ $recipe != PKGBUILD ]]; then
+        helper="$tmp/packages/git-version-$_helper.sh"
+        cp "$action/git-version.sh" "$helper"
+        printf '%s  %s\n' "${sha256sums[1]}" "$helper" | sha256sum -c -
+    fi
     ln -s "$tmp" "$tmp/packages/$pkgname"
     test "$(srcdir="$tmp/packages" pkgver)" = 0.1.1dev3
 done

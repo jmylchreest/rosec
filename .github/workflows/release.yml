@@ -45,7 +45,7 @@ jobs:
           fetch-depth: 0
 
       - id: git_version
-        uses: jmylchreest/gha-extract-git-version@ae488acb29a83b8d0e39d5ad534a98f782ff3377
+        uses: jmylchreest/gha-extract-git-version@4dd16f8fe33387e385fc272b89a5ba122bcf0be0
       - id: version
         env:
           GH_TOKEN: ${{ github.token }}
@@ -562,7 +562,7 @@ jobs:
     if: needs.prepare.outputs.is_release == 'true'
     permissions:
       contents: read
-    uses: jmylchreest/gha/.github/workflows/aur.yml@d94c78e59088474081882a40273000530b35b246
+    uses: jmylchreest/gha/.github/workflows/aur.yml@d0b073dd993b21674dfc673e76d98ed2131a96d9
     with:
       packages: rosec-bin rosec-provider-bitwarden-pm-bin rosec-provider-bitwarden-sm-bin rosec-provider-gnome-keyring-bin rosec-provider-keepassxc-file-bin rosec-provider-protonpass-bin rosec-uhid-bin
       tag: ${{ github.ref_name }}
