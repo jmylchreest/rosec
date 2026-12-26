@@ -13,7 +13,7 @@
 pkgname=rosec-git
 pkgver=0.2.5dev4
 pkgrel=1
-pkgdesc="Multi-provider Secret Service daemon with SSH agent, FUSE mount, and PAM unlock (git)"
+pkgdesc='Secret Service daemon with multiple providers, SSH agent, FUSE mount and PAM unlock'
 arch=('x86_64' 'aarch64')
 url="https://github.com/jmylchreest/rosec"
 backup=('etc/pam.d/rosec-enroll')

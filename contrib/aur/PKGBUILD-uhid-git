@@ -15,7 +15,7 @@
 pkgname=rosec-uhid-git
 pkgver=0.2.5dev4
 pkgrel=1
-pkgdesc="Privileged broker for rosec's FIDO2/WebAuthn virtual authenticator (git)"
+pkgdesc='Privileged broker for the rosec FIDO2 and WebAuthn virtual authenticator'
 arch=('x86_64' 'aarch64')
 url="https://github.com/jmylchreest/rosec"
 license=('MIT')

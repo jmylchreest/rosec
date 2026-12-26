@@ -25,7 +25,7 @@
 pkgname=rosec-uhid-bin
 pkgver=@VERSION@
 pkgrel=1
-pkgdesc="Privileged broker for rosec's FIDO2/WebAuthn virtual authenticator (prebuilt)"
+pkgdesc='Privileged broker for the rosec FIDO2 and WebAuthn virtual authenticator'
 arch=('x86_64' 'aarch64')
 url="https://github.com/jmylchreest/rosec"
 license=('MIT')

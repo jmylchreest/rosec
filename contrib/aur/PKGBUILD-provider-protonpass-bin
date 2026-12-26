@@ -3,7 +3,7 @@
 pkgname=rosec-provider-protonpass-bin
 pkgver=@VERSION@
 pkgrel=1
-pkgdesc="Proton Pass read-only provider for rosec (prebuilt)"
+pkgdesc='Read-only Proton Pass provider for rosec'
 arch=('any')
 url="https://github.com/jmylchreest/rosec"
 license=('GPL-3.0-or-later')
