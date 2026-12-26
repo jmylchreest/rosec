@@ -1,0 +1,56 @@
+name: Arch packages
+on:
+  pull_request:
+    paths:
+      - 'contrib/aur/**'
+      - '.github/workflows/**'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing stable release tag
+        required: true
+        type: string
+      publish:
+        description: Publish the stable packages from this tag
+        type: boolean
+        default: false
+  push:
+    branches: [main]
+    paths: ['contrib/aur/**', '.github/workflows/aur.yml', 'LICENSE']
+
+permissions:
+  contents: read
+jobs:
+  preview:
+    if: github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && !inputs.publish)
+    permissions:
+      contents: read
+    uses: jmylchreest/gha/.github/workflows/aur.yml@d94c78e59088474081882a40273000530b35b246
+    with:
+      packages: rosec-bin rosec-git rosec-provider-bitwarden-pm-bin rosec-provider-bitwarden-sm-bin rosec-provider-gnome-keyring-bin rosec-provider-keepassxc-file-bin rosec-provider-protonpass-bin rosec-uhid-bin rosec-uhid-git
+      tag: ${{ inputs.tag || 'v0.2.4' }}
+  stable:
+    if: (github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main')
+    permissions:
+      contents: read
+    uses: jmylchreest/gha/.github/workflows/aur.yml@d94c78e59088474081882a40273000530b35b246
+    with:
+      packages: rosec-bin rosec-provider-bitwarden-pm-bin rosec-provider-bitwarden-sm-bin rosec-provider-gnome-keyring-bin rosec-provider-keepassxc-file-bin rosec-provider-protonpass-bin rosec-uhid-bin
+      tag: ${{ inputs.tag || github.ref_name }}
+      publish: true
+    secrets:
+      aur_key: ${{ secrets.AUR_SSH_KEY }}
+      author: ${{ secrets.AUR_USERNAME }}
+      email: ${{ secrets.AUR_EMAIL }}
+  vcs:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+    uses: jmylchreest/gha/.github/workflows/aur.yml@d94c78e59088474081882a40273000530b35b246
+    with:
+      packages: rosec-git rosec-uhid-git
+      publish: true
+    secrets:
+      aur_key: ${{ secrets.AUR_SSH_KEY }}
+      author: ${{ secrets.AUR_USERNAME }}
+      email: ${{ secrets.AUR_EMAIL }}
