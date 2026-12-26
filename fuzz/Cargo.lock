@@ -2290,7 +2290,7 @@ dependencies = [
 
 [[package]]
 name = "rosec-core"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "aes",
  "anyhow",
@@ -2333,7 +2333,7 @@ dependencies = [
 
 [[package]]
 name = "rosec-ssh-agent"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "anyhow",
  "libc",
@@ -2346,7 +2346,7 @@ dependencies = [
 
 [[package]]
 name = "rosec-wasm"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "aes",
  "anyhow",
