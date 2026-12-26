@@ -37,13 +37,14 @@ jobs:
     if: github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && !inputs.publish)
     permissions:
       contents: read
-    uses: jmylchreest/gha/.github/workflows/aur.yml@c4db25e7d1b6245f9a979c297c0d65d3635f8a6c
+    uses: jmylchreest/gha/.github/workflows/aur.yml@b84b86cc2fabed53a24692d7ef4dc52edb685221
     with:
       config: &recipes |
         defaults:
           architectures: [any]
           archive: '{name}-{version}.wasm.tar.gz'
           license: MIT
+          provides: ['{name}']
           depends: [rosec]
           binaries: []
           readme: false
@@ -73,7 +74,7 @@ jobs:
     if: inputs.release-tag != '' || (github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main')
     permissions:
       contents: write
-    uses: jmylchreest/gha/.github/workflows/aur.yml@c4db25e7d1b6245f9a979c297c0d65d3635f8a6c
+    uses: jmylchreest/gha/.github/workflows/aur.yml@b84b86cc2fabed53a24692d7ef4dc52edb685221
     with:
       config: *recipes
       packages: rosec-bin rosec-provider-bitwarden-pm-bin rosec-provider-bitwarden-sm-bin rosec-provider-gnome-keyring-bin rosec-provider-keepassxc-file-bin rosec-provider-protonpass-bin rosec-uhid-bin
@@ -88,7 +89,7 @@ jobs:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     permissions:
       contents: read
-    uses: jmylchreest/gha/.github/workflows/aur.yml@c4db25e7d1b6245f9a979c297c0d65d3635f8a6c
+    uses: jmylchreest/gha/.github/workflows/aur.yml@b84b86cc2fabed53a24692d7ef4dc52edb685221
     with:
       packages: rosec-git rosec-uhid-git
       publish: true
