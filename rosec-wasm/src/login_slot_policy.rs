@@ -13,6 +13,37 @@ pub(crate) fn registration_field(kind: &str) -> Option<&'static str> {
     }
 }
 
+/// Follow the guest's identity URL precedence. Only the origin belongs in a prompt:
+/// custom endpoints can contain credentials and query parameters.
+pub(crate) fn sign_in_context(kind: &str, options: &HashMap<String, Value>) -> Option<String> {
+    if kind != "bitwarden-pm" {
+        return None;
+    }
+    let option = |name| options.get(name).and_then(Value::as_str);
+    let endpoint = match (option("api_url"), option("identity_url")) {
+        (Some(_), Some(identity)) => identity,
+        _ => option("base_url").unwrap_or_else(|| {
+            if option("region").is_some_and(|region| region.eq_ignore_ascii_case("eu")) {
+                "https://identity.bitwarden.eu"
+            } else {
+                "https://identity.bitwarden.com"
+            }
+        }),
+    };
+    let origin = url::Url::parse(endpoint)
+        .ok()
+        .filter(|url| matches!(url.scheme(), "http" | "https") && url.has_host())?
+        .origin()
+        .ascii_serialization();
+    let account = option("email").filter(|email| {
+        !email.is_empty() && email.len() <= 320 && email.bytes().all(|b| b.is_ascii_graphic())
+    });
+    Some(match account {
+        Some(email) => format!("Account   {email}\nServer    {origin}"),
+        None => format!("Server    {origin}"),
+    })
+}
+
 pub(crate) fn uses_live_credential(kind: &str) -> bool {
     kind == "keepassxc-file"
 }
