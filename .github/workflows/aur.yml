@@ -42,7 +42,7 @@ jobs:
     if: github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && !inputs.publish)
     permissions:
       contents: read
-    uses: jmylchreest/gha/.github/workflows/aur.yml@3802e03d85f7f8e8f93054e6a874e3ac1db6abc6
+    uses: jmylchreest/gha/.github/workflows/aur.yml@5e48ba12bfd26401db53cb1abd49aca7ebccc515 # v1.1.0
     with:
       validate: ${{ inputs.validate || 'metadata' }}
       config: &recipes |
@@ -80,7 +80,7 @@ jobs:
     if: inputs.release-tag != '' || (github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main')
     permissions:
       contents: write
-    uses: jmylchreest/gha/.github/workflows/aur.yml@b84b86cc2fabed53a24692d7ef4dc52edb685221 # v1.0.0
+    uses: jmylchreest/gha/.github/workflows/aur.yml@5e48ba12bfd26401db53cb1abd49aca7ebccc515 # v1.1.0
     with:
       config: *recipes
       packages: rosec-bin rosec-provider-bitwarden-pm-bin rosec-provider-bitwarden-sm-bin rosec-provider-gnome-keyring-bin rosec-provider-keepassxc-file-bin rosec-provider-protonpass-bin rosec-uhid-bin
@@ -95,7 +95,7 @@ jobs:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     permissions:
       contents: read
-    uses: jmylchreest/gha/.github/workflows/aur.yml@b84b86cc2fabed53a24692d7ef4dc52edb685221 # v1.0.0
+    uses: jmylchreest/gha/.github/workflows/aur.yml@5e48ba12bfd26401db53cb1abd49aca7ebccc515 # v1.1.0
     with:
       packages: rosec-git rosec-uhid-git
       publish: true
