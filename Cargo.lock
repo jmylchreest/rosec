@@ -115,7 +115,7 @@ dependencies = [
  "ndk-context",
  "ndk-sys",
  "num_enum",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -744,7 +744,7 @@ version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bd63e33452ffdafd39924c4f05a5dd1e94db646c779c6bd59148a3d95fff5ad4"
 dependencies = [
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "x11rb",
 ]
 
@@ -769,7 +769,7 @@ version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0fa961b519f0b462e3a3b4a34b64d119eeaca1d59af726fe450bbba07a9fc0a1"
 dependencies = [
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -2334,7 +2334,7 @@ dependencies = [
  "iced_runtime",
  "iced_widget",
  "iced_winit",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -2351,7 +2351,7 @@ dependencies = [
  "num-traits",
  "rustc-hash 2.1.5",
  "smol_str 0.2.2",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "web-time",
 ]
 
@@ -2396,7 +2396,7 @@ dependencies = [
  "log",
  "raw-window-handle",
  "rustc-hash 2.1.5",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "unicode-segmentation",
 ]
 
@@ -2419,7 +2419,7 @@ dependencies = [
  "iced_graphics",
  "iced_tiny_skia",
  "log",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -2432,7 +2432,7 @@ dependencies = [
  "iced_core",
  "iced_futures",
  "raw-window-handle",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -2462,7 +2462,7 @@ dependencies = [
  "log",
  "num-traits",
  "rustc-hash 2.1.5",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "unicode-segmentation",
 ]
 
@@ -2476,7 +2476,7 @@ dependencies = [
  "iced_program",
  "log",
  "rustc-hash 2.1.5",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tracing",
  "wasm-bindgen-futures",
  "web-sys",
@@ -2711,7 +2711,7 @@ dependencies = [
  "jni-sys 0.4.1",
  "log",
  "simd_cesu8",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "windows-link 0.100.0",
 ]
 
@@ -2825,7 +2825,7 @@ checksum = "03795bb5dba9d001e861618f7301289e3ad0bb146d0a8192ff5fd8b06d069087"
 dependencies = [
  "enumflags2",
  "libc",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -4281,7 +4281,7 @@ dependencies = [
  "sha1",
  "sha2 0.11.3",
  "tempfile",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "toml 1.2.3+spec-1.1.0",
  "toml_edit",
  "tracing",
@@ -4465,7 +4465,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "tempfile",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tokio",
  "tracing",
  "uuid",
@@ -4504,7 +4504,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "tempfile",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tokio",
  "tokio-websockets",
  "toml 1.2.3+spec-1.1.0",
@@ -5162,7 +5162,7 @@ dependencies = [
  "log",
  "memmap2",
  "rustix 1.1.7",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "wayland-backend",
  "wayland-client",
  "wayland-csd-frame",
@@ -5461,11 +5461,11 @@ dependencies = [
 
 [[package]]
 name = "thiserror"
-version = "2.0.21"
+version = "2.0.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "09e52cb86a36cede5cb101bf8908837b3e4c6e5e59fe7fd85c23fb56200d189e"
+checksum = "c21300cb2a837045128c2d4c73955e9e85128ad08d789c1b41c24ee1b116d8d6"
 dependencies = [
- "thiserror-impl 2.0.21",
+ "thiserror-impl 2.0.24",
 ]
 
 [[package]]
@@ -5481,9 +5481,9 @@ dependencies = [
 
 [[package]]
 name = "thiserror-impl"
-version = "2.0.21"
+version = "2.0.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fe5197923287db20a58125f0bc85c062f7f2c892de97b18c356f9efb14b28524"
+checksum = "a34eeede7ab47a68da2c8682932c532f95f05d48040854615b1abea0beb3f2a1"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -6349,7 +6349,7 @@ dependencies = [
  "pulley-interpreter",
  "smallvec",
  "target-lexicon",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "wasmparser 0.261.0",
  "wasmtime-environ",
  "wasmtime-internal-core",
@@ -6444,7 +6444,7 @@ dependencies = [
  "rand",
  "rustix 1.1.7",
  "rustix-linux-procfs",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tokio",
  "tracing",
  "url",
@@ -6692,7 +6692,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a5180b30f6a119935489574d7967b50a4bd1833985dc447d9f37a7c30c3ec46a"
 dependencies = [
  "bitflags 2.13.2",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tracing",
  "wasmtime",
  "wasmtime-environ",
@@ -6773,7 +6773,7 @@ dependencies = [
  "clipboard_wayland",
  "clipboard_x11",
  "raw-window-handle",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
