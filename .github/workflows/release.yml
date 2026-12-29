@@ -493,7 +493,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Create snapshot release
-        uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3
         with:
           name: "Development Snapshot"
           tag_name: snapshot
@@ -545,7 +545,7 @@ jobs:
         run: bash contrib/collect-release-assets.sh artifacts release
 
       - name: Create GitHub release
-        uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3
         with:
           name: "rosec ${{ needs.prepare.outputs.version_tag }}"
           tag_name: ${{ needs.prepare.outputs.version_tag }}
