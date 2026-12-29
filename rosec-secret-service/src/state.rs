@@ -176,7 +176,18 @@ impl std::fmt::Debug for ServiceState {
 }
 
 /// Bound concurrent provider work per refresh, including scheduled and D-Bus syncs.
-pub const PROVIDER_REFRESH_CONCURRENCY: usize = 4;
+const PROVIDER_REFRESH_CONCURRENCY: usize = 4;
+
+/// A locked provider resets its polling interval. Skipped checks leave it unchanged.
+pub enum ScheduledCheck {
+    Locked(String),
+    Attempted {
+        provider_id: String,
+        started: Instant,
+        cached: bool,
+        result: Result<bool, FdoError>,
+    },
+}
 
 impl ServiceState {
     pub fn new(
@@ -2425,14 +2436,91 @@ impl ServiceState {
             .for_each_concurrent(
                 PROVIDER_REFRESH_CONCURRENCY,
                 |provider: Arc<dyn Provider>| async move {
-                    if provider.status().await.is_ok_and(|status| !status.locked)
-                        && let Err(e) = self.try_sync_provider(provider.id()).await
+                    if !provider.capabilities().contains(&Capability::Sync)
+                        || !provider.status().await.is_ok_and(|status| !status.locked)
+                        || !self.provider_is_current(provider.id(), &provider)
                     {
-                        warn!(provider = %provider.id(), "Refresh: background sync failed: {e}");
+                        return;
+                    }
+                    let id = provider.id().to_owned();
+                    if let Err(e) = self.try_sync_provider_instance(provider, false).await {
+                        warn!(provider = %id, "Refresh: background sync failed: {e}");
                     }
                 },
             )
             .await;
+    }
+
+    /// Run one scheduling tick. Keep status and sync in the same bounded
+    /// future so a busy provider cannot delay other providers' eligibility checks.
+    pub async fn check_due_providers(
+        self: &Arc<Self>,
+        last_checked: &HashMap<String, Instant>,
+        tick_secs: u64,
+    ) -> Vec<ScheduledCheck> {
+        use futures_util::StreamExt as _;
+
+        let config = self.live_config();
+        let base_interval = config.service.refresh_interval_secs.unwrap_or(60);
+        let mut checks = Vec::new();
+        for provider in self.providers_ordered() {
+            if !provider.capabilities().contains(&Capability::Sync) {
+                continue;
+            }
+            let config = &config;
+            checks.push(async move {
+                let id = provider.id();
+                let status = match provider.status().await {
+                    Ok(status) => status,
+                    Err(e) => {
+                        debug!(provider = %id, error = %e, "status check failed, skipping");
+                        return None;
+                    }
+                };
+                if !self.provider_is_current(id, &provider) {
+                    return None;
+                }
+                if status.locked {
+                    return Some(ScheduledCheck::Locked(id.to_owned()));
+                }
+                let fraction = if status.cached {
+                    config
+                        .provider
+                        .iter()
+                        .find(|entry| entry.id == id)
+                        .map_or(0.2, |entry| entry.effective_cache_sync_modifier())
+                } else {
+                    1.0
+                };
+                let interval = (base_interval as f64 * fraction)
+                    .ceil()
+                    .max(tick_secs as f64) as u64;
+                let started = Instant::now();
+                if last_checked
+                    .get(id)
+                    .is_some_and(|&last| started.duration_since(last).as_secs() < interval)
+                {
+                    return None;
+                }
+                if status.cached {
+                    debug!(provider = %id, effective_interval_secs = interval,
+                        "background: provider cached, using accelerated sync interval");
+                }
+                let provider_id = id.to_owned();
+                let result = self.try_sync_provider_instance(provider, true).await;
+                Some(ScheduledCheck::Attempted {
+                    provider_id,
+                    started,
+                    cached: status.cached,
+                    result,
+                })
+            });
+        }
+        futures_util::stream::iter(checks)
+            .buffered(PROVIDER_REFRESH_CONCURRENCY)
+            .filter_map(futures_util::future::ready)
+            .collect()
+            .await
     }
 
     /// Scheduled variant of `try_sync_provider`: check for remote changes
@@ -3335,6 +3423,9 @@ mod tests {
         lock_calls: AtomicUsize,
         locked: AtomicBool,
         lock_fails: AtomicBool,
+        block_status_once: AtomicBool,
+        status_started: tokio::sync::Notify,
+        status_resume: tokio::sync::Notify,
         block_sync: AtomicBool,
         block_list_once: AtomicBool,
         list_started: tokio::sync::Notify,
@@ -3503,6 +3594,12 @@ mod tests {
         }
 
         async fn status(&self) -> Result<ProviderStatus, ProviderError> {
+            if let Some(sync) = &self.sync
+                && sync.block_status_once.swap(false, Ordering::SeqCst)
+            {
+                sync.status_started.notify_one();
+                sync.status_resume.notified().await;
+            }
             if self.sync.as_ref().is_some_and(|s| s.status_fails) {
                 return Err(ProviderError::Unavailable("private status payload".into()));
             }
@@ -4230,6 +4327,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn scheduled_check_can_sync_while_another_status_is_pending() {
+        let (a, ready) = MockProvider::syncable("ready");
+        let (b, busy) = MockProvider::syncable("busy");
+        let state = state_with(vec![a, b]).await;
+        ready.block_sync.store(true, Ordering::SeqCst);
+        busy.block_status_once.store(true, Ordering::SeqCst);
+        let mut last_checked = HashMap::new();
+        let (checks, released) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(state.check_due_providers(&last_checked, 5), async {
+                busy.status_started.notified().await;
+                ready.sync_started.notified().await;
+                let released = Instant::now();
+                ready.sync_resume.notify_one();
+                busy.status_resume.notify_one();
+                released
+            })
+        })
+        .await
+        .expect("busy status blocked the other provider");
+        for check in checks {
+            let ScheduledCheck::Attempted {
+                provider_id,
+                started,
+                result,
+                ..
+            } = check
+            else {
+                panic!("both providers are unlocked");
+            };
+            assert!(result.unwrap());
+            last_checked.insert(provider_id, started);
+        }
+        assert!(last_checked["ready"] <= released);
+        assert!(last_checked["busy"] >= released);
+        assert!(state.check_due_providers(&last_checked, 5).await.is_empty());
+        busy.locked.store(true, Ordering::SeqCst);
+        assert!(
+            matches!(state.check_due_providers(&last_checked, 5).await.as_slice(),
+            [ScheduledCheck::Locked(id)] if id == "busy")
+        );
+    }
+
+    #[tokio::test]
     async fn refresh_sync_overlap_keeps_locked_and_failing_providers_isolated() {
         let (a, first) = MockProvider::syncable("first");
         let (b, second) = MockProvider::syncable("second");
@@ -4242,7 +4382,12 @@ mod tests {
             .lock()
             .unwrap()
             .push_back(Err(ProviderError::Unavailable("offline".into())));
-        let state = state_with(vec![a, b, c]).await;
+        let local = Arc::new(MockSync::default());
+        let d = Arc::new(MockProvider {
+            sync: Some(Arc::clone(&local)),
+            ..MockProvider::configured("local", &[])
+        });
+        let state = state_with(vec![a, b, c, d]).await;
         tokio::time::timeout(Duration::from_secs(5), async {
             tokio::join!(state.sync_unlocked_providers(), async {
                 first.sync_started.notified().await;
@@ -4253,6 +4398,7 @@ mod tests {
         })
         .await
         .expect("independent syncs stalled");
+        assert_eq!(local.sync_calls.load(Ordering::SeqCst), 0);
         assert_eq!(locked.sync_calls.load(Ordering::SeqCst), 0);
         assert_eq!(second.sync_calls.load(Ordering::SeqCst), 1);
         assert!(!state.try_sync_provider("first").await.unwrap());
