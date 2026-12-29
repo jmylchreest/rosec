@@ -57,24 +57,33 @@ async fn password_proxy(
     capability: rosec_core::Capability,
 ) -> Result<zbus::Proxy<'static>> {
     let conn = crate::conn().await?;
-    let items = zbus::Proxy::new(
-        &conn,
-        "org.freedesktop.secrets",
-        "/org/rosec/Items",
-        "org.rosec.Items",
-    )
-    .await?;
-    let caps: Vec<String> = items.call("GetCapabilities", &(id,)).await?;
-    if !caps.contains(&format!("{capability:?}")) {
-        bail!(capability.unsupported_message(id));
-    }
-    Ok(zbus::Proxy::new(
+    let proxy = zbus::Proxy::new(
         &conn,
         "org.freedesktop.secrets",
         "/org/rosec/Daemon",
         "org.rosec.Daemon",
     )
-    .await?)
+    .await?;
+    if !has_capability(&proxy, id, capability).await? {
+        bail!(capability.unsupported_message(id));
+    }
+    Ok(proxy)
+}
+
+pub(crate) async fn has_capability(
+    daemon: &zbus::Proxy<'_>,
+    id: &str,
+    capability: rosec_core::Capability,
+) -> Result<bool> {
+    let items = zbus::Proxy::new(
+        daemon.connection(),
+        daemon.destination().clone(),
+        "/org/rosec/Items",
+        "org.rosec.Items",
+    )
+    .await?;
+    let caps: Vec<String> = items.call("GetCapabilities", &(id,)).await?;
+    Ok(caps.contains(&format!("{capability:?}")))
 }
 
 // Shared helpers

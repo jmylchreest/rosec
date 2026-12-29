@@ -34,7 +34,10 @@ pub async fn run(vault_id: &str) -> Result<()> {
             mut entries,
             snapshot_present,
         } => {
-            if !snapshot_present {
+            if !snapshot_present
+                && super::has_capability(&proxy, vault_id, rosec_core::Capability::OfflineCache)
+                    .await?
+            {
                 println!("No offline snapshot is present.");
             }
             let keys = super::cache_hardware_labels(&proxy, vault_id).await?;

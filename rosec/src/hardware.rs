@@ -232,17 +232,28 @@ fn assertion_secret(output: &[u8], challenge: &str) -> Result<Zeroizing<[u8; 32]
 }
 
 pub async fn enroll(id: &str, device: Option<&Path>, label: Option<String>) -> Result<()> {
-    let tty = crate::open_tty_owned_fd().context("enrollment requires a terminal")?;
-    let candidates = devices(device)?;
-    let device = select_device(&candidates, false).await?;
     let proxy = crate::verified_proxy(crate::conn().await?).await?;
+    enroll_with_proxy(&proxy, id, device, label).await
+}
+
+async fn enroll_with_proxy(
+    proxy: &zbus::Proxy<'_>,
+    id: &str,
+    device: Option<&Path>,
+    label: Option<String>,
+) -> Result<()> {
     // Check support and vault state before asking for a PIN or creating a credential.
-    let enrolled = entries(&proxy, id).await?;
+    let enrolled = entries(proxy, id).await?;
     let management = proxy
         .call::<_, _, rosec_core::PasswordManagementStatus>("PasswordManagement", &(id,))
         .await;
     let (cached, existing) = match management.map_err(zbus::fdo::Error::from) {
         Ok((route, mut entries, _)) if route == "login-password" => {
+            ensure!(
+                crate::provider::has_capability(proxy, id, rosec_core::Capability::OfflineCache)
+                    .await?,
+                "Provider '{id}' does not support security key enrollment"
+            );
             entries.extend(enrolled.into_iter().map(|(id, label, _, _)| (id, label)));
             (true, entries)
         }
@@ -251,6 +262,9 @@ pub async fn enroll(id: &str, device: Option<&Path>, label: Option<String>) -> R
         }
         Err(error) => return Err(error.into()),
     };
+    let tty = crate::open_tty_owned_fd().context("enrollment requires a terminal")?;
+    let candidates = devices(device)?;
+    let device = select_device(&candidates, false).await?;
     let label = label.unwrap_or_else(|| available_label(product_name(device), &existing));
     ensure!(
         !existing.iter().any(|(_, existing)| existing == &label),
@@ -467,6 +481,51 @@ pub async fn unlock_available<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn live_login_enrollment_rejects_fido_before_device_selection() {
+        struct Live;
+        #[zbus::interface(name = "org.rosec.Daemon")]
+        impl Live {
+            fn hardware_entries_with_labels(&self, _id: &str) -> Vec<Entry> {
+                vec![]
+            }
+            fn password_management(&self, _id: &str) -> rosec_core::PasswordManagementStatus {
+                ("login-password".into(), vec![], false)
+            }
+        }
+        struct Items;
+        #[zbus::interface(name = "org.rosec.Items")]
+        impl Items {
+            fn get_capabilities(&self, _id: &str) -> Vec<String> {
+                vec!["LoginPassword".into()]
+            }
+        }
+        let bus = crate::private_bus::PrivateBus::new();
+        let conn = zbus::connection::Builder::address(bus.address.as_str())
+            .serve_at("/org/rosec/Daemon", Live)
+            .serve_at("/org/rosec/Items", Items)
+            .build()
+            .await
+            .unwrap();
+        let proxy = zbus::Proxy::new(
+            &conn,
+            conn.unique_name().unwrap(),
+            "/org/rosec/Daemon",
+            "org.rosec.Daemon",
+        )
+        .await
+        .unwrap();
+        let error = enroll_with_proxy(&proxy, "live", Some(Path::new("/missing")), None)
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("does not support security key enrollment"),
+            "{error}"
+        );
+    }
 
     #[tokio::test]
     async fn no_device_skips_provider_entry_queries() {
