@@ -208,22 +208,13 @@ pub(super) async fn find_conflicts(
             Err(_) => return Vec::new(),
         };
 
-    let mut out = Vec::new();
-    for (path, is_locked) in unlocked
-        .into_iter()
-        .map(|p| (p, false))
-        .chain(locked.into_iter().map(|p| (p, true)))
-    {
-        if let Ok(summary) = crate::fetch_item_data(conn, &path, is_locked).await {
-            // The label query is a glob match server-side; keep only exact
-            // label matches so the hint mirrors the provider's dedup.
-            if attributes.is_empty() && summary.label != label {
-                continue;
-            }
-            out.push(summary);
-        }
-    }
-    out
+    use futures_util::StreamExt;
+    // The label query is a glob match server-side. Keep only exact label
+    // matches so the hint mirrors the provider's dedup.
+    crate::item_summaries(conn, unlocked, locked, crate::MetadataFailure::Skip)
+        .filter(|item| futures_util::future::ready(!attributes.is_empty() || item.label == label))
+        .collect()
+        .await
 }
 
 /// Determine the editor command.  Checks `$VISUAL`, then `$EDITOR`, then
@@ -297,7 +288,7 @@ pub(super) struct FetchedItemData {
 }
 
 /// Fetch a full item's data (label, public attributes, secret names + values)
-/// from D-Bus.  Unlike `fetch_item_data` (which returns only public metadata),
+/// from D-Bus.  Unlike `item_properties` (which returns only public metadata),
 /// this also retrieves all secret attributes via the `org.rosec.Secrets`
 /// extension interface.
 pub(super) async fn fetch_full_item(
