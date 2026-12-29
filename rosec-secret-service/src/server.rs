@@ -92,7 +92,7 @@ pub async fn register_objects_with_full_config(
 /// the same service handlers on the new connection.
 ///
 /// Does **not** re-register dynamic `SecretItem` objects — call
-/// `state.clear_registered_items()` + `state.rebuild_cache()` after swapping
+/// `state.clear_registered_items()` + `state.refresh_cache()` after swapping
 /// the connection for that.
 pub async fn re_register_top_level_objects(
     conn: &Connection,

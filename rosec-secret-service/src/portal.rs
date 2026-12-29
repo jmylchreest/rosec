@@ -343,7 +343,7 @@ impl PortalSecret {
         tracing::info!(app_id, path = %item_path, "portal: stored new secret");
 
         // Rebuild the item cache so subsequent lookups find it immediately.
-        let _ = self.state.rebuild_cache().await;
+        let _ = self.state.refresh_cache().await;
 
         Ok(secret_bytes)
     }

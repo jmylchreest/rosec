@@ -46,18 +46,18 @@ impl SecretItem {
     /// registration-time snapshot — empty attributes for items first
     /// registered while the provider was locked. Falls back to the snapshot
     /// only if the item has been evicted from the cache.
-    fn current_meta(&self) -> ItemMeta {
-        self.state
-            .items_cache
-            .lock()
-            .ok()
-            .and_then(|cache| cache.get(&self.state.path).cloned())
-            .unwrap_or_else(|| self.state.meta.clone())
+    fn with_current_meta<T>(&self, read: impl FnOnce(&ItemMeta) -> T) -> T {
+        let cache = self.state.items_cache.lock().ok();
+        let meta = cache
+            .as_ref()
+            .and_then(|items| items.get(&self.state.path))
+            .unwrap_or(&self.state.meta);
+        read(meta)
     }
 
-    /// Live lock state for this item.  See [`Self::current_meta`].
+    /// Live lock state for this item. See [`Self::with_current_meta`].
     fn is_locked(&self) -> bool {
-        self.current_meta().locked
+        self.with_current_meta(|meta| meta.locked)
     }
 }
 
@@ -65,12 +65,12 @@ impl SecretItem {
 impl SecretItem {
     #[zbus(property(emits_changed_signal = "invalidates"))]
     fn label(&self) -> String {
-        self.current_meta().label
+        self.with_current_meta(|meta| meta.label.clone())
     }
 
     #[zbus(property(emits_changed_signal = "invalidates"))]
     fn attributes(&self) -> HashMap<String, String> {
-        self.current_meta().attributes
+        self.with_current_meta(|meta| meta.attributes.clone())
     }
 
     #[zbus(property(emits_changed_signal = "invalidates"))]
@@ -81,8 +81,7 @@ impl SecretItem {
     /// Unix timestamp when the item was created (0 if unknown).
     #[zbus(property(emits_changed_signal = "invalidates"))]
     fn created(&self) -> u64 {
-        self.current_meta()
-            .created
+        self.with_current_meta(|meta| meta.created)
             .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
             .map(|d| d.as_secs())
             .unwrap_or(0)
@@ -91,8 +90,7 @@ impl SecretItem {
     /// Unix timestamp when the item was last modified (0 if unknown).
     #[zbus(property(emits_changed_signal = "invalidates"))]
     fn modified(&self) -> u64 {
-        self.current_meta()
-            .modified
+        self.with_current_meta(|meta| meta.modified)
             .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
             .map(|d| d.as_secs())
             .unwrap_or(0)
@@ -468,6 +466,8 @@ mod tests {
         // Simulate the post-unlock cache rebuild swapping in plaintext attrs.
         let mut unlocked_meta = meta(false);
         unlocked_meta.label = "My SSH Key".to_string();
+        unlocked_meta.created = Some(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(10));
+        unlocked_meta.modified = Some(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(20));
         unlocked_meta.attributes = Attributes::from([
             ("rosec:type".to_string(), "ssh-key".to_string()),
             ("fingerprint".to_string(), "SHA256:abc123".to_string()),
@@ -480,6 +480,8 @@ mod tests {
 
         assert!(!item.locked());
         assert_eq!(item.label(), "My SSH Key");
+        assert_eq!(item.created(), 10);
+        assert_eq!(item.modified(), 20);
         let attrs = item.attributes();
         assert_eq!(attrs.get("rosec:type").map(String::as_str), Some("ssh-key"));
         assert_eq!(
@@ -490,5 +492,11 @@ mod tests {
             attrs.get("public_key").map(String::as_str),
             Some("ssh-ed25519 AAAA...")
         );
+
+        items_cache.lock().unwrap().clear();
+        assert_eq!(item.label(), "Locked Label");
+        assert!(item.locked());
+        assert_eq!((item.created(), item.modified()), (0, 0));
+        assert_eq!(item.attributes()["fingerprint"], "");
     }
 }

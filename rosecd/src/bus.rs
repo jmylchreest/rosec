@@ -289,12 +289,12 @@ async fn migrate_to_session_bus(
         .await
         .context("re-register top-level objects on session bus")?;
 
-    // Clear registered items so rebuild_cache re-registers them all on the
+    // Clear registered items so refresh_cache re-registers them all on the
     // new connection's ObjectServer.
     state.clear_registered_items();
 
     // Rebuild the cache — this re-registers all dynamic SecretItem objects.
-    if let Err(e) = state.rebuild_cache().await {
+    if let Err(e) = state.refresh_cache().await {
         tracing::warn!("cache rebuild after migration failed: {e}");
         // Non-fatal — items will be registered on the next sync tick.
     }
