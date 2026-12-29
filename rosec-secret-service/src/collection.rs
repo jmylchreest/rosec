@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use rosec_core::{Capability, ItemMeta, NewItem, Provider, SecretBytes, meta_matches_query};
+use rosec_core::{Capability, ItemMeta, NewItem, Provider, SecretBytes, metadata_matcher};
 use tracing::{debug, info};
 use zbus::OwnedObjectPath;
 use zbus::fdo::Error as FdoError;
@@ -57,6 +57,7 @@ impl SecretCollection {
         let state = &self.state.service_state;
         let owner = if replace {
             let order = state.registry.order_snapshot();
+            let matches = metadata_matcher(&item.attributes);
             let items = self
                 .state
                 .items
@@ -69,7 +70,7 @@ impl SecretCollection {
                         && if item.attributes.is_empty() {
                             meta.label == item.label
                         } else {
-                            meta_matches_query(meta, &item.attributes)
+                            matches(meta)
                         }
                 })
                 .min_by(|a, b| {
@@ -200,13 +201,10 @@ impl SecretCollection {
             .lock()
             .map_err(|_| FdoError::Failed("items lock poisoned".to_string()))?;
 
-        // meta_matches_query honours HMAC-fingerprinted sidecar entries;
-        // attributes_match reads plaintext attrs which are empty pre-unlock.
+        let matches = metadata_matcher(&attributes);
         let matched: Vec<OwnedObjectPath> = items
             .iter()
-            .filter(|(_, item)| {
-                view.includes(&item.provider_id) && meta_matches_query(item, &attributes)
-            })
+            .filter(|(_, item)| view.includes(&item.provider_id) && matches(item))
             .map(|(path, _)| to_object_path(path))
             .collect();
 
