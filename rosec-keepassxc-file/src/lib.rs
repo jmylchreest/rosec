@@ -422,7 +422,7 @@ fn with_db<R>(f: impl FnOnce(&str, &Database) -> R) -> Result<R, (String, ErrorK
 
 fn lookup_entry_by_id<'a>(db: &'a Database, id: &str) -> Option<keepass::db::EntryRef<'a>> {
     let target = uuid::Uuid::parse_str(id).ok()?;
-    db.iter_all_entries().find(|e| e.id().uuid() == target)
+    db.entry(target.into())
 }
 
 fn matches_filter(
@@ -751,4 +751,22 @@ pub fn get_notification_config(_: ()) -> FnResult<Json<NotificationConfigRespons
         error_kind: None,
         subscription: None,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lookup_uses_the_entry_uuid_and_rejects_unknown_ids() {
+        let mut db = Database::new();
+        let first = db.root_mut().add_entry().id();
+        let second = db.root_mut().add_entry().id();
+        for id in [first, second] {
+            let key = id.uuid().to_string();
+            assert_eq!(lookup_entry_by_id(&db, &key).map(|e| e.id()), Some(id));
+        }
+        assert!(lookup_entry_by_id(&db, "invalid").is_none());
+        assert!(lookup_entry_by_id(&db, &uuid::Uuid::nil().to_string()).is_none());
+    }
 }
