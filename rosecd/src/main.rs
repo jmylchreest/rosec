@@ -382,7 +382,10 @@ async fn run() -> Result<()> {
         // Follow migration before watching the serving connection. A failed name
         // claim leaves the private broker active.
         #[cfg(feature = "private-socket")]
-        if let bus::BusMode::Private { ref socket_path } = bus_mode {
+        if let bus::BusMode::Private {
+            ref socket_path, ..
+        } = bus_mode
+        {
             if bus_config.no_migrate {
                 tracing::info!(
                     socket = %socket_path.display(),

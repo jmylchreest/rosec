@@ -35,22 +35,22 @@ repository = "https://github.com/jmylchreest/rosec"
 
 [workspace.dependencies]
 anyhow = "1.0.105"
-thiserror = "2.0.21"
+thiserror = "2.0.27"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter", "fmt"] }
-async-trait = "0.1.92"
+async-trait = "0.1.95"
 zeroize = { version = "1.9.2", features = ["serde"] }
 iced = { version = "0.14.0", default-features = false, features = ["tiny-skia", "tokio", "x11", "wayland", "advanced", "advanced-shaping"] }
-tokio = { version = "1.54.2", features = ["macros", "rt-multi-thread", "time", "sync", "signal", "process"] }
+tokio = { version = "1.55.1", features = ["macros", "rt-multi-thread", "time", "sync", "signal", "process"] }
 wait-timeout = "0.2"
 landlock = "0.4.8"
 crossbeam-channel = "0.5"
 toml = "1.2.3"
 sha1 = "0.11.0"
 sha2 = "0.11.3"
-data-encoding = "2.11.1"
+data-encoding = "2.12.0"
 aes = { version = "0.9.4", features = ["zeroize"] }
 cbc = { version = "0.2.1", features = ["alloc", "zeroize"] }
 hmac = "0.13.0"
@@ -74,12 +74,12 @@ clap = { version = "4", features = ["derive", "wrap_help"] }
 url = "2"
 
 # Hoisted from per-crate declarations to ensure version consistency
-zbus = { version = "6.6.0", features = ["tokio"] }
-uuid = { version = "1.29.3", features = ["v4"] }
+zbus = { version = "6.9.0", features = ["tokio"] }
+uuid = { version = "1.30.0", features = ["v4"] }
 notify = "9"
-busd = "0.8"
-ssh-key = { version = "0.7.0", features = ["crypto", "encryption"] }
-fuser = "0.20.0"
+busd = "0.9"
+ssh-key = { version = "0.7.1", features = ["crypto", "encryption"] }
+fuser = "0.23.0"
 signature = "3.0.0"
 
 # Dev dependencies for git hooks
