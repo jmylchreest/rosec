@@ -68,7 +68,7 @@ use rosec_core::dedup::is_stale;
 use rosec_core::router::Router;
 use rosec_core::{
     ATTR_PROVIDER, ATTR_TYPE, Attributes, AutoLockPolicy, Capability, ItemMeta, ItemType,
-    LoginPasswordSlotAction, Provider, ProviderError, SecretBytes, UnlockInput, meta_matches_query,
+    LoginPasswordSlotAction, Provider, ProviderError, SecretBytes, UnlockInput, metadata_matcher,
 };
 use tracing::{debug, info, warn};
 use zbus::Connection;
@@ -2036,8 +2036,9 @@ impl ServiceState {
         let mut unlocked = Vec::new();
         let mut locked = Vec::new();
 
+        let matches = metadata_matcher(attrs);
         for (path, meta) in cache.iter() {
-            if !meta_matches_query(meta, attrs) {
+            if !matches(meta) {
                 continue;
             }
             if meta.locked {
@@ -2064,8 +2065,9 @@ impl ServiceState {
         })?;
 
         let mut results = Vec::new();
+        let matches = metadata_matcher(attrs);
         for (path, meta) in cache.iter() {
-            if meta_matches_query(meta, attrs) {
+            if matches(meta) {
                 results.push((path.clone(), meta.clone()));
             }
         }
@@ -2280,10 +2282,10 @@ impl ServiceState {
             .map_err(|e| FdoError::Failed(format!("resolve task panicked: {e}")))??;
 
         if let Some(attrs) = attributes {
-            let attrs: Attributes = attrs.into_iter().collect();
+            let matches = metadata_matcher(&attrs);
             Ok(entries
                 .into_iter()
-                .filter(|(_, item)| meta_matches_query(item, &attrs))
+                .filter(|(_, item)| matches(item))
                 .collect())
         } else {
             Ok(entries)

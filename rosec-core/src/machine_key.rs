@@ -80,9 +80,7 @@ fn load_or_create_inner() -> Result<Zeroizing<Vec<u8>>, String> {
     }
 }
 
-// Metadata sidecars hash attributes independently. If the key is unusable,
-// each attribute reaches this function; report the unchanged failure once and
-// allow a later successful load to re-arm reporting if the problem returns.
+// Report an unchanged failure once. A successful load re-arms reporting.
 static REPORTED_ERROR: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 
 fn report_error_once(error: &str) {
@@ -339,6 +337,47 @@ mod tests {
         unsafe { std::env::remove_var("XDG_DATA_HOME") };
         drop(_guard);
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn sidecar_queries_are_lazy_fail_closed_and_retry_on_the_next_scan() {
+        with_tmp_home(|| {
+            use crate::{Attributes, ItemMeta, metadata_matcher, sidecar_attribute_hash};
+            let path = machine_key_path().unwrap();
+            let query =
+                Attributes::from([("app".into(), "one".into()), ("tag".into(), "two".into())]);
+            let mut item = ItemMeta {
+                id: "1".into(),
+                provider_id: "vault".into(),
+                label: "test".into(),
+                attributes: query.clone(),
+                created: None,
+                modified: None,
+                locked: false,
+                attribute_hashes: None,
+            };
+            let matches = metadata_matcher(&query);
+            assert!(matches(&item));
+            assert!(!path.exists());
+            item.attribute_hashes = Some(Attributes::new());
+            assert!(metadata_matcher(&Attributes::new())(&item));
+            assert!(!path.exists());
+
+            let hashes = query
+                .iter()
+                .map(|(k, v)| (k.clone(), sidecar_attribute_hash(v).unwrap()))
+                .collect();
+            item.attribute_hashes = Some(hashes);
+            assert!(matches(&item));
+            let key = load_or_create().unwrap();
+            std::fs::write(&path, b"bad key").unwrap();
+            assert!(matches(&item));
+            assert!(!metadata_matcher(&query)(&item));
+            std::fs::write(path, key.as_slice()).unwrap();
+            assert!(metadata_matcher(&query)(&item));
+            item.attribute_hashes.as_mut().unwrap().remove("app");
+            assert!(!matches(&item));
+        });
     }
 
     #[test]

@@ -476,48 +476,58 @@ impl ItemMeta {
     }
 }
 
-/// HMAC-SHA256 fingerprint of an attribute value, hex-encoded.
-///
-/// Used by providers with [`Capability::MetadataCache`] to populate
-/// [`ItemMeta::attribute_hashes`] without exposing the plaintext value.
-/// The HMAC key is derived once from the per-machine seed
-/// ([`machine_key::load_or_create`]) so fingerprints are stable across
-/// rosecd runs on the same machine but not portable across machines.
-///
-/// Returns `None` if the machine key is unavailable (the caller should
-/// fall back to skipping the entry rather than emitting plaintext).
-pub fn sidecar_attribute_hash(value: &str) -> Option<String> {
+/// Fingerprint attributes with a single machine key for one sidecar operation.
+/// Defer loading until the first value, then drop the derived key with the closure.
+/// A subsequent operation rechecks the file, including after a failed load.
+pub fn sidecar_attribute_hasher() -> impl Fn(&str) -> Option<String> {
     use hmac::{Hmac, KeyInit, Mac};
     use sha2::Sha256;
 
-    let mk = machine_key::load_or_create().ok()?;
-    let hk = hkdf::Hkdf::<Sha256>::new(None, &mk);
-    let mut hash_key = [0u8; 32];
-    hk.expand(b"rosec-sidecar-attribute-hash-v1", &mut hash_key)
-        .ok()?;
-
-    let mut mac = Hmac::<Sha256>::new_from_slice(&hash_key).ok()?;
-    mac.update(value.as_bytes());
-    let bytes = mac.finalize().into_bytes();
-    Some(bytes.iter().map(|b| format!("{b:02x}")).collect::<String>())
+    let key = std::cell::OnceCell::new();
+    move |value| {
+        let key = key.get_or_init(|| {
+            let mk = machine_key::load_or_create().ok()?;
+            let hk = hkdf::Hkdf::<Sha256>::new(None, &mk);
+            let mut hash_key = Zeroizing::new([0u8; 32]);
+            hk.expand(b"rosec-sidecar-attribute-hash-v1", &mut *hash_key)
+                .ok()?;
+            Some(hash_key)
+        });
+        let mut mac = Hmac::<Sha256>::new_from_slice(key.as_ref()?.as_slice()).ok()?;
+        mac.update(value.as_bytes());
+        Some(data_encoding::HEXLOWER.encode(&mac.finalize().into_bytes()))
+    }
 }
 
-/// Match a query against an item's metadata, dispatching between plaintext
-/// equality (for normal items) and HMAC-fingerprint equality (for items
-/// surfaced via [`Capability::MetadataCache`] while their provider is
-/// locked).
-///
-/// Returns `true` when every `(key, value)` in `query` matches the item.
-/// For hash-form items the query value is fingerprinted via
-/// [`sidecar_attribute_hash`] before comparison.
-pub fn meta_matches_query(meta: &ItemMeta, query: &Attributes) -> bool {
-    if let Some(hashes) = &meta.attribute_hashes {
-        return query.iter().all(|(k, v)| match sidecar_attribute_hash(v) {
-            Some(h) => hashes.get(k) == Some(&h),
-            None => false,
+/// HMAC-SHA256 fingerprint of a single sidecar value. Never fall back to plaintext.
+pub fn sidecar_attribute_hash(value: &str) -> Option<String> {
+    sidecar_attribute_hasher()(value)
+}
+
+/// Match a single query across plaintext and locked sidecar metadata. Only
+/// compute fingerprints on the first sidecar hit and never match a partial query.
+pub fn metadata_matcher(query: &Attributes) -> impl Fn(&ItemMeta) -> bool + '_ {
+    let fingerprints = std::cell::OnceCell::new();
+    move |meta| {
+        let Some(hashes) = &meta.attribute_hashes else {
+            return attributes_match(&meta.attributes, query);
+        };
+        let hashed = fingerprints.get_or_init(|| {
+            let hash = sidecar_attribute_hasher();
+            query
+                .iter()
+                .map(|(k, v)| Some((k.clone(), hash(v)?)))
+                .collect::<Option<Attributes>>()
         });
+        hashed
+            .as_ref()
+            .is_some_and(|attrs| attributes_match(hashes, attrs))
     }
-    attributes_match(&meta.attributes, query)
+}
+
+/// Match one item. Use [`metadata_matcher`] to reuse fingerprints across a scan.
+pub fn meta_matches_query(meta: &ItemMeta, query: &Attributes) -> bool {
+    metadata_matcher(query)(meta)
 }
 
 pub struct SecretBytes(Zeroizing<Vec<u8>>);

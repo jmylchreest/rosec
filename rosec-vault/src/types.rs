@@ -177,10 +177,14 @@ pub struct MetaItem {
 
 impl MetaItem {
     pub fn from_item(item: &VaultItemData) -> Self {
+        Self::from_item_with_hasher(item, &rosec_core::sidecar_attribute_hasher())
+    }
+
+    fn from_item_with_hasher(item: &VaultItemData, hash: &impl Fn(&str) -> Option<String>) -> Self {
         let attribute_hashes = item
             .attributes
             .iter()
-            .filter_map(|(k, v)| rosec_core::sidecar_attribute_hash(v).map(|h| (k.clone(), h)))
+            .filter_map(|(k, v)| hash(v).map(|h| (k.clone(), h)))
             .collect();
         Self {
             id: item.id.clone(),
@@ -201,9 +205,13 @@ pub struct MetaSidecar {
 
 impl MetaSidecar {
     pub fn from_items(items: &[VaultItemData]) -> Self {
+        let hash = rosec_core::sidecar_attribute_hasher();
         Self {
             version: META_SIDECAR_VERSION,
-            items: items.iter().map(MetaItem::from_item).collect(),
+            items: items
+                .iter()
+                .map(|item| MetaItem::from_item_with_hasher(item, &hash))
+                .collect(),
         }
     }
 }
