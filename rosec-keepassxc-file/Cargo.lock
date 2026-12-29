@@ -1106,7 +1106,7 @@ dependencies = [
 
 [[package]]
 name = "rosec-keepassxc-file"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "base64 0.23.1",
  "chrono",

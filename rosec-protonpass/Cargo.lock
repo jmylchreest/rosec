@@ -2210,7 +2210,7 @@ dependencies = [
 
 [[package]]
 name = "rosec-core"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "aes",
  "anyhow",
@@ -2243,7 +2243,7 @@ dependencies = [
 
 [[package]]
 name = "rosec-protonpass"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -2270,7 +2270,7 @@ dependencies = [
 
 [[package]]
 name = "rosec-wasm"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "aes",
  "anyhow",
