@@ -152,11 +152,39 @@ async fn spawn_private_bus_inner(socket_path: &Path) -> Result<(Connection, ones
                 if ready.send(Ok(())).is_ok() {
                     tokio::select! {
                         _ = stop => {},
-                        Err(error) = bus.run() => tracing::error!("private bus broker exited: {error}"),
+                        result = bus.run() => if let Err(error) = result {
+                            tracing::error!("private bus broker exited: {error}");
+                        },
                     }
                 }
+                // Stopping the listener leaves established client tasks alive.
+                // Disconnect them before the thread stops driving their I/O.
+                #[cfg(target_os = "linux")]
+                {
+                    let routing = bus.peers().routing();
+                    for name in routing.peer_names() {
+                        if let Ok(peer) = routing.peer(name.as_str()) {
+                            peer.client().connection().close();
+                        }
+                    }
+                }
+                let peers = bus.peers().downgrade();
+                drop(bus);
+                let drain = async {
+                    while peers.upgrade().is_some() {
+                        runtime.sleep(Duration::from_millis(10)).await;
+                    }
+                };
+                if runtime
+                    .timeout(Duration::from_secs(1), drain)
+                    .await
+                    .is_err()
+                {
+                    tracing::warn!("private bus clients did not finish shutdown");
+                }
             });
-        }).context("start private bus thread")?;
+        })
+        .context("start private bus thread")?;
     bound
         .await
         .context("private bus thread exited during startup")?
@@ -352,6 +380,11 @@ mod migration_tests {
             let error = proxy.call::<_, _, ()>("Fail", &()).await.unwrap_err();
             assert!(matches!(error, zbus::Error::FDO(error)
                 if matches!(*error, zbus::fdo::Error::Failed(ref text) if text == "locked::example")));
+            #[cfg(not(target_os = "linux"))]
+            {
+                client.clone().close().await.unwrap();
+                service.clone().close().await.unwrap();
+            }
             drop(broker);
             client.closed().await;
             service.closed().await;
