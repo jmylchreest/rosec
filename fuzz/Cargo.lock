@@ -2377,6 +2377,7 @@ dependencies = [
  "notify",
  "rand",
  "rosec-core",
+ "rustix",
  "semver",
  "serde",
  "serde_json",

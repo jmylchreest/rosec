@@ -30,6 +30,10 @@ pub async fn run(vault_id: &str) -> Result<()> {
             proxy.call("ListPasswords", &(vault_id,)).await?,
             format!("vault '{}'", vault_id.escape_debug()),
         ),
+        PasswordManagement::RemoveLoginPassword(entries) => (
+            entries,
+            format!("'{}' on this installation", vault_id.escape_debug()),
+        ),
         PasswordManagement::LoginPassword {
             mut entries,
             snapshot_present,

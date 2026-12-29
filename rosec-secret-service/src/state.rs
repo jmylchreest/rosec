@@ -3397,11 +3397,20 @@ mod tests {
     use rosec_core::router::RouterConfig;
     use rosec_core::{ProviderStatus, SecretBytes, UnlockInput};
 
+    #[derive(Debug, Clone, Copy)]
+    enum MockLoginSlot {
+        Unsupported,
+        Unavailable,
+        Empty,
+        Present,
+    }
+
     #[derive(Debug, Default)]
     struct MockSync {
         status_fails: bool,
         file_local: bool,
         native: bool,
+        login_slot: Option<MockLoginSlot>,
         auth_calls: AtomicUsize,
         last_primary: std::sync::Mutex<Option<Zeroizing<String>>>,
         auth_hangs: bool,
@@ -3622,9 +3631,17 @@ mod tests {
         }
 
         fn login_password_slot(&self) -> Result<Option<(String, String)>, ProviderError> {
-            Ok((self.caps.contains(&Capability::LoginPassword)
-                && !self.sync.as_ref().is_some_and(|s| s.legacy_suspension))
-            .then(|| ("id".into(), "PAM".into())))
+            let enrolled = match self.sync.as_ref().and_then(|s| s.login_slot) {
+                Some(MockLoginSlot::Unsupported) => return Err(ProviderError::NotSupported),
+                Some(MockLoginSlot::Unavailable) => return Err(ProviderError::Locked),
+                Some(MockLoginSlot::Empty) => false,
+                Some(MockLoginSlot::Present) => true,
+                None => {
+                    self.caps.contains(&Capability::LoginPassword)
+                        && !self.sync.as_ref().is_some_and(|s| s.legacy_suspension)
+                }
+            };
+            Ok(enrolled.then(|| ("id".into(), "PAM".into())))
         }
 
         async fn unlock_with_login_password(
@@ -4424,19 +4441,35 @@ mod tests {
 
     #[tokio::test]
     async fn pam_pipe_enforces_live_enrollment_policy() {
+        use MockLoginSlot::*;
+        use rosec_core::config::ProviderClass::*;
         use std::io::Write as _;
 
         let mut providers: Vec<Arc<dyn Provider>> = Vec::new();
         let mut controls = HashMap::new();
-        for (id, native, file_local, caps) in [
-            ("keyring", false, true, &[][..]),
-            ("native", true, false, &[Capability::KeyWrapping][..]),
-            ("remote", false, false, &[][..]),
-            ("enrolled", false, false, &[Capability::LoginPassword][..]),
+        let login = &[Capability::LoginPassword][..];
+        for (id, class, caps, slot) in [
+            ("keyring", Local, &[][..], Unsupported),
+            (
+                "native",
+                NativeVault,
+                &[Capability::KeyWrapping][..],
+                Unsupported,
+            ),
+            ("remote", Remote, &[][..], Unsupported),
+            ("unenrolled", Local, login, Empty),
+            ("enrolled", Remote, login, Present),
+            ("disabled", Local, &[][..], Present),
+            ("degraded-local", Local, &[][..], Unavailable),
+            ("degraded-remote", Remote, &[][..], Unavailable),
+            ("unreadable", Local, login, Unavailable),
+            ("uncertain", Remote, login, Empty),
         ] {
             let sync = Arc::new(MockSync {
-                native,
-                file_local,
+                native: class == NativeVault,
+                file_local: class == Local,
+                login_slot: Some(slot),
+                legacy_suspension: id == "uncertain",
                 ..Default::default()
             });
             controls.insert(id, Arc::clone(&sync));
@@ -4472,27 +4505,28 @@ mod tests {
         assert_eq!(classes["keyring"], ["local"]);
         assert_eq!(classes["remote"], ["remote"]);
         assert_eq!(classes["enrolled"], ["enrolled", "remote"]);
+        assert_eq!(classes["degraded-local"], ["local"]);
+        assert_eq!(classes["degraded-remote"], ["remote"]);
 
-        use rosec_core::config::ProviderClass::*;
         for (policy, eligible) in [
             (&[NativeVault, Enrolled][..], &["native", "enrolled"][..]),
             (&[Enrolled], &["enrolled"]),
             (&[], &[]),
-            (&[Local], &["keyring"]),
+            (&[Local], &["keyring", "unenrolled"]),
             (&[Remote], &["remote", "enrolled"]),
             (
                 &[Local, NativeVault, Remote, Enrolled],
-                &["enrolled", "keyring", "native", "remote"],
+                &["enrolled", "keyring", "native", "remote", "unenrolled"],
             ),
         ] {
             let mut config = state.live_config();
             config.service.pam_allowed_providers = policy.to_vec();
             state.update_live_config(config);
             for method in ["UnlockPamFromPipe", "UnlockLocalFromPipe"] {
-                for id in ["keyring", "native", "remote", "enrolled"] {
+                for (&id, control) in &controls {
                     let provider = state.provider_by_id(id).unwrap();
-                    controls[id].locked.store(true, Ordering::SeqCst);
-                    *controls[id].interactive_local_result.lock().unwrap() = Some(Ok(()));
+                    control.locked.store(true, Ordering::SeqCst);
+                    *control.interactive_local_result.lock().unwrap() = Some(Ok(()));
                     let (read, mut write) = std::io::pipe().unwrap();
                     write.write_all(b"entered").unwrap();
                     drop(write);
@@ -4504,6 +4538,18 @@ mod tests {
                     assert_eq!(!provider.status().await.unwrap().locked, expected);
                 }
             }
+        }
+
+        // A disabled or unreadable slot must prevent both unlock routes.
+        for id in [
+            "degraded-local",
+            "degraded-remote",
+            "unreadable",
+            "uncertain",
+            "disabled",
+        ] {
+            assert_eq!(controls[id].auth_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(controls[id].local_calls.load(Ordering::SeqCst), 0);
         }
 
         // Even the broadest policy keeps failed enrollments on the enrolled path.

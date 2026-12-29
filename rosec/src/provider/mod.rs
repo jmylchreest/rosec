@@ -381,6 +381,7 @@ async fn configure_login_password(
 
 pub(super) enum PasswordManagement {
     Native,
+    RemoveLoginPassword(Vec<(String, String)>),
     LoginPassword {
         entries: Vec<(String, String)>,
         snapshot_present: bool,
@@ -411,6 +412,7 @@ pub(super) async fn password_management(
         };
     let management = match route.as_str() {
         "native" => PasswordManagement::Native,
+        "remove-login-password" => PasswordManagement::RemoveLoginPassword(entries),
         "login-password" => PasswordManagement::LoginPassword {
             entries,
             snapshot_present,

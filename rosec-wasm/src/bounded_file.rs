@@ -5,6 +5,14 @@ use std::path::Path;
 
 /// Read a regular file within an allocation limit, including if it grows after opening.
 pub(crate) fn read(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
+    read_open_file(file, limit)
+}
+
+pub(crate) fn read_open_file(file: std::fs::File, limit: u64) -> io::Result<Vec<u8>> {
     fn too_large(limit: u64) -> io::Error {
         io::Error::new(
             io::ErrorKind::InvalidData,
@@ -12,10 +20,6 @@ pub(crate) fn read(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
         )
     }
 
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(path)?;
     let metadata = file.metadata()?;
     if !metadata.is_file() {
         return Err(io::Error::new(

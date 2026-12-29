@@ -368,18 +368,13 @@ async fn pam_connect() -> Result<zbus::Connection> {
         return Ok(conn);
     }
 
-    // Fall back to private bus socket at $XDG_RUNTIME_DIR/rosec/bus.
-    if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
-        let socket = format!("{runtime_dir}/rosec/bus");
-        if std::path::Path::new(&socket).exists() {
-            let addr = format!("unix:path={socket}");
-            debug_log(&format!("trying private bus at {addr}"));
-            let builder = zbus::connection::Builder::address(&*addr);
-            return builder
-                .build()
-                .await
-                .with_context(|| format!("connect to private bus at {addr}"));
-        }
+    if let Some(addr) = rosec_pam::default_private_bus_address() {
+        debug_log(&format!("trying private bus at {addr}"));
+        let context = format!("connect to private bus at {addr}");
+        return zbus::connection::Builder::address(addr)
+            .build()
+            .await
+            .context(context);
     }
 
     bail!("no connection to rosecd available (session bus failed, no private bus socket)");

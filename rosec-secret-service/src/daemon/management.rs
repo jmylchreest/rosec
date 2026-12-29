@@ -46,8 +46,10 @@ impl RosecManagement {
                     return Ok(false);
                 }
                 let base = base_provider_class(provider.as_ref());
-                let enrolled =
-                    provider_is_enrolled(provider.as_ref()).map_err(local_password_error)?;
+                let Ok(enrolled) = provider_is_enrolled(provider.as_ref()) else {
+                    // Never try the Linux password as a primary credential if a slot may own it.
+                    return Ok(false);
+                };
                 if !(policy.contains(&base)
                     || enrolled && policy.contains(&ProviderClass::Enrolled))
                 {
@@ -637,6 +639,13 @@ impl RosecManagement {
                 provider.has_login_password_snapshot(),
             ));
         }
+        // The live database may no longer have a password factor. An old
+        // wrapper can still be removed after fresh primary authentication.
+        if provider.primary_unlock_is_local()
+            && let Ok(Some(slot)) = provider.login_password_slot()
+        {
+            return Ok(("remove-login-password".into(), vec![slot], false));
+        }
         Ok(("unsupported".into(), Vec::new(), false))
     }
 
@@ -1142,8 +1151,23 @@ fn base_provider_class(provider: &dyn Provider) -> ProviderClass {
 }
 
 fn provider_is_enrolled(provider: &dyn Provider) -> Result<bool, ProviderError> {
-    Ok(provider.capabilities().contains(&Capability::LoginPassword)
-        && provider.login_password_slot()?.is_some())
+    use rosec_core::LoginPasswordRecovery;
+    // An owner can still record an enrollment after the wrapper disappears.
+    // Only verified absence permits PAM to try the primary credential.
+    match provider.login_password_recovery() {
+        Ok(LoginPasswordRecovery::Enrolled(_)) => {
+            rosec_core::require(provider, Capability::LoginPassword)?;
+            Ok(true)
+        }
+        Ok(LoginPasswordRecovery::UnknownSuspended) => Err(ProviderError::LocalUnlockSuspended),
+        Ok(LoginPasswordRecovery::None) => Ok(false),
+        Err(ProviderError::NotSupported)
+            if !provider.capabilities().contains(&Capability::LoginPassword) =>
+        {
+            Ok(false)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 pub(crate) fn supports_native_local_password(provider: &dyn rosec_core::Provider) -> bool {

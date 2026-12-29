@@ -13,14 +13,14 @@
 //! every guest call without disturbing the rest of the daemon.
 
 use std::panic::AssertUnwindSafe;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::thread;
 use std::time::Duration;
 
 use anyhow::anyhow;
 use crossbeam_channel as cb;
 use extism::{Manifest, Plugin, Wasm};
-use rosec_core::ProviderError;
+use rosec_core::{ProviderCallbacks, ProviderError};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::sync::oneshot;
@@ -39,6 +39,7 @@ const HOST_CALL_TIMEOUT: Duration = Duration::from_secs(185);
 
 #[derive(Default)]
 struct Control {
+    watch_callbacks: Weak<RwLock<ProviderCallbacks>>,
     generation: u64,
     closing: bool,
     preserve_for_lock: bool,
@@ -126,6 +127,13 @@ impl Drop for WasmWorker {
 }
 
 impl WasmWorker {
+    pub(crate) fn observe_watch_locks(&self, callbacks: &Arc<RwLock<ProviderCallbacks>>) {
+        self.control
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .watch_callbacks = Arc::downgrade(callbacks);
+    }
+
     /// Spawn a dedicated worker thread, build the Plugin under its
     /// Landlock domain (when enabled), eagerly query metadata, and return
     /// the worker handle alongside those metadata outputs.
@@ -459,9 +467,13 @@ impl WasmWorker {
 struct CompiledGuest {
     compiled: extism::CompiledPlugin,
     bindings: crate::host_state::HostBindings,
+    files: crate::host_file::FileState,
 }
 
-fn compile_guest(config: &crate::WasmProviderConfig) -> Result<CompiledGuest, ProviderError> {
+fn compile_guest(
+    config: &crate::WasmProviderConfig,
+    files: crate::host_file::FileState,
+) -> Result<CompiledGuest, ProviderError> {
     let wasm = Wasm::data((*config.wasm_bytes).clone());
     let mut manifest = Manifest::new([wasm])
         .with_allowed_hosts(config.allowed_hosts.iter().cloned())
@@ -490,7 +502,11 @@ fn compile_guest(config: &crate::WasmProviderConfig) -> Result<CompiledGuest, Pr
                 config.wasm_path
             ))
         })?;
-    Ok(CompiledGuest { compiled, bindings })
+    Ok(CompiledGuest {
+        compiled,
+        bindings,
+        files,
+    })
 }
 
 impl CompiledGuest {
@@ -501,7 +517,7 @@ impl CompiledGuest {
         // Assign the complete set of resources before any guest code can run.
         let events = self
             .bindings
-            .reset(&config.tls_mode, &config.allowed_files)
+            .reset(&config.tls_mode, &self.files)
             .map_err(ProviderError::Other)?;
         let plugin = Plugin::new_from_compiled(&self.compiled)
             .map_err(|e| ProviderError::Other(anyhow!("failed to instantiate WASM plugin: {e}")))?;
@@ -527,6 +543,13 @@ fn worker_thread_main(
     .entered();
     tracing::debug!("configured guest linear-memory budget");
 
+    let mut files = crate::host_file::new_file_state(&config.allowed_files);
+    #[cfg(target_os = "linux")]
+    if let Err(error) = files.prepare_opener() {
+        let _ = init_tx.send(Err(format!("prepare file access: {error}")));
+        return;
+    }
+
     // 1. Apply per-provider Landlock under BestEffort. Failure logs but
     // does not abort init — Landlock is defence-in-depth, not the primary
     // gate (wasmtime sandboxing + userspace policy enforcement remain).
@@ -535,7 +558,7 @@ fn worker_thread_main(
     }
 
     // 2. Build the Plugin and run guest init.
-    let guest = match compile_guest(&config) {
+    let guest = match compile_guest(&config, files) {
         Ok(p) => p,
         Err(e) => {
             let _ = init_tx.send(Err(format!("plugin build: {e}")));
@@ -742,7 +765,58 @@ fn main_loop(
                 }
             }
             Action::Watch(first) => {
-                if process_watch_burst(&mut plugin, first, &watch_rx, &config.id).is_err()
+                let failed =
+                    process_watch_burst(&mut plugin, first, &watch_rx, &config.id).is_err();
+                let callbacks = control
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .watch_callbacks
+                    .upgrade();
+                // A live guest can handle a failed reload by locking itself and
+                // returning success. No explicit sync runs to publish that lock.
+                let mut discard = failed;
+                if let Some(callbacks) = callbacks {
+                    let unlocked = !failed
+                        && call_guest_json_no_input::<crate::protocol::StatusResponse>(
+                            &mut plugin,
+                            "status",
+                        )
+                        .0
+                        .is_ok_and(|status| !status.locked);
+                    if unlocked {
+                        // Invalidate consumer inventories, including the SSH
+                        // key store, as soon as the new database is visible.
+                        let current = {
+                            let c = control.lock().unwrap_or_else(|e| e.into_inner());
+                            !c.closing && c.generation == generation
+                        };
+                        let notify = callbacks
+                            .read()
+                            .ok()
+                            .and_then(|cb| cb.on_sync_succeeded.clone());
+                        if current && let Some(notify) = notify {
+                            notify(true);
+                        }
+                        continue;
+                    }
+                    discard = true;
+                    {
+                        let mut c = control.lock().unwrap_or_else(|e| e.into_inner());
+                        if c.closing {
+                            return;
+                        }
+                        // Fence pending grants and calls from the lost session.
+                        if c.generation == generation {
+                            generation = generation.wrapping_add(1);
+                            c.generation = generation;
+                        }
+                    }
+                    let on_locked = callbacks.read().ok().and_then(|cb| cb.on_locked.clone());
+                    if let Some(notify) = on_locked {
+                        notify();
+                    }
+                }
+                if discard
                     && recreate_in_place(&mut plugin, &mut watch_rx, guest, config, label).is_err()
                 {
                     return;
@@ -1263,6 +1337,23 @@ mod tests {
                     .unwrap();
                 let original_wrapper = std::fs::read(&wrapper).unwrap();
                 drop(provider);
+
+                // Older guests must never turn a previously enrolled account
+                // into a candidate for PAM primary authentication.
+                for export in ["restore_cache", "capabilities"] {
+                    let mut older = config.clone();
+                    let wat = std::str::from_utf8(&config.wasm_bytes).unwrap().replace(
+                        &format!(r#"(export "{export}")"#),
+                        r#"(export "unavailable")"#,
+                    );
+                    older.wasm_bytes = Arc::new(wat.into_bytes());
+                    let guest = crate::enrollment::fixture_provider(older);
+                    assert!(!guest.capabilities().contains(&Capability::LoginPassword));
+                    assert!(matches!(
+                        guest.login_password_recovery(),
+                        Err(ProviderError::Locked)
+                    ));
+                }
 
                 let mut no_auth = config.clone();
                 let wat = String::from_utf8((*config.wasm_bytes).clone())
@@ -1959,6 +2050,65 @@ mod tests {
         invoke(&worker, "set").await.unwrap();
         assert!(worker.lock().await.unwrap().ok);
         locked(&worker).await;
+    }
+
+    #[tokio::test]
+    async fn watch_trap_publishes_lock_and_discards_guest_state() {
+        use rosec_core::{Provider, ProviderCallbacks, UnlockInput};
+
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let path = file.path().canonicalize().unwrap();
+        let mut cfg = config();
+        let mut wat = std::str::from_utf8(&cfg.wasm_bytes).unwrap().replacen(
+            "(module",
+            r#"(module (import "extism:host/user" "register_watch" (func $watch (param i64)))"#,
+            1,
+        );
+        wat.pop();
+        // Hand the allocated path to the host import instead of returning it.
+        wat.push_str(
+            &reply("subscribe", path.to_str().unwrap()).replace("call $output", "drop call $watch"),
+        );
+        wat.push_str(&reply("ok", r#"{"ok":true}"#));
+        wat.push_str(&reply("locked", r#"{"locked":true}"#));
+        wat.push_str(&reply("unlocked", r#"{"locked":false}"#));
+        wat.push_str(
+            r#"
+            (func (export "unlock") (result i32)
+                call $subscribe i32.const 1 global.set $secret call $ok i32.const 0)
+            (func (export "status") (result i32)
+                global.get $secret if call $unlocked else call $locked end i32.const 0)
+            (func (export "on_path_changed") (result i32) unreachable))"#,
+        );
+        cfg.kind = "keepassxc-file".into();
+        cfg.allowed_files.push(path);
+        cfg.wasm_bytes = Arc::new(wat.into_bytes());
+        let provider = Arc::new(crate::WasmProvider::new(cfg).unwrap());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let weak = Arc::downgrade(&provider);
+        provider
+            .set_event_callbacks(ProviderCallbacks {
+                on_locked: Some(Arc::new(move || {
+                    let provider = weak.upgrade().unwrap();
+                    provider
+                        .set_event_callbacks(ProviderCallbacks::default())
+                        .unwrap();
+                    let _ = tx.send(());
+                })),
+                ..Default::default()
+            })
+            .unwrap();
+        provider
+            .unlock(UnlockInput::Password("test".to_owned().into()))
+            .await
+            .unwrap();
+        assert!(!provider.status().await.unwrap().locked);
+        std::fs::write(file.path(), "changed").unwrap();
+        tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("lost guest sessions must evict cached keys")
+            .unwrap();
+        assert!(provider.status().await.unwrap().locked);
     }
 
     #[tokio::test]

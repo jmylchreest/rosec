@@ -675,6 +675,37 @@ async fn bitwarden_sync_online_unlock_resumes_after_lock() {
 
 #[test]
 #[ignore = "requires the compiled Bitwarden PM WASM guest; run in provider CI"]
+fn bitwarden_sync_waits_for_snapshot_publication() {
+    crate::cache::tests::with_tmp_home(|| {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let (login, sync) = fixture();
+            let mut steps = initial_steps(login, &sync);
+            steps.push_back(sync_step(Reply::Json(200, sync)));
+            let server = Server::new(steps);
+            let provider = fixture_provider(&server, true);
+            unlock(&provider).await;
+
+            let owner = provider.slot_owner().unwrap();
+            let key = crate::cache::login_slot::key_id(
+                provider.cache_key.lock().unwrap().as_ref().unwrap(),
+            );
+            let revision = SnapshotRevision::Sync(owner.revision().unwrap());
+            let mut refresh = provider.sync();
+            owner
+                .publish_snapshot(key, revision, || {
+                    use futures_util::FutureExt;
+                    assert!(refresh.as_mut().now_or_never().is_none());
+                    Ok(())
+                })
+                .unwrap();
+            refresh.await.unwrap();
+            assert_accessible(&provider).await;
+        });
+    });
+}
+
+#[test]
+#[ignore = "requires the compiled Bitwarden PM WASM guest; run in provider CI"]
 fn bitwarden_sync_account_revision() {
     crate::cache::tests::with_tmp_home(|| {
         tokio::runtime::Runtime::new().unwrap().block_on(async {

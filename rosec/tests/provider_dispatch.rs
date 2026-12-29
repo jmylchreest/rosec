@@ -23,7 +23,7 @@ impl Items {
             "work" => vec!["LoginPassword".into(), "OfflineCache".into()],
             "live" => vec!["LoginPassword".into()],
             "mutable" => vec!["PasswordChange".into()],
-            "readonly" => vec![],
+            "readonly" | "key-only" => vec![],
             "logins" | "" => vec!["Write".into()],
             _ => panic!("unexpected provider {id}"),
         }
@@ -40,6 +40,7 @@ impl Fixture {
     fn password_management(&self, id: &str) -> rosec_core::PasswordManagementStatus {
         let route = match id {
             "work" | "live" => "login-password",
+            "key-only" => "remove-login-password",
             "personal" => "native",
             _ => "unsupported",
         };
@@ -110,6 +111,61 @@ async fn run(bus: &PrivateBus, args: &[&str]) -> std::process::Output {
     .await
     .unwrap()
 }
+
+#[tokio::test]
+async fn private_bus_uses_literal_rosec_socket() {
+    check_private_socket("runtime%20dir", true).await;
+}
+
+#[tokio::test]
+async fn private_bus_uses_literal_runtime_directory() {
+    check_private_socket("runtime%", false).await;
+}
+
+async fn check_private_socket(name: &str, explicit: bool) {
+    use zbus::address::transport::{Unix, UnixSocket};
+
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = dir.path().join(name);
+    let socket = runtime.join("rosec/bus");
+    std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+    let address = Unix::new(UnixSocket::File(socket.clone()));
+    let bus = PrivateBus::with_args(&[&format!("--address={address}")]);
+    let _server = zbus::connection::Builder::address(bus.address.as_str())
+        .name("org.freedesktop.secrets")
+        .serve_at("/org/rosec/Daemon", DiagnosticFixture)
+        .build()
+        .await
+        .unwrap();
+    let mut cli = tokio::process::Command::new(env!("CARGO_BIN_EXE_rosec"));
+    cli.env_clear()
+        .env("HOME", dir.path())
+        .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/dev/null")
+        .args(["provider", "personal", "status"]);
+    if explicit {
+        cli.env("ROSEC_SOCKET", &socket);
+    } else {
+        cli.env("XDG_RUNTIME_DIR", &runtime);
+    }
+    let output = cli.output().await.unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains(SAVED_TOKEN_REJECTION));
+    if !explicit {
+        // An empty runtime directory must not select a socket under the current directory.
+        let output = cli
+            .current_dir(&runtime)
+            .env("XDG_RUNTIME_DIR", "")
+            .output()
+            .await
+            .unwrap();
+        assert!(!output.status.success());
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unlock_rejects_unverified_owner_before_provider_discovery_or_prompt() {
     struct Unverified(Arc<Mutex<Vec<String>>>);
@@ -193,6 +249,20 @@ async fn both_spellings_dispatch_identically_and_scope_instance_operations() {
     let listing = std::str::from_utf8(&live.stdout).unwrap();
     assert!(listing.contains("Linux login"));
     assert!(!listing.contains("offline snapshot"));
+    let old_slot = run(&bus, &["provider", "key-only", "password", "list"]).await;
+    assert!(old_slot.status.success());
+    assert!(String::from_utf8_lossy(&old_slot.stdout).contains("laptop"));
+    let add = run(&bus, &["provider", "key-only", "password", "add"]).await;
+    assert!(!add.status.success());
+    assert!(String::from_utf8_lossy(&add.stderr).contains("master password"));
+    assert!(!String::from_utf8_lossy(&add.stderr).contains("--login-password"));
+    let remove = run(
+        &bus,
+        &["provider", "key-only", "password", "remove", "entry"],
+    )
+    .await;
+    assert!(!remove.status.success());
+    assert!(String::from_utf8_lossy(&remove.stderr).contains("verify rosecd"));
     let cache = run(&bus, &["provider", "work", "password", "list"]).await;
     assert!(cache.status.success());
     let listing = std::str::from_utf8(&cache.stdout).unwrap();
@@ -246,6 +316,12 @@ async fn both_spellings_dispatch_identically_and_scope_instance_operations() {
             "Error: Provider 'work' supports login-password enrollment. To let your Linux login password unlock it on this installation, rerun with --login-password."
         );
     }
+    let live = run(&bus, &["provider", "live", "password", "add"]).await;
+    assert_eq!(live.status.code(), Some(1));
+    let message = String::from_utf8_lossy(&live.stderr);
+    assert!(message.contains("--login-password"));
+    assert!(message.contains("master password"));
+    assert!(message.contains("key-file-only"));
     for args in [
         &["provider", "work", "password", "add", "--login-password"][..],
         &["provider", "work", "password", "remove", "entry"][..],

@@ -9,7 +9,10 @@ fn hardware_providers(providers: &[(ProviderEntry, String, String)]) -> impl Ite
     providers
         .iter()
         .filter(|((_, _, kind, locked, _, _, _, _, caps), _, _)| {
-            *locked && (kind == "local" || caps.iter().any(|c| c == "LoginPassword"))
+            *locked
+                && (kind == "local"
+                    || (caps.iter().any(|c| c == "LoginPassword")
+                        && caps.iter().any(|c| c == "OfflineCache")))
         })
         .map(|((id, ..), _, _)| id.as_str())
 }
@@ -114,6 +117,33 @@ async fn password_unlock(
 mod tests {
     use crate::private_bus::PrivateBus;
     use std::sync::Arc;
+
+    #[test]
+    fn live_login_slots_do_not_trigger_a_security_key_scan() {
+        let provider = |kind: &str, caps: &[&str]| {
+            let entry: super::ProviderEntry = (
+                kind.into(),
+                String::new(),
+                kind.into(),
+                true,
+                false,
+                false,
+                0,
+                0,
+                caps.iter().map(|s| s.to_string()).collect(),
+            );
+            (entry, String::new(), String::new())
+        };
+        let entries = [
+            provider("local", &[]),
+            provider("keepassxc-file", &["LoginPassword"]),
+            provider("bitwarden-pm", &["LoginPassword", "OfflineCache"]),
+        ];
+        assert_eq!(
+            super::hardware_providers(&entries).collect::<Vec<_>>(),
+            ["local", "bitwarden-pm"]
+        );
+    }
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn local_only_never_falls_back_to_an_older_daemons_unlock_method() {
         struct Legacy(Arc<std::sync::atomic::AtomicBool>);

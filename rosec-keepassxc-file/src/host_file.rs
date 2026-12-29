@@ -13,13 +13,14 @@ unsafe extern "ExtismHost" {
     fn file_stat(path: String) -> Json<StatResponse>;
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, PartialEq, Eq, Deserialize)]
 pub struct StatResponse {
     /// Modification time, seconds since UNIX epoch.  0 if unavailable.
-    pub mtime_secs: u64,
+    mtime_secs: u64,
     /// File size in bytes.
-    #[allow(dead_code)]
-    pub size: u64,
+    size: u64,
+    // Older hosts provide just mtime_secs and size.
+    revision: Option<u64>,
 }
 
 /// Read the entire contents of a host-side file.
@@ -31,7 +32,7 @@ pub fn read(path: &str) -> Result<Vec<u8>, Error> {
     unsafe { file_read(path.to_string()) }
 }
 
-/// Stat a host-side file — returns modification time and size.
+/// Stat a host-side file for change detection.
 pub fn stat(path: &str) -> Result<StatResponse, Error> {
     let Json(resp) = unsafe { file_stat(path.to_string())? };
     Ok(resp)

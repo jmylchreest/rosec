@@ -24,11 +24,17 @@ rosec provider add keepassxc-file path="$HOME/Passwords.kdbx" key_file="$HOME/Pa
 
 `rosec provider <id> unlock` prompts for the master password. If the key file is your only factor, leave the password blank.
 
-For a distinct Linux login password, use [PAM enrollment](../../pam/) with a password-protected database. A configured key file stays required.
+For a distinct Linux login password, use [PAM enrollment](../../pam/) with a password-protected database. A configured key file stays required. Key-file-only databases cannot enroll.
+
+If you switch to a key file alone, unlock the database once with a blank password. You can still use `rosec provider <id> password list` and `rosec provider <id> password remove <entry-id>` to remove the old enrollment. Opening a password-protected database at that path makes enrollment available again.
+
+An entry listed as `missing` means Rosec remembers the enrollment but cannot find matching unlock data. Restore the data or enroll again. To retire the record instead, run `rosec provider <id> password remove missing` and authenticate with the current database factors.
 
 ## Hot reload on save
 
-When KeePassXC writes the kdbx, the host's inotify watcher (`register_watch`) fires `on_path_changed` in the guest, which invalidates the cached mtime so the next `sync()` re-decrypts with the cached password factor. You should not need to run `rosec sync` after a save — but it's harmless if you do.
+Rosec watches the database and any configured key file. A change to either file triggers a reload, even if two saves happen in the same second. `rosec sync` also checks both files for changes.
+
+If the provider cannot read or decrypt the database, it locks. Once access returns, your enrolled Linux password can still open the unchanged database. If you changed the database password, enroll again with the new master password.
 
 ## TOTP entries
 

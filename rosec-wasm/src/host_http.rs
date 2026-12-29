@@ -461,7 +461,9 @@ mod tests {
         server.join().unwrap();
 
         drop(guest);
-        bindings.reset(&TlsMode::Bundled, &[]).unwrap();
+        bindings
+            .reset(&TlsMode::Bundled, &crate::host_file::new_file_state(&[]))
+            .unwrap();
         let mut replacement = extism::Plugin::new_from_compiled(&compiled).unwrap();
         assert_eq!(
             replacement.call::<_, Vec<u8>>("metadata", ()).unwrap(),

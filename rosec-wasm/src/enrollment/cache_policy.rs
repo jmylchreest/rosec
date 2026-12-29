@@ -264,7 +264,7 @@ fn has_live_receipt(dir: &Path, record: &str, binding: &str) -> Result<bool> {
     Ok(live_receipt(dir, record)?.is_some_and(|r| r.binding.is_some_and(|b| hex(&b) == binding)))
 }
 
-fn live_receipt(dir: &Path, record: &str) -> Result<Option<LogoutRecord>> {
+pub(super) fn live_receipt(dir: &Path, record: &str) -> Result<Option<LogoutRecord>> {
     Ok(
         read_record::<LogoutRecord>(&LogoutReceipt::path(dir, record)?)?
             .filter(|r| r.owner.is_some()),

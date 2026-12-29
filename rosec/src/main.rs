@@ -152,21 +152,17 @@ async fn run() -> Result<()> {
 }
 // Command implementations
 pub(crate) async fn conn() -> Result<Connection> {
-    if let Ok(socket) = std::env::var("ROSEC_SOCKET") {
-        let addr = format!("unix:path={socket}");
-        return Ok(zbus::connection::Builder::address(&*addr).build().await?);
+    if let Some(socket) = std::env::var_os("ROSEC_SOCKET") {
+        let addr = rosec_pam::private_bus_address(socket.into());
+        return Ok(zbus::connection::Builder::address(addr).build().await?);
     }
 
     if let Ok(c) = Connection::session().await {
         return Ok(c);
     }
 
-    if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR") {
-        let socket = std::path::Path::new(&runtime_dir).join("rosec").join("bus");
-        if socket.exists() {
-            let addr = format!("unix:path={}", socket.display());
-            return Ok(zbus::connection::Builder::address(&*addr).build().await?);
-        }
+    if let Some(addr) = rosec_pam::default_private_bus_address() {
+        return Ok(zbus::connection::Builder::address(addr).build().await?);
     }
 
     Err(anyhow::anyhow!(

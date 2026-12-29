@@ -7,6 +7,7 @@
 //!
 //! All code in this module is gated behind `#[cfg(feature = "private-socket")]`.
 
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -58,7 +59,7 @@ impl Default for BusConfig {
 pub async fn establish_connection(config: &BusConfig) -> Result<(Connection, BusMode)> {
     // Explicit --socket: always use private bus.
     if let Some(ref path) = config.socket_path {
-        let (conn, broker) = spawn_private_bus(path).await?;
+        let (conn, broker) = spawn_private_bus(path, false).await?;
         return Ok((
             conn,
             BusMode::Private {
@@ -77,7 +78,7 @@ pub async fn establish_connection(config: &BusConfig) -> Result<(Connection, Bus
         Err(session_err) => {
             tracing::info!("session bus unavailable ({session_err}), starting private bus");
             let path = default_private_socket_path()?;
-            let (conn, broker) = spawn_private_bus(&path).await?;
+            let (conn, broker) = spawn_private_bus(&path, true).await?;
             Ok((
                 conn,
                 BusMode::Private {
@@ -89,15 +90,58 @@ pub async fn establish_connection(config: &BusConfig) -> Result<(Connection, Bus
     }
 }
 
+/// Only the default runtime directory belongs to Rosec. An explicit socket
+/// can share a directory with other files, so leave its permissions intact.
+fn prepare_socket_parent(socket_path: &Path, managed: bool) -> Result<()> {
+    let parent = socket_path
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(parent)
+        .with_context(|| format!("create dir {}", parent.display()))?;
+    // SAFETY: geteuid has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    if !managed {
+        let meta = parent.metadata()?;
+        anyhow::ensure!(
+            meta.uid() == uid && meta.mode() & 0o022 == 0,
+            "use a socket directory you own that other users cannot write to: {}",
+            parent.display()
+        );
+        return Ok(());
+    }
+
+    // Bind the permission change to the directory we actually checked.
+    let dir = std::fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(parent)
+        .with_context(|| format!("open socket directory {}", parent.display()))?;
+    anyhow::ensure!(
+        dir.metadata()?.uid() == uid,
+        "socket directory {} must belong to the current user",
+        parent.display()
+    );
+    dir.set_permissions(std::fs::Permissions::from_mode(0o700))
+        .with_context(|| format!("set permissions on {}", parent.display()))
+}
+
 /// Spawn an embedded `busd` broker on `socket_path` and return a client
 /// connection to it.
 ///
-/// Holds umask 0o077 across the bind so the socket and its parent dir
-/// are created at 0o600/0o700 atomically. Scope is deliberately tight:
+/// Hold umask 0o077 across the bind so only the owner can access the
+/// socket from the moment it is created. Scope is deliberately tight:
 /// umask is process-global on Linux (not thread-local), so any other
 /// tokio task creating files while we hold this picks up the restrictive
 /// mode. Don't widen the bracket without auditing concurrent fs work.
-async fn spawn_private_bus(socket_path: &Path) -> Result<(Connection, oneshot::Sender<()>)> {
+async fn spawn_private_bus(
+    socket_path: &Path,
+    managed_parent: bool,
+) -> Result<(Connection, oneshot::Sender<()>)> {
+    prepare_socket_parent(socket_path, managed_parent)?;
     // SAFETY: umask(2) takes no pointers and has no preconditions; the
     // hazard is the process-global state noted above, not memory safety.
     let old_umask = unsafe { libc::umask(0o077) };
@@ -105,32 +149,25 @@ async fn spawn_private_bus(socket_path: &Path) -> Result<(Connection, oneshot::S
     // Restore even on error — a stuck 0o077 would silently affect every
     // later fs creation in the daemon (logs, state files, etc.).
     unsafe { libc::umask(old_umask) };
-    setup_result
+    let result = setup_result?;
+    // A default ACL on an existing directory can override the umask.
+    anyhow::ensure!(
+        socket_path.symlink_metadata()?.mode() & 0o077 == 0,
+        "private socket {} is accessible to other users",
+        socket_path.display()
+    );
+    Ok(result)
 }
 
 async fn spawn_private_bus_inner(socket_path: &Path) -> Result<(Connection, oneshot::Sender<()>)> {
-    if let Some(parent) = socket_path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("create dir {}", parent.display()))?;
-        // Ensure the directory has 0o700 even if it already existed with
-        // weaker permissions from a previous run.
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
-            .with_context(|| format!("set permissions on {}", parent.display()))?;
-    }
-
-    if socket_path.exists() {
-        std::fs::remove_file(socket_path)
-            .with_context(|| format!("remove stale socket {}", socket_path.display()))?;
-    }
-
-    let address = format!("unix:path={}", socket_path.display());
+    // busd probes existing sockets on Linux and replaces only stale ones.
+    // Unlinking here would also destroy ordinary files or a running broker.
+    let bind_address = busd::bus::address_of(socket_path);
 
     // busd 0.9 keeps the broker and its sockets on one LocalRuntime thread.
     // Signal readiness only after binding, and stop if startup is cancelled.
     let (ready, bound) = oneshot::channel();
     let (broker, stop) = oneshot::channel();
-    let bind_address = address.clone();
     std::thread::Builder::new()
         .name("rosec-busd".into())
         .spawn(move || {
@@ -149,7 +186,7 @@ async fn spawn_private_bus_inner(socket_path: &Path) -> Result<(Connection, ones
                         return;
                     }
                 };
-                if ready.send(Ok(())).is_ok() {
+                if ready.send(Ok(bus.address().clone())).is_ok() {
                     tokio::select! {
                         _ = stop => {},
                         result = bus.run() => if let Err(error) = result {
@@ -185,15 +222,15 @@ async fn spawn_private_bus_inner(socket_path: &Path) -> Result<(Connection, ones
             });
         })
         .context("start private bus thread")?;
-    bound
+    let address = bound
         .await
         .context("private bus thread exited during startup")?
-        .with_context(|| format!("create busd at {address}"))?;
+        .with_context(|| format!("create busd at {}", socket_path.display()))?;
 
-    let conn = zbus::connection::Builder::address(&*address)
+    let conn = zbus::connection::Builder::address(address)
         .build()
         .await
-        .with_context(|| format!("connect to private bus at {address}"))?;
+        .with_context(|| format!("connect to private bus at {}", socket_path.display()))?;
 
     tracing::info!(socket = %socket_path.display(), "private bus broker started");
 
@@ -203,6 +240,7 @@ async fn spawn_private_bus_inner(socket_path: &Path) -> Result<(Connection, ones
 /// Default private socket path: `$XDG_RUNTIME_DIR/rosec/bus`.
 fn default_private_socket_path() -> Result<PathBuf> {
     let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|dir| !dir.is_empty())
         .map(PathBuf::from)
         .ok_or_else(|| {
             anyhow::anyhow!("XDG_RUNTIME_DIR not set — cannot create private bus socket")
@@ -338,6 +376,68 @@ async fn bus_name_owner_info(conn: &Connection) -> String {
 mod migration_tests {
     use super::*;
 
+    #[tokio::test]
+    async fn private_bus_preserves_files_and_active_listeners() {
+        use std::os::unix::net::{UnixListener, UnixStream};
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("file");
+        std::fs::write(&file, b"keep").unwrap();
+        assert!(spawn_private_bus_inner(&file).await.is_err());
+        assert_eq!(std::fs::read(file).unwrap(), b"keep");
+
+        let socket = dir.path().join("bus");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let inode = socket.metadata().unwrap().ino();
+        assert!(spawn_private_bus_inner(&socket).await.is_err());
+        assert_eq!(socket.metadata().unwrap().ino(), inode);
+        UnixStream::connect(&socket).unwrap();
+        drop(listener);
+
+        #[cfg(target_os = "linux")]
+        {
+            let (_service, _broker) = spawn_private_bus_inner(&socket).await.unwrap();
+        }
+    }
+
+    #[test]
+    fn private_bus_only_adjusts_the_default_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("runtime/bus");
+        let parent = socket.parent().unwrap();
+        let mode = || parent.metadata().unwrap().mode() & 0o777;
+        prepare_socket_parent(&socket, false).unwrap();
+        assert_eq!(mode(), 0o700);
+        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o750)).unwrap();
+        prepare_socket_parent(&socket, false).unwrap();
+        assert_eq!(mode(), 0o750);
+        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o770)).unwrap();
+        assert!(prepare_socket_parent(&socket, false).is_err());
+        assert_eq!(mode(), 0o770);
+        prepare_socket_parent(&socket, true).unwrap();
+        assert_eq!(mode(), 0o700);
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(parent, &link).unwrap();
+        prepare_socket_parent(&link.join("bus"), false).unwrap();
+        assert!(prepare_socket_parent(&link.join("bus"), true).is_err());
+    }
+
+    #[tokio::test]
+    async fn private_bus_binds_the_literal_socket_path() {
+        use std::os::unix::fs::FileTypeExt as _;
+
+        let directory = tempfile::tempdir().unwrap();
+        for name in ["bus%20socket", "bus%"] {
+            let socket = directory.path().join(name);
+            let (_service, _broker) =
+                tokio::time::timeout(Duration::from_secs(10), spawn_private_bus_inner(&socket))
+                    .await
+                    .expect("private bus startup timed out")
+                    .unwrap();
+            assert!(socket.symlink_metadata().unwrap().file_type().is_socket());
+        }
+    }
+
     struct WireProbe;
 
     #[zbus::interface(name = "org.rosec.WireProbe")]
@@ -368,7 +468,7 @@ mod migration_tests {
             let (service, broker) = spawn_private_bus_inner(&socket).await.unwrap();
             service.request_name("org.rosec.WireProbe").await.unwrap();
             service.object_server().at("/org/rosec/Probe", WireProbe).await.unwrap();
-            let address = format!("unix:path={}", socket.display());
+            let address = busd::bus::address_of(&socket);
             let client = zbus::connection::Builder::address(address.as_str())
                 .build().await.unwrap();
             let proxy = zbus::Proxy::new(&client, "org.rosec.WireProbe", "/org/rosec/Probe",

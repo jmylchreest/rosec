@@ -925,7 +925,10 @@ pub(crate) async fn configure_cache_slot_with_tty(
         .ok_or_else(|| anyhow!("provider '{provider_id}' not found"))?;
     let capabilities = provider.capabilities();
     if capabilities.contains(&Capability::KeyWrapping)
-        || !capabilities.contains(&Capability::LoginPassword)
+        || (!capabilities.contains(&Capability::LoginPassword)
+            && !matches!(&change, CacheSlotChange::Remove(id)
+                if provider.primary_unlock_is_local()
+                    && matches!(provider.login_password_slot(), Ok(Some((slot, _))) if &slot == id)))
     {
         return Err(anyhow!(
             "provider '{provider_id}' does not support a host login-password slot"

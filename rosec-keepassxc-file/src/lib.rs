@@ -72,11 +72,36 @@ struct GuestConfig {
     key_file: Option<String>,
 }
 
+#[derive(PartialEq, Eq)]
+struct SourceFiles {
+    database: host_file::StatResponse,
+    key_file: Option<host_file::StatResponse>,
+}
+
+impl SourceFiles {
+    fn stat(config: &GuestConfig) -> Result<Self, String> {
+        let database = host_file::stat(&config.path).map_err(|e| format!("stat: {e}"))?;
+        let key_file = config
+            .key_file
+            .as_deref()
+            .map(host_file::stat)
+            .transpose()
+            .map_err(|e| format!("stat key file: {e}"))?;
+        Ok(Self { database, key_file })
+    }
+
+    fn needs_reload(&self, previous: Option<&Self>, notified: bool) -> bool {
+        // A watch event is authoritative even when the filesystem has coarse
+        // timestamps or the host only reports whole seconds.
+        notified || previous != Some(self)
+    }
+}
+
 /// Unlocked state — holds the decrypted KeePass database in memory.
 struct AuthState {
     db: Database,
-    /// Modification time of the file at unlock, for sync-on-mtime-change.
-    last_mtime_secs: u64,
+    /// Sample before reading so a save during decryption is caught on sync.
+    sources: Option<SourceFiles>,
     /// Epoch seconds when the database was loaded — exposed via `status`.
     last_sync_epoch_secs: u64,
     /// Verified password factor for reopening the live file after a save.
@@ -228,18 +253,18 @@ fn open_live_database(component: Option<PasswordComponent>) -> FnResult<Json<Sim
     };
     let path = &state.config.path;
     let key_file = state.config.key_file.as_deref();
-    let mtime_secs = host_file::stat(path).map(|s| s.mtime_secs).unwrap_or(0);
+    let sources = SourceFiles::stat(&state.config).ok();
     match open_database(path, key_file, component.as_ref()) {
         Ok(db) => {
             state.auth = Some(AuthState {
                 db,
-                last_mtime_secs: mtime_secs,
+                sources,
                 last_sync_epoch_secs: now_epoch_secs(),
                 password_component: component,
             });
             // Subscribe to host filesystem events for the kdbx (and the key
             // file, if any).  Failure here is non-fatal — we still fall back
-            // to mtime polling on each sync().
+            // to checking both files' metadata on each sync().
             if let Err(e) = host_watch::watch(path) {
                 info!("host_watch: register failed for kdbx: {e}");
             }
@@ -306,33 +331,23 @@ pub struct WatchEvent {
     kind: String,
 }
 
-/// Re-stat the kdbx and re-decrypt with the cached master password if mtime
-/// has advanced.  Used by both `sync()` and `on_path_changed`.
-///
-/// Returns `Ok(true)` if a re-decrypt happened, `Ok(false)` if the file was
-/// unchanged.  Returns `Err(msg)` on stat or decrypt failure; on decrypt
-/// failure the caller is responsible for clearing `state.auth` (KeePassXC
-/// may have rotated the master password externally).
-fn try_redecrypt(state: &mut GuestState) -> Result<bool, String> {
+/// Reopen the database when either file changes. The caller must clear
+/// `state.auth` on stat or decrypt failure.
+fn try_redecrypt(state: &mut GuestState, notified: bool) -> Result<(), String> {
     let Some(auth) = state.auth.as_mut() else {
-        return Ok(false);
+        return Ok(());
     };
-    let stat = host_file::stat(&state.config.path).map_err(|e| format!("stat: {e}"))?;
-    if stat.mtime_secs == auth.last_mtime_secs {
-        auth.last_sync_epoch_secs = now_epoch_secs();
-        return Ok(false);
+    let sources = SourceFiles::stat(&state.config)?;
+    if sources.needs_reload(auth.sources.as_ref(), notified) {
+        auth.db = open_database(
+            &state.config.path,
+            state.config.key_file.as_deref(),
+            auth.password_component.as_ref(),
+        )?;
+        auth.sources = Some(sources);
     }
-    info!(
-        "kdbx: file mtime changed ({} -> {}), re-decrypting",
-        auth.last_mtime_secs, stat.mtime_secs
-    );
-    let path = state.config.path.clone();
-    let key_file = state.config.key_file.clone();
-    let db = open_database(&path, key_file.as_deref(), auth.password_component.as_ref())?;
-    auth.db = db;
-    auth.last_mtime_secs = stat.mtime_secs;
     auth.last_sync_epoch_secs = now_epoch_secs();
-    Ok(true)
+    Ok(())
 }
 
 /// Called by the host whenever a file we registered via `host_watch::watch`
@@ -346,12 +361,9 @@ pub fn on_path_changed(Json(evt): Json<WatchEvent>) -> FnResult<()> {
     let Some(state) = guard.as_mut() else {
         return Ok(());
     };
-    match try_redecrypt(state) {
-        Ok(_) => {}
-        Err(msg) => {
-            warn!("on_path_changed: re-decrypt failed, locking provider: {msg}");
-            state.auth = None;
-        }
+    if let Err(msg) = try_redecrypt(state, true) {
+        warn!("on_path_changed: re-decrypt failed, locking provider: {msg}");
+        state.auth = None;
     }
     Ok(())
 }
@@ -379,8 +391,8 @@ pub fn sync(_: ()) -> FnResult<Json<SimpleResponse>> {
         }));
     }
 
-    match try_redecrypt(state) {
-        Ok(_) => Ok(Json(SimpleResponse {
+    match try_redecrypt(state, false) {
+        Ok(()) => Ok(Json(SimpleResponse {
             ok: true,
             error: None,
             error_kind: None,
@@ -756,6 +768,24 @@ pub fn get_notification_config(_: ()) -> FnResult<Json<NotificationConfigRespons
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reload_checks_both_files_and_honours_notifications_on_coarse_filesystems() {
+        let snapshot = |db, key| SourceFiles {
+            database: serde_json::from_value(db).unwrap(),
+            key_file: Some(serde_json::from_value(key).unwrap()),
+        };
+        // Older hosts only report whole seconds and size.
+        let old = serde_json::json!({"mtime_secs": 100, "size": 64});
+        let saved = snapshot(old.clone(), old.clone());
+        assert!(!saved.needs_reload(Some(&saved), false));
+        assert!(saved.needs_reload(Some(&saved), true));
+        assert!(saved.needs_reload(None, false));
+        let mut changed = old.clone();
+        changed["revision"] = 42.into();
+        assert!(snapshot(changed.clone(), old.clone()).needs_reload(Some(&saved), false));
+        assert!(snapshot(old, changed).needs_reload(Some(&saved), false));
+    }
 
     #[test]
     fn lookup_uses_the_entry_uuid_and_rejects_unknown_ids() {
