@@ -3,6 +3,7 @@
 //! Ported from `rosec-bitwarden/src/vault.rs` for the WASM guest.
 //! Changes: tracing → extism_pdk logging, anyhow → BitwardenError, crate::api → guest api types.
 
+use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::time::SystemTime;
 
@@ -294,6 +295,9 @@ pub struct VaultState {
     folder_names: HashMap<String, String>,
     /// All decrypted ciphers.
     ciphers: Vec<DecryptedCipher>,
+    /// Derived from the current cipher order, including after cache restore.
+    #[serde(skip)]
+    cipher_index: OnceCell<HashMap<String, usize>>,
     /// Timestamp of last sync.  Runtime-only — not included in the cache
     /// blob so that the blob hash stays stable when vault contents haven't
     /// changed (the host tracks `last_sync_time` independently).
@@ -316,6 +320,7 @@ impl VaultState {
             org_names: HashMap::new(),
             folder_names: HashMap::new(),
             ciphers: Vec::new(),
+            cipher_index: OnceCell::new(),
             last_sync: None,
         })
     }
@@ -398,7 +403,7 @@ impl VaultState {
         extism_pdk::debug!("decrypted folders: {}", self.folder_names.len());
 
         // Decrypt ciphers
-        self.ciphers.clear();
+        self.clear_ciphers();
         let mut success_count = 0u32;
         let mut skip_count = 0u32;
         for sync_cipher in &sync.ciphers {
@@ -671,6 +676,11 @@ impl VaultState {
         })
     }
 
+    fn clear_ciphers(&mut self) {
+        self.cipher_index.take();
+        self.ciphers.clear();
+    }
+
     /// Get all decrypted ciphers.
     pub fn ciphers(&self) -> &[DecryptedCipher] {
         &self.ciphers
@@ -678,7 +688,15 @@ impl VaultState {
 
     /// Find a cipher by its ID.
     pub fn cipher_by_id(&self, id: &str) -> Option<&DecryptedCipher> {
-        self.ciphers.iter().find(|c| c.id == id)
+        let index = self.cipher_index.get_or_init(|| {
+            let mut positions = HashMap::with_capacity(self.ciphers.len());
+            for (i, cipher) in self.ciphers.iter().enumerate() {
+                // Keep the first matching entry if a response contains duplicate IDs.
+                positions.entry(cipher.id.clone()).or_insert(i);
+            }
+            positions
+        });
+        index.get(id).map(|&i| &self.ciphers[i])
     }
 
     /// Get the timestamp of the last sync.
@@ -845,4 +863,33 @@ fn strip_pkcs7_padding(data: Zeroizing<Vec<u8>>) -> Zeroizing<Vec<u8>> {
 
     // Otherwise just return as-is — the RSA parser will error if it's malformed.
     data
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cipher_lookup_keeps_first_match_and_rebuilds_after_restore_and_clear() {
+        let snapshot = serde_json::json!({
+            "vault_keys": Keys::from_bytes(&[0; 64]).unwrap(),
+            "org_keys": {}, "org_names": {}, "folder_names": {},
+            "ciphers": [
+                {"id":"one", "name":"first", "cipher_type":"SecureNote", "fields":[]},
+                {"id":"one", "name":"later", "cipher_type":"SecureNote", "fields":[]},
+                {"id":"two", "name":"second", "cipher_type":"Login", "fields":[]}
+            ]
+        });
+        let vault: VaultState = serde_json::from_value(snapshot).unwrap();
+        let before = serde_json::to_vec(&vault).unwrap();
+        assert_eq!(vault.cipher_by_id("one").unwrap().name, "first");
+        assert_eq!(vault.cipher_by_id("two").unwrap().name, "second");
+        assert!(vault.cipher_by_id("missing").is_none());
+        assert_eq!(before, serde_json::to_vec(&vault).unwrap());
+
+        let mut restored: VaultState = serde_json::from_slice(&before).unwrap();
+        assert_eq!(restored.cipher_by_id("one").unwrap().name, "first");
+        restored.clear_ciphers();
+        assert!(restored.cipher_by_id("one").is_none());
+    }
 }
