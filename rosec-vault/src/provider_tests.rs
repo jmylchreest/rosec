@@ -495,6 +495,76 @@ async fn delete_item() {
 }
 
 #[tokio::test]
+async fn indexed_lookups_follow_mutations_rollback_and_reopen() {
+    let (vault, file) = create_test_provider();
+    let password = || UnlockInput::Password(Zeroizing::new("fixture-password".into()));
+    vault.unlock(password()).await.unwrap();
+    let item = |name: &str| NewItem {
+        label: name.into(),
+        item_type: None,
+        attributes: HashMap::new(),
+        secrets: HashMap::from([("secret".into(), SecretBytes::new(name.as_bytes().to_vec()))]),
+        content_types: HashMap::new(),
+    };
+    let first = vault.create_item(item("first"), false).await.unwrap();
+    vault.get_item_attributes(&first).await.unwrap(); // Build the index before appending.
+    let second = vault.create_item(item("second"), false).await.unwrap();
+    vault.get_item_attributes(&second).await.unwrap();
+
+    vault.delete_item(&first).await.unwrap();
+    assert!(matches!(
+        vault.get_item_attributes(&first).await,
+        Err(ProviderError::NotFound)
+    ));
+    vault
+        .update_item(
+            &second,
+            ItemUpdate {
+                secrets: Some(HashMap::from([(
+                    "secret".into(),
+                    SecretBytes::new(b"updated".to_vec()),
+                )])),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        vault
+            .get_secret_attr(&second, "secret")
+            .await
+            .unwrap()
+            .as_slice(),
+        b"updated"
+    );
+
+    // A failed append must also discard its index entry.
+    let original = std::fs::read(file.path()).unwrap();
+    std::fs::write(file.path(), b"external replacement").unwrap();
+    assert!(vault.create_item(item("third"), false).await.is_err());
+    vault.get_item_attributes(&second).await.unwrap();
+    {
+        let guard = vault.state.read().await;
+        assert_eq!(guard.as_ref().unwrap().item_index.get().unwrap().len(), 1);
+    }
+    std::fs::write(file.path(), original).unwrap();
+    vault.lock().await.unwrap();
+    assert!(matches!(
+        vault.get_item_attributes(&second).await,
+        Err(ProviderError::Locked)
+    ));
+    vault.unlock(password()).await.unwrap();
+    assert_eq!(
+        vault
+            .get_secret_attr(&second, "secret")
+            .await
+            .unwrap()
+            .as_slice(),
+        b"updated"
+    );
+}
+
+#[tokio::test]
 async fn search_items() {
     let (provider, _temp) = create_test_provider();
     provider

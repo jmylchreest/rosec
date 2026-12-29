@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::SystemTime;
 
 use async_trait::async_trait;
@@ -123,11 +124,31 @@ struct UnlockedState {
     /// The current wrapping entries (preserved for re-saving).
     wrapping_entries: Vec<WrappingEntry>,
     data: VaultData,
+    /// Positions in data.items. Built only for ID lookups, never stored on disk.
+    item_index: OnceLock<HashMap<String, usize>>,
     /// Whether in-memory data has been modified since last save.
     dirty: bool,
     disk_revision: [u8; 32],
     committed_file: Vec<u8>,
     lease: storage::Lease,
+}
+
+impl UnlockedState {
+    fn item_position(&self, id: &str) -> Result<usize, ProviderError> {
+        let index = self.item_index.get_or_init(|| {
+            let mut positions = HashMap::with_capacity(self.data.items.len());
+            for (i, item) in self.data.items.iter().enumerate() {
+                // Match the first occurrence, just like the original ordered scan.
+                positions.entry(item.id.clone()).or_insert(i);
+            }
+            positions
+        });
+        index.get(id).copied().ok_or(ProviderError::NotFound)
+    }
+
+    fn item(&self, id: &str) -> Result<&VaultItemData, ProviderError> {
+        Ok(&self.data.items[self.item_position(id)?])
+    }
 }
 
 pub struct LocalVault {
@@ -312,6 +333,7 @@ impl LocalVault {
             mac_key,
             wrapping_entries,
             data,
+            item_index: OnceLock::new(),
             dirty: false,
             disk_revision,
             committed_file,
@@ -498,6 +520,7 @@ impl LocalVault {
             let plaintext = crypto::decrypt(&file.encrypted_data_bytes(), &*state.vault_key)
                 .map_err(|e| ProviderError::Other(anyhow::anyhow!(e)))?;
             state.data = format::decode(&plaintext, version).map_err(ProviderError::Other)?;
+            state.item_index.take();
             state.wrapping_entries = file.wrapping_entries;
             state.dirty = false;
         }
@@ -933,12 +956,7 @@ impl Provider for LocalVault {
     async fn get_secret_value(&self, id: &str, attr: &str) -> Result<SecretValue, ProviderError> {
         let guard = self.state.read().await;
         let state = guard.as_ref().ok_or(ProviderError::Locked)?;
-        let item = state
-            .data
-            .items
-            .iter()
-            .find(|i| i.id == id)
-            .ok_or(ProviderError::NotFound)?;
+        let item = state.item(id)?;
         let bytes = item
             .secrets
             .get(attr)
@@ -958,12 +976,7 @@ impl Provider for LocalVault {
         let guard = self.state.read().await;
         let state = guard.as_ref().ok_or(ProviderError::Locked)?;
 
-        let item = state
-            .data
-            .items
-            .iter()
-            .find(|item| item.id == id)
-            .ok_or(ProviderError::NotFound)?;
+        let item = state.item(id)?;
 
         Ok(ItemAttributes {
             public: item.attributes.clone(),
@@ -1075,6 +1088,9 @@ impl Provider for LocalVault {
             modified: now,
         };
 
+        if let Some(index) = state.item_index.get_mut() {
+            index.entry(id.clone()).or_insert(state.data.items.len());
+        }
         state.data.items.push(new_item);
         state.dirty = true;
 
@@ -1099,12 +1115,8 @@ impl Provider for LocalVault {
         let mut guard = self.state.write().await;
         let state = guard.as_mut().ok_or(ProviderError::Locked)?;
 
-        let item = state
-            .data
-            .items
-            .iter_mut()
-            .find(|item| item.id == id)
-            .ok_or(ProviderError::NotFound)?;
+        let position = state.item_position(id)?;
+        let item = &mut state.data.items[position];
 
         if update.content_types.keys().any(|key| {
             !item.secrets.contains_key(key)
@@ -1167,6 +1179,8 @@ impl Provider for LocalVault {
             return Err(ProviderError::NotFound);
         }
 
+        // retain shifts all positions after the first removed item.
+        state.item_index.take();
         state.dirty = true;
 
         self.save(state)?;
@@ -1191,12 +1205,7 @@ impl Provider for LocalVault {
     async fn get_ssh_private_key(&self, id: &str) -> Result<SshPrivateKeyMaterial, ProviderError> {
         let guard = self.state.read().await;
         let state = guard.as_ref().ok_or(ProviderError::Locked)?;
-        let item = state
-            .data
-            .items
-            .iter()
-            .find(|item| item.id == id)
-            .ok_or(ProviderError::NotFound)?;
+        let item = state.item(id)?;
         crate::ssh::item_ssh_private_key(item)
     }
 
@@ -1219,12 +1228,7 @@ impl Provider for LocalVault {
     ) -> Result<Fido2KeyMaterial, ProviderError> {
         let guard = self.state.read().await;
         let state = guard.as_ref().ok_or(ProviderError::Locked)?;
-        let item = state
-            .data
-            .items
-            .iter()
-            .find(|item| item.id == item_id)
-            .ok_or(ProviderError::NotFound)?;
+        let item = state.item(item_id)?;
         crate::fido2::item_fido2_key(item, credential_id)
     }
 

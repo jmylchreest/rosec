@@ -21,6 +21,7 @@ mod crypto;
 mod error;
 mod protocol;
 
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, MutexGuard};
 
@@ -77,8 +78,28 @@ struct GuestConfig {
 /// Secret data from a live session or the host's encrypted offline cache.
 struct AuthState {
     secrets: Vec<DecryptedSecret>,
+    secret_index: OnceCell<HashMap<String, usize>>,
     last_sync_epoch_secs: u64,
     session: Option<OnlineSession>,
+}
+
+impl AuthState {
+    fn replace_secrets(&mut self, secrets: Vec<DecryptedSecret>) {
+        self.secret_index.take();
+        self.secrets = secrets;
+    }
+
+    fn secret_by_id(&self, id: &str) -> Option<&DecryptedSecret> {
+        let index = self.secret_index.get_or_init(|| {
+            let mut positions = HashMap::with_capacity(self.secrets.len());
+            for (i, secret) in self.secrets.iter().enumerate() {
+                // Preserve the first match even if the online response has duplicates.
+                positions.entry(secret.id.clone()).or_insert(i);
+            }
+            positions
+        });
+        index.get(id).map(|&i| &self.secrets[i])
+    }
 }
 
 struct OnlineSession {
@@ -387,6 +408,7 @@ pub fn unlock(Json(req): Json<UnlockRequest>) -> FnResult<Json<SimpleResponse>> 
             let now = now_epoch_secs();
             state.auth = Some(AuthState {
                 secrets,
+                secret_index: OnceCell::new(),
                 last_sync_epoch_secs: now,
                 session: Some(OnlineSession {
                     access_token: Zeroizing::new(raw_token.to_string()),
@@ -468,9 +490,9 @@ pub fn sync(_input: ()) -> FnResult<Json<SimpleResponse>> {
         Ok((bearer, expires_in, secrets)) => {
             let count = secrets.len();
             let now = now_epoch_secs();
-            auth.secrets = secrets;
             session.bearer = bearer;
             session.bearer_expires_at_epoch = now.saturating_add(expires_in);
+            auth.replace_secrets(secrets);
             auth.last_sync_epoch_secs = now;
             extism_pdk::info!("SM secrets synced: secrets={count}");
             Ok(Json(simple_ok()))
@@ -596,7 +618,7 @@ pub fn get_item_attributes(
         }));
     };
 
-    let secret = auth.secrets.iter().find(|s| s.id == req.id);
+    let secret = auth.secret_by_id(&req.id);
 
     let Some(secret) = secret else {
         return Ok(Json(ItemAttributesResponse {
@@ -642,7 +664,7 @@ pub fn get_secret_attr(Json(req): Json<SecretAttrRequest>) -> FnResult<Json<Secr
         }));
     };
 
-    let secret = auth.secrets.iter().find(|s| s.id == req.id);
+    let secret = auth.secret_by_id(&req.id);
 
     let Some(secret) = secret else {
         return Ok(Json(SecretAttrResponse {
@@ -801,6 +823,7 @@ pub fn restore_cache(Json(req): Json<RestoreCacheRequest>) -> FnResult<Json<Simp
     };
     state.auth = Some(AuthState {
         secrets: snapshot.secrets,
+        secret_index: OnceCell::new(),
         last_sync_epoch_secs: snapshot.last_sync_epoch_secs,
         session: None,
     });
@@ -1023,6 +1046,36 @@ pub fn check_remote_changed(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn secret_lookup_keeps_first_match_and_tracks_sync_replacement() {
+        let secret = |id: &str, key: &str| DecryptedSecret {
+            id: id.into(),
+            key: key.into(),
+            value: Zeroizing::new(String::new()),
+            note: Zeroizing::new(String::new()),
+            project_id: None,
+            project_name: None,
+        };
+        let mut auth = AuthState {
+            secrets: vec![
+                secret("one", "first"),
+                secret("one", "later"),
+                secret("two", "second"),
+            ],
+            secret_index: OnceCell::new(),
+            last_sync_epoch_secs: 0,
+            session: None,
+        };
+        assert_eq!(auth.secret_by_id("one").unwrap().key, "first");
+        assert_eq!(auth.secret_by_id("two").unwrap().key, "second");
+        assert!(auth.secret_by_id("three").is_none());
+
+        auth.replace_secrets(vec![secret("two", "updated"), secret("three", "new")]);
+        assert!(auth.secret_by_id("one").is_none());
+        assert_eq!(auth.secret_by_id("two").unwrap().key, "updated");
+        assert_eq!(auth.secret_by_id("three").unwrap().key, "new");
+    }
 
     #[test]
     fn snapshot_round_trips_multiline_strings_in_a_bounded_buffer() {
