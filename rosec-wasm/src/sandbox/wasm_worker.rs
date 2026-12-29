@@ -97,6 +97,7 @@ type CallFn = Box<dyn FnOnce(&mut Plugin, &mut bool) + Send + 'static>;
 pub(crate) struct WasmInitOutputs {
     pub user_facing_errors: bool,
     pub supports_cache_abi: bool,
+    pub supports_unlock_credential_abi: bool,
     pub capabilities: Vec<rosec_core::Capability>,
     pub attribute_descriptors: &'static [rosec_core::AttributeDescriptor],
     pub auth_fields: &'static [rosec_core::AuthField],
@@ -562,6 +563,8 @@ fn worker_thread_main(
         user_facing_errors: init.user_facing_errors,
         supports_cache_abi: plugin.function_exists("export_cache")
             && plugin.function_exists("restore_cache"),
+        supports_unlock_credential_abi: plugin.function_exists("export_unlock_credential_v1")
+            && plugin.function_exists("unlock_with_credential_v1"),
         capabilities: query_capabilities(&mut plugin, &config.id),
         attribute_descriptors: query_attribute_descriptors(&mut plugin, &config.id),
         auth_fields: query_auth_fields(&mut plugin, &config.id),

@@ -132,7 +132,8 @@ pub enum Capability {
     /// The host also checks the provider's [offline cache policy](crate::config::ProviderEntry::offline_cache_enabled).
     /// Bitwarden Secrets Manager requires explicit opt-in.
     OfflineCache,
-    /// The host can enroll a Linux login password for this provider's offline cache.
+    /// The host can wrap a local unlock credential or an offline snapshot key
+    /// with a Linux login password.
     LoginPassword,
     /// Provider supports real-time notifications via a host-managed WebSocket.
     ///
@@ -1489,7 +1490,7 @@ pub trait Provider: Send + Sync {
         self.lock().await
     }
 
-    /// Perform online primary authentication. Enrollment also requires a fresh snapshot.
+    /// Verify the primary credential. Remote enrollment also requires a fresh snapshot.
     /// The authorization is scoped to this instance and to the requested operation.
     async fn authenticate_login_password_slot(
         &self,

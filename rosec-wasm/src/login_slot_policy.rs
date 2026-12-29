@@ -44,6 +44,14 @@ pub(crate) fn sign_in_context(kind: &str, options: &HashMap<String, Value>) -> O
     })
 }
 
+pub(crate) fn uses_live_credential(kind: &str) -> bool {
+    kind == "keepassxc-file"
+}
+
+pub(crate) fn has_cache_policy(entry: &ProviderEntry) -> bool {
+    !uses_live_credential(&entry.kind) && configured_binding(entry).is_some()
+}
+
 fn identity(id: &str, kind: &str, options: &HashMap<String, Value>) -> Option<[u8; 32]> {
     match kind {
         "bitwarden-pm" => {
@@ -79,6 +87,17 @@ fn identity(id: &str, kind: &str, options: &HashMap<String, Value>) -> Option<[u
                 .and_then(Value::as_str)
                 .unwrap_or("https://pass-api.proton.me");
             Some(Sha256::digest(serde_json::to_vec(&(id, kind, endpoint)).ok()?).into())
+        }
+        kind if uses_live_credential(kind) => {
+            let path = options
+                .get("path")?
+                .as_str()
+                .filter(|path| !path.is_empty())?;
+            let key_file = options
+                .get("key_file")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            Some(Sha256::digest(serde_json::to_vec(&(id, kind, path, key_file)).ok()?).into())
         }
         _ => None,
     }
