@@ -191,8 +191,8 @@ impl Snapshot {
             },
         );
         self.dir_children
-            .get_mut(&parent)
-            .expect("key directory initialised")
+            .entry(parent)
+            .or_default()
             .push((path.1, ino, false));
     }
 
