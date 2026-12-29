@@ -20,6 +20,8 @@ impl Items {
     fn get_capabilities(&self, id: &str) -> Vec<String> {
         match id {
             "personal" => vec!["Sync".into(), "KeyWrapping".into()],
+            "work" => vec!["LoginPassword".into(), "OfflineCache".into()],
+            "live" => vec!["LoginPassword".into()],
             "mutable" => vec!["PasswordChange".into()],
             "readonly" => vec![],
             "logins" | "" => vec!["Write".into()],
@@ -37,13 +39,16 @@ struct Fixture {
 impl Fixture {
     fn password_management(&self, id: &str) -> rosec_core::PasswordManagementStatus {
         let route = match id {
-            "work" => "login-password",
+            "work" | "live" => "login-password",
             "personal" => "native",
             _ => "unsupported",
         };
         (route.into(), vec![("entry".into(), "laptop".into())], false)
     }
     fn hardware_entries_with_labels(&self, id: &str) -> Vec<(String, String, Vec<u8>, Vec<u8>)> {
+        if id == "live" {
+            return vec![];
+        }
         assert_eq!(id, "work");
         vec![(
             "key-entry".into(),
@@ -183,9 +188,15 @@ async fn both_spellings_dispatch_identically_and_scope_instance_operations() {
     );
     assert!(!listing.contains('\x1b'));
     assert_eq!(old.stderr, new.stderr);
+    let live = run(&bus, &["provider", "live", "password", "list"]).await;
+    assert!(live.status.success());
+    let listing = std::str::from_utf8(&live.stdout).unwrap();
+    assert!(listing.contains("Linux login"));
+    assert!(!listing.contains("offline snapshot"));
     let cache = run(&bus, &["provider", "work", "password", "list"]).await;
     assert!(cache.status.success());
     let listing = std::str::from_utf8(&cache.stdout).unwrap();
+    assert!(listing.contains("No offline snapshot is present."));
     assert!(
         listing
             .lines()
@@ -232,7 +243,7 @@ async fn both_spellings_dispatch_identically_and_scope_instance_operations() {
         assert!(attempt.stdout.is_empty());
         assert_eq!(
             String::from_utf8_lossy(&attempt.stderr).trim_end(),
-            "Error: Provider 'work' has an offline cache. To let your Linux login password unlock it on this installation, rerun with --login-password."
+            "Error: Provider 'work' supports login-password enrollment. To let your Linux login password unlock it on this installation, rerun with --login-password."
         );
     }
     for args in [

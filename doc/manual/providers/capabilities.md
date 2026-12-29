@@ -8,7 +8,12 @@ Each provider declares a set of capabilities — the optional pieces of function
 
 For provider unlock with a physical USB security key, see [Unlock with a USB security key](../local/#unlock-with-a-usb-security-key). Rosec supports enrollment for native vaults and eligible offline caches.
 
-For PAM login-password enrollment, Bitwarden Password Manager, Bitwarden Secrets Manager, and Proton Pass can restore a fresh offline snapshot. Enable offline caching on the provider first. Native vaults can use a matching vault password directly. [Set up login unlock](../../pam/)
+## Linux login-password enrollment
+
+Rosec can offer [PAM enrollment](../../pam/) when it can wrap a key or credential that unlocks the provider locally.
+
+- **Local providers** need a key or credential that Rosec can wrap safely. Native vaults wrap the vault key. KeePassXC wraps the password component and opens the live database with any configured key file.
+- **Remote providers** need an enabled offline cache. Rosec wraps the snapshot key and can restore a fresh snapshot for Bitwarden Password Manager, Bitwarden Secrets Manager, and Proton Pass.
 
 ## Provider declarations
 

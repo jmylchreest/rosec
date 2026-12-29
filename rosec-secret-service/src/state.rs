@@ -3728,10 +3728,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unlock_prompts_only_for_usable_local_snapshots() {
+    async fn unlock_prompts_for_active_local_slots_and_usable_snapshots() {
         use crate::unlock::{CredentialSink, unlock_interactive};
         use std::os::fd::AsRawFd;
-        for mixed in [false, true] {
+        for (mixed, live) in [(false, false), (true, false), (true, true)] {
             let mut providers: Vec<Arc<dyn Provider>> = Vec::new();
             for id in ["paused", "missing", "active"] {
                 if !mixed && id == "active" {
@@ -3739,7 +3739,8 @@ mod tests {
                 }
                 let control = Arc::new(MockSync {
                     repair_test: id == "paused",
-                    missing_snapshot: id == "missing",
+                    file_local: live && id == "active",
+                    missing_snapshot: live || id == "missing",
                     ..Default::default()
                 });
                 control.locked.store(true, Ordering::SeqCst);
@@ -3769,6 +3770,10 @@ mod tests {
                 "{output}"
             );
             assert_eq!(opening.contains("active"), mixed);
+            if live {
+                let success = results.iter().find(|r| r.success).unwrap();
+                assert_eq!(success.message, "unlocked with enrolled login password");
+            }
             assert_eq!(
                 output.matches("Linux login password").count(),
                 usize::from(mixed)

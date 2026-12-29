@@ -341,7 +341,7 @@ pub(crate) async fn unlock_interactive(
         return Ok(results);
     }
 
-    let cached_password = locked.iter().any(|t| t.login);
+    let enrolled_password = locked.iter().any(|t| t.login);
     let mut needs_password = false;
     for target in &locked {
         let p = &target.provider;
@@ -356,7 +356,7 @@ pub(crate) async fn unlock_interactive(
     let password = if needs_password {
         let field = TtyField {
             id: "local".into(),
-            label: if cached_password {
+            label: if enrolled_password {
                 "Linux login password"
             } else {
                 "Local vault password"
@@ -404,7 +404,7 @@ pub(crate) struct UnlockTarget {
 impl UnlockTarget {
     pub(crate) fn new(provider: Arc<dyn Provider>) -> Self {
         let login = provider.capabilities().contains(&Capability::LoginPassword)
-            && provider.has_login_password_snapshot()
+            && (provider.primary_unlock_is_local() || provider.has_login_password_snapshot())
             && provider.login_password_slot_active().unwrap_or_else(|_| {
                 // Preserve the local attempt and its diagnostics on probe errors.
                 !matches!(provider.login_password_slot(), Ok(None))
@@ -456,14 +456,18 @@ async fn try_entered_password(
     {
         match provider.unlock_with_login_password(password.clone()).await {
             Ok(()) => {
-                return Attempt::Local("unlocked from local snapshot with enrolled login password");
+                return Attempt::Local(if provider.primary_unlock_is_local() {
+                    "unlocked with enrolled login password"
+                } else {
+                    "unlocked from local snapshot with enrolled login password"
+                });
             }
             Err(error) if matches!(error.kind(), ProviderError::AuthFailed) => {
                 "Enrolled login password did not match".into()
             }
             Err(error) if matches!(error.kind(), ProviderError::NotFound) => {
                 if local_only {
-                    "No enrolled login password or local snapshot".into()
+                    "No enrolled login password or its unlock data".into()
                 } else {
                     String::new()
                 }
@@ -935,7 +939,7 @@ pub(crate) async fn configure_cache_slot_with_tty(
     };
     let (_, authorization) =
         auth_provider_with_tty_inner(&state, &sink, &provider, None, false, Some(action)).await?;
-    let authorization = authorization.ok_or_else(|| anyhow!("missing online authentication"))?;
+    let authorization = authorization.ok_or_else(|| anyhow!("missing provider authentication"))?;
     if !state.provider_is_current(provider_id, &provider) {
         return Err(anyhow!("provider was replaced during authentication"));
     }
