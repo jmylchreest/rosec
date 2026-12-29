@@ -452,6 +452,8 @@ async fn run() -> Result<()> {
 const SYNC_TICK_SECS: u64 = 5;
 
 async fn background_sync_loop(state: Arc<rosec_secret_service::ServiceState>) {
+    use futures_util::StreamExt as _;
+    use rosec_secret_service::state::PROVIDER_REFRESH_CONCURRENCY;
     use std::collections::HashMap;
     use std::time::Instant;
 
@@ -466,6 +468,7 @@ async fn background_sync_loop(state: Arc<rosec_secret_service::ServiceState>) {
         let config = state.live_config();
         let base_interval_secs = config.service.refresh_interval_secs.unwrap_or(60);
         let now = Instant::now();
+        let mut due = Vec::new();
 
         for provider in state.providers_ordered() {
             let provider_id = provider.id().to_string();
@@ -524,13 +527,24 @@ async fn background_sync_loop(state: Arc<rosec_secret_service::ServiceState>) {
                 );
             }
 
-            // Remote checks and sync share a retry gate with notification
-            // nudges, so neither path can bypass a failed attempt's cooldown.
-            match state.check_and_sync_provider(&provider_id).await {
+            due.push((provider_id, status.cached));
+        }
+
+        // Keep the retry gate shared with notification nudges. Overlap remote
+        // calls within this tick and apply their results in provider order.
+        let state = &state;
+        let mut checks = futures_util::stream::iter(due)
+            .map(|(id, cached)| async move {
+                let result = state.check_and_sync_provider(&id).await;
+                (id, cached, result)
+            })
+            .buffered(PROVIDER_REFRESH_CONCURRENCY);
+        while let Some((provider_id, cached, result)) = checks.next().await {
+            match result {
                 Ok(true) => {
                     tracing::debug!(provider = %provider_id, "background: sync ok");
                     provider_failures.remove(&provider_id);
-                    if status.cached {
+                    if cached {
                         tracing::info!(provider = %provider_id,
                             "provider recovered from cached mode after successful sync");
                     }

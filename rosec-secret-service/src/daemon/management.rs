@@ -301,18 +301,7 @@ impl RosecManagement {
     async fn refresh(&self, #[zbus(header)] header: Header<'_>) -> Result<u32, FdoError> {
         log_dbus_caller("management", "Refresh", &header);
 
-        // Kick off a sync for every unlocked provider so that lifecycle callbacks
-        // (SSH key rebuild, etc.) are triggered.  Errors are logged but do not
-        // fail the Refresh call — the cache is still rebuilt from in-memory state.
-        for provider in self.state.providers_ordered() {
-            let is_locked = provider.status().await.map(|s| s.locked).unwrap_or(true);
-            if !is_locked {
-                let id = provider.id().to_string();
-                if let Err(e) = self.state.try_sync_provider(&id).await {
-                    tracing::warn!(provider = %id, "Refresh: background sync failed: {e}");
-                }
-            }
-        }
+        self.state.sync_unlocked_providers().await;
 
         let entries = self.state.rebuild_cache().await?;
         Ok(entries.len() as u32)
