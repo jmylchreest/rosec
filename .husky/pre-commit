@@ -11,4 +11,18 @@ fi
 echo "Running cargo clippy -- -D warnings..."
 cargo clippy -- -D warnings
 
+# Aide is optional. Export only from a checkout with a local decision store.
+if [ -d .aide/memory ]; then
+    aide_bin=aide
+    if [ -x .aide/bin/aide ]; then
+        aide_bin=./.aide/bin/aide
+    fi
+    if command -v "$aide_bin" >/dev/null 2>&1; then
+        "$aide_bin" share export --decisions
+        git add -- .aide/shared/decisions .aide/shared/tombstones .aide/shared/manifest.json
+    else
+        echo "Skipping decision export because Aide is unavailable."
+    fi
+fi
+
 echo "Pre-commit checks passed."

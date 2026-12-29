@@ -1,0 +1,13 @@
+{
+  "share": {
+    "auto_import": true,
+    "decisions": {
+      "export_filter": {
+        "include": [
+          "topic:provider-no-cli-wrappers",
+          "topic:provider-enrollment-eligibility"
+        ]
+      }
+    }
+  }
+}

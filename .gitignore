@@ -1,8 +1,30 @@
 # Build artifacts
 **/target/
 
-# IDE / editor
+# Share Aide's project policy and decision log, keeping local stores private.
 .aide/
+!/.aide/
+/.aide/*
+!/.aide/config/
+/.aide/config/*
+!/.aide/config/aide.json
+!/.aide/shared/
+/.aide/shared/*
+!/.aide/shared/manifest.json
+
+# Match the topics in .aide/config/aide.json. Aide's export filter doesn't
+# cover deletion records or files left by earlier exports.
+!/.aide/shared/decisions/
+/.aide/shared/decisions/*
+!/.aide/shared/decisions/DECISIONS.md
+!/.aide/shared/decisions/provider-no-cli-wrappers-fbff32d1/
+!/.aide/shared/decisions/provider-enrollment-eligibility-fa32cc12/
+!/.aide/shared/tombstones/
+/.aide/shared/tombstones/*
+!/.aide/shared/tombstones/provider-no-cli-wrappers-fbff32d1.md
+!/.aide/shared/tombstones/provider-enrollment-eligibility-fa32cc12.md
+
+# IDE / editor
 .vscode/
 .idea/
 *.swp
