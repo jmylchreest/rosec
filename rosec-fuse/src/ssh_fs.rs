@@ -37,7 +37,7 @@ use fuser::{
 use rosec_ssh_agent::KeyEntry;
 use tracing::warn;
 
-use crate::config::build_config_snippets;
+use crate::config::build_public_config_snippets;
 use crate::fs::ArcFs;
 use crate::naming::{normalise_host_pattern, sanitise_filename};
 use crate::tree::{self, SynthSnapshot};
@@ -66,6 +66,45 @@ static STATIC_DIRS: &[u64] = &[
     INO_BY_HOST,
     INO_CONFIG_D,
 ];
+
+/// Owned metadata used to build the SSH filesystem after releasing the key store.
+/// Private keys stay in the agent.
+pub struct SshFuseEntry {
+    item_id: String,
+    pub(crate) item_name: String,
+    provider_id: String,
+    fingerprint: String,
+    public_key_openssh: String,
+    pub(crate) ssh_hosts: Vec<String>,
+    signing_principals: Vec<String>,
+    pub(crate) ssh_user: Option<String>,
+    pub(crate) require_confirm: bool,
+    pub revision_date: Option<SystemTime>,
+}
+
+impl From<&KeyEntry> for SshFuseEntry {
+    fn from(entry: &KeyEntry) -> Self {
+        Self {
+            item_id: entry.item_id.clone(),
+            item_name: entry.item_name.clone(),
+            provider_id: entry.provider_id.clone(),
+            fingerprint: entry.fingerprint.clone(),
+            public_key_openssh: entry.public_key_openssh.clone(),
+            ssh_hosts: entry.ssh_hosts.clone(),
+            signing_principals: entry.signing_principals.clone(),
+            ssh_user: entry.ssh_user.clone(),
+            require_confirm: entry.require_confirm,
+            revision_date: entry.revision_date,
+        }
+    }
+}
+
+impl Drop for SshFuseEntry {
+    fn drop(&mut self) {
+        // Keep the agent's item-name scrubbing policy for this temporary copy.
+        zeroize::Zeroize::zeroize(&mut self.item_name);
+    }
+}
 
 /// A file entry in the virtual filesystem.
 #[derive(Debug, Clone)]
@@ -131,8 +170,34 @@ impl Snapshot {
         ino
     }
 
+    /// The first entry in sorted order owns each normalised public-key path.
+    /// Only the previous snapshot participates in inode reuse.
+    fn insert_public_key(
+        &mut self,
+        prev: &Snapshot,
+        parent: u64,
+        filename: String,
+        content: &Arc<[u8]>,
+    ) {
+        let path = (parent, filename);
+        if self.ino_by_path.contains_key(&path) {
+            return;
+        }
+        let ino = self.alloc_ino(prev, parent, &path.1, content);
+        self.files.insert(
+            ino,
+            VirtFile {
+                content: Arc::clone(content),
+            },
+        );
+        self.dir_children
+            .get_mut(&parent)
+            .expect("key directory initialised")
+            .push((path.1, ino, false));
+    }
+
     fn build(
-        entries: &[&KeyEntry],
+        entries: &[SshFuseEntry],
         agent_sock: &Path,
         keys_by_name_dir: &Path,
         prev: &Snapshot,
@@ -149,7 +214,7 @@ impl Snapshot {
             snap.dir_children.insert(ino, Vec::new());
         }
 
-        let mut sorted_entries: Vec<&KeyEntry> = entries.to_vec();
+        let mut sorted_entries: Vec<_> = entries.iter().collect();
         sorted_entries.sort_by(|a, b| {
             a.item_name
                 .cmp(&b.item_name)
@@ -176,74 +241,30 @@ impl Snapshot {
         for entry in &sorted_entries {
             let pubkey: Arc<[u8]> = Arc::from(entry.public_key_openssh.as_bytes());
 
-            // by-name/<item-name>.pub — deduplicate when multiple vault items
-            // share the same sanitised name, matching by-fingerprint and by-host.
-            let name_file = format!("{}.pub", sanitise_filename(&entry.item_name));
-            let name_exists = snap
-                .dir_children
-                .get(&INO_BY_NAME)
-                .is_some_and(|v| v.iter().any(|(n, _, _)| n == &name_file));
-            if !name_exists {
-                let ino_name = snap.alloc_ino(prev, INO_BY_NAME, &name_file, &pubkey);
-                snap.files.insert(
-                    ino_name,
-                    VirtFile {
-                        content: Arc::clone(&pubkey),
-                    },
-                );
-                snap.dir_children
-                    .get_mut(&INO_BY_NAME)
-                    .expect("by-name initialised")
-                    .push((name_file, ino_name, false));
-            }
-
-            // by-fingerprint/<fp>.pub — one file per unique fingerprint (multiple
-            // vault items may share the same key material).
-            let fp_file = format!("{}.pub", sanitise_filename(&entry.fingerprint));
-            let fp_exists = snap
-                .dir_children
-                .get(&INO_BY_FINGERPRINT)
-                .is_some_and(|v| v.iter().any(|(n, _, _)| n == &fp_file));
-            if !fp_exists {
-                let ino_fp = snap.alloc_ino(prev, INO_BY_FINGERPRINT, &fp_file, &pubkey);
-                snap.files.insert(
-                    ino_fp,
-                    VirtFile {
-                        content: Arc::clone(&pubkey),
-                    },
-                );
-                snap.dir_children
-                    .get_mut(&INO_BY_FINGERPRINT)
-                    .expect("by-fingerprint initialised")
-                    .push((fp_file, ino_fp, false));
-            }
-
-            // by-host/<normalised-host>.pub (one per ssh_host)
+            snap.insert_public_key(
+                prev,
+                INO_BY_NAME,
+                format!("{}.pub", sanitise_filename(&entry.item_name)),
+                &pubkey,
+            );
+            snap.insert_public_key(
+                prev,
+                INO_BY_FINGERPRINT,
+                format!("{}.pub", sanitise_filename(&entry.fingerprint)),
+                &pubkey,
+            );
             for host in &entry.ssh_hosts {
-                let host_file = format!("{}.pub", normalise_host_pattern(host));
-                let exists = snap
-                    .dir_children
-                    .get(&INO_BY_HOST)
-                    .is_some_and(|v| v.iter().any(|(n, _, _)| n == &host_file));
-                if exists {
-                    continue; // dedup — conflict resolution picks winner in config.d
-                }
-                let ino_host = snap.alloc_ino(prev, INO_BY_HOST, &host_file, &pubkey);
-                snap.files.insert(
-                    ino_host,
-                    VirtFile {
-                        content: Arc::clone(&pubkey),
-                    },
+                snap.insert_public_key(
+                    prev,
+                    INO_BY_HOST,
+                    format!("{}.pub", normalise_host_pattern(host)),
+                    &pubkey,
                 );
-                snap.dir_children
-                    .get_mut(&INO_BY_HOST)
-                    .expect("by-host initialised")
-                    .push((host_file, ino_host, false));
             }
         }
 
         // config.d/ snippets
-        let snippets = build_config_snippets(&sorted_entries, agent_sock, keys_by_name_dir);
+        let snippets = build_public_config_snippets(&sorted_entries, agent_sock, keys_by_name_dir);
         for snippet in snippets {
             let filename = format!("{}.conf", snippet.filename_stem);
             let content: Arc<[u8]> = Arc::from(snippet.content.into_bytes());
@@ -387,6 +408,12 @@ impl SshFuse {
     ///
     /// Call this after each vault sync or lock/unlock event.
     pub fn update(&self, entries: &[&KeyEntry]) {
+        let public: Vec<_> = entries.iter().copied().map(SshFuseEntry::from).collect();
+        self.update_public(&public);
+    }
+
+    /// Rebuild from metadata captured while the agent's key store was readable.
+    pub fn update_public(&self, entries: &[SshFuseEntry]) {
         match self.snapshot.write() {
             Ok(mut guard) => {
                 let snap =
@@ -633,7 +660,7 @@ mod tests {
         let socket = Path::new("/run/user/1000/rosec/agent.sock");
         let by_name = Path::new("/run/user/1000/rosec/ssh/keys/by-name");
         let prev = Snapshot::default();
-        let snapshot = Snapshot::build(&[&entry], socket, by_name, &prev);
+        let snapshot = Snapshot::build(&[SshFuseEntry::from(&entry)], socket, by_name, &prev);
         for dir in [INO_BY_NAME, INO_BY_FINGERPRINT, INO_BY_HOST] {
             let children = &snapshot.dir_children[&dir];
             assert_eq!(children.len(), 1);
@@ -701,10 +728,57 @@ mod tests {
         let socket = Path::new("/run/user/1000/rosec/agent.sock");
         let by_name = Path::new("/run/user/1000/rosec/ssh/keys/by-name");
         let prev = Snapshot::default();
-        let snapshot = Snapshot::build(&[&entry1, &entry2], socket, by_name, &prev);
+        let snapshot = Snapshot::build(
+            &[SshFuseEntry::from(&entry1), SshFuseEntry::from(&entry2)],
+            socket,
+            by_name,
+            &prev,
+        );
         let children = &snapshot.dir_children[&INO_BY_NAME];
         assert_eq!(children.len(), 1);
         assert_eq!(children[0].0, "shared-name.pub");
+    }
+
+    #[test]
+    fn colliding_public_paths_keep_the_first_sorted_key_and_reuse_only_identical_inodes() {
+        let entry = |suffix: &str| SshFuseEntry {
+            item_name: format!("name{suffix}"),
+            item_id: suffix.into(),
+            provider_id: "vault".into(),
+            fingerprint: format!("fp{suffix}"),
+            public_key_openssh: format!("key{suffix}"),
+            ssh_hosts: vec!["*.example".into(), "_star.example".into()],
+            signing_principals: Vec::new(),
+            ssh_user: None,
+            require_confirm: false,
+            revision_date: None,
+        };
+        // '/' and ':' both sanitise to '_'. Sorting selects '/' first.
+        let fuse = SshFuse::new("/agent".into(), "/keys".into());
+        fuse.update_public(&[entry(":"), entry("/")]);
+        let dirs = [INO_BY_NAME, INO_BY_FINGERPRINT, INO_BY_HOST];
+        let inodes = {
+            let snap = fuse.snapshot.read().unwrap();
+            dirs.map(|dir| {
+                let files = &snap.dir_children[&dir];
+                assert_eq!(files.len(), 1);
+                let ino = files[0].1;
+                assert_eq!(snap.files[&ino].content.as_ref(), b"key/");
+                ino
+            })
+        };
+
+        fuse.update_public(&[entry("/"), entry(":")]);
+        for (dir, ino) in dirs.into_iter().zip(inodes) {
+            assert_eq!(fuse.snapshot.read().unwrap().dir_children[&dir][0].1, ino);
+        }
+        fuse.update_public(&[entry(":")]);
+        let snap = fuse.snapshot.read().unwrap();
+        for (dir, old_ino) in dirs.into_iter().zip(inodes) {
+            let ino = snap.dir_children[&dir][0].1;
+            assert_ne!(ino, old_ino);
+            assert_eq!(snap.files[&ino].content.as_ref(), b"key:");
+        }
     }
 
     #[test]

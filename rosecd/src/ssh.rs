@@ -23,7 +23,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use rosec_core::config::PromptConfig;
 use rosec_core::{Capability, Provider};
-use rosec_fuse::MountHandle;
+use rosec_fuse::{MountHandle, SshFuseEntry};
 use rosec_ssh_agent::ConfirmCallback;
 use rosec_ssh_agent::keystore::{KeyStore, build_entry};
 use rosec_ssh_agent::session::SshAgent;
@@ -401,14 +401,6 @@ impl SshManager {
     /// Rebuild the FUSE snapshot from the current store contents.  No-op while
     /// the filesystem is unmounted.
     fn refresh_fuse(&self) {
-        let snap_entries: Vec<rosec_ssh_agent::KeyEntry> = match self.store.read() {
-            Ok(guard) => guard.iter().cloned().collect(),
-            Err(e) => {
-                warn!("SSH key store lock poisoned in refresh_fuse: {e}");
-                return;
-            }
-        };
-
         let state = match self.fuse.lock() {
             Ok(g) => g,
             Err(e) => {
@@ -419,8 +411,18 @@ impl SshManager {
         let Some(handle) = state.handle.as_ref() else {
             return;
         };
-        let refs: Vec<&rosec_ssh_agent::KeyEntry> = snap_entries.iter().collect();
-        handle.fuse.update(&refs);
+        let fuse = Arc::clone(&handle.fuse);
+        drop(state);
+
+        // Never hold the mount or key-store lock during snapshot construction.
+        let snap_entries: Vec<_> = match self.store.read() {
+            Ok(guard) => guard.iter().map(SshFuseEntry::from).collect(),
+            Err(e) => {
+                warn!("SSH key store lock poisoned in refresh_fuse: {e}");
+                return;
+            }
+        };
+        fuse.update_public(&snap_entries);
 
         // Compute a stable "last modified" time for logging.
         let newest = snap_entries
@@ -561,9 +563,8 @@ mod socket_tests {
 mod revocation_tests {
     use super::*;
     use crate::fido2::tests::DelayedProvider;
-    #[tokio::test]
-    async fn revoked_material_cannot_be_restored_by_pending_rebuild() {
-        let manager = Arc::new(SshManager {
+    fn unmounted_manager() -> SshManager {
+        SshManager {
             gate: Default::default(),
             store: KeyStore::new(),
             fuse: Mutex::new(MountState {
@@ -573,7 +574,29 @@ mod revocation_tests {
             ssh_dir: PathBuf::new(),
             agent_sock: PathBuf::new(),
             _ownership: None,
+        }
+    }
+
+    #[test]
+    fn unmounted_refresh_skips_the_key_store() {
+        let manager = unmounted_manager();
+        let (done, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let store = manager.store.write().unwrap();
+            scope.spawn(|| {
+                manager.refresh_fuse();
+                done.send(()).unwrap();
+            });
+            // Bound the wait so a regression cannot deadlock the test.
+            let result = rx.recv_timeout(Duration::from_secs(5));
+            drop(store);
+            result.expect("unmounted refresh waited on the key store");
         });
+    }
+
+    #[tokio::test]
+    async fn revoked_material_cannot_be_restored_by_pending_rebuild() {
+        let manager = Arc::new(unmounted_manager());
         let provider = Arc::new(DelayedProvider {
             locked: false.into(),
             callbacks: Default::default(),

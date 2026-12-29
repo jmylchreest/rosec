@@ -14,6 +14,7 @@ use std::time::SystemTime;
 use rosec_ssh_agent::KeyEntry;
 
 use crate::naming::{normalise_item_name, sanitise_filename};
+use crate::ssh_fs::SshFuseEntry;
 
 /// A generated SSH config snippet.
 #[derive(Debug, Clone)]
@@ -62,9 +63,22 @@ pub fn build_config_snippets(
     agent_sock: &Path,
     keys_by_name_dir: &Path,
 ) -> Vec<ConfigSnippet> {
+    let public: Vec<_> = entries.iter().copied().map(SshFuseEntry::from).collect();
+    build_public_config_snippets(
+        &public.iter().collect::<Vec<_>>(),
+        agent_sock,
+        keys_by_name_dir,
+    )
+}
+
+pub(crate) fn build_public_config_snippets(
+    entries: &[&SshFuseEntry],
+    agent_sock: &Path,
+    keys_by_name_dir: &Path,
+) -> Vec<ConfigSnippet> {
     // Determine which item owns each host pattern (most recent revision wins).
     // Map: host_pattern → (item_name, revision_date)
-    let mut host_owner: HashMap<String, (&str, Option<SystemTime>)> = HashMap::new();
+    let mut host_owner: HashMap<&str, (&str, Option<SystemTime>)> = HashMap::new();
 
     for entry in entries {
         for host in entry
@@ -77,7 +91,7 @@ pub fn build_config_snippets(
                 Some((_, existing_date)) => is_newer(entry.revision_date, *existing_date),
             };
             if should_replace {
-                host_owner.insert(host.clone(), (&entry.item_name, entry.revision_date));
+                host_owner.insert(host.as_str(), (&entry.item_name, entry.revision_date));
             }
         }
     }
