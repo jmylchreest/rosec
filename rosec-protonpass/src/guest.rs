@@ -72,6 +72,15 @@ fn wipe_input() {
 fn fail(kind: &str, message: &str) -> Json<Value> {
     Json(json!({"ok":false,"error_kind":kind,"error":message}))
 }
+
+fn success_with(field: &str, payload: Value) -> Json<Value> {
+    // Move the finished payload into the response. Interpolating it in json!
+    // would serialize every item again, including large offline snapshots.
+    let mut response = json!({"ok": true});
+    response[field] = payload;
+    Json(response)
+}
+
 const FETCH_UNAVAILABLE: &str = "Proton vault fetch is temporarily unavailable";
 const REFRESH_UNAVAILABLE: &str = "Proton session refresh is temporarily unavailable";
 const LOGIN_UNAVAILABLE: &str = "Proton token sign-in is temporarily unavailable";
@@ -751,7 +760,7 @@ fn search_impl(v: Value) -> FnResult<Json<Value>> {
         })
         .map(metadata)
         .collect();
-    Ok(Json(json!({"ok":true,"items":items})))
+    Ok(success_with("items", Value::Array(items)))
 }
 #[plugin_fn]
 pub fn get_item_attributes(Json(v): Json<Value>) -> FnResult<Json<Value>> {
@@ -805,7 +814,7 @@ pub fn list_ssh_keys(_: ()) -> FnResult<Json<Value>> {
                 "signing_principals":lines(&["custom.ssh_signing_principal","custom.ssh-signing-principal"]),
                 "ssh_user":e.secrets.get("custom.ssh_user").map(|s|s.as_str()),"require_confirm":true,"revision_date_epoch_secs":null})
         }).collect();
-    Ok(Json(json!({"ok":true,"keys":keys})))
+    Ok(success_with("keys", Value::Array(keys)))
 }
 #[plugin_fn]
 pub fn get_ssh_private_key(Json(v): Json<Value>) -> FnResult<Json<Value>> {
@@ -833,7 +842,7 @@ pub fn list_fido2_credentials(_: ()) -> FnResult<Json<Value>> {
             "user_handle":p.user_handle,"user_name":p.user_name,"user_display_name":p.user_display_name,"algorithm":p.algorithm,
             "counter":0,"discoverable":p.user_handle.is_some(),"require_uv":true,"revision_date_epoch_secs":null})
     })).collect();
-    Ok(Json(json!({"ok":true,"credentials":credentials})))
+    Ok(success_with("credentials", Value::Array(credentials)))
 }
 #[plugin_fn]
 pub fn get_fido2_key(Json(v): Json<Value>) -> FnResult<Json<Value>> {
@@ -884,7 +893,10 @@ pub fn export_cache(_: ()) -> FnResult<Json<Value>> {
     if bytes.len() > 24 * 1024 * 1024 {
         return Ok(fail("invalid_input", "Cache too large"));
     }
-    Ok(Json(json!({"ok":true,"blob_b64":STANDARD.encode(&*bytes)})))
+    Ok(success_with(
+        "blob_b64",
+        Value::String(STANDARD.encode(&*bytes)),
+    ))
 }
 #[plugin_fn]
 pub fn restore_cache(Json(input): Json<Value>) -> FnResult<Json<Value>> {
