@@ -4,8 +4,7 @@
 //! WASM guest plugins.  Both sides serialize/deserialize to JSON via
 //! Extism byte buffers.
 //!
-//! This is a duplicate of `rosec-wasm/src/protocol.rs` (the host side),
-//! with the addition of SM-specific `CheckRemoteChanged` types.
+//! This is a duplicate of `rosec-wasm/src/protocol.rs` (the host side).
 //! Keep both copies in sync.
 
 use std::collections::HashMap;

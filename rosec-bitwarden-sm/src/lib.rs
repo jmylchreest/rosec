@@ -13,8 +13,8 @@
 //! - **Credential persistence**: The host handles access token persistence
 //!   via `rosec-wasm/src/wasm_cred.rs`.  The guest receives the raw access
 //!   token in `UnlockRequest.registration_fields["access_token"]`.
-//! - **SM-specific**: Exports `check_remote_changed` (not in PM guest) for
-//!   delta-sync without a full secrets re-fetch.
+//! - **Delta sync**: `check_remote_changed` checks for changes without
+//!   fetching all secrets.
 
 mod api;
 mod crypto;

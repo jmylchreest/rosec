@@ -581,14 +581,14 @@ fn default_option_kind() -> String {
     "text".into()
 }
 
-/// Sent to `check_remote_changed` (SM guest only).
+/// Sent to `check_remote_changed`.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct CheckRemoteChangedRequest {
     /// ISO-8601 UTC timestamp of the last successful sync (e.g. `"2024-01-15T12:00:00.000Z"`).
     pub last_synced_iso8601: String,
 }
 
-/// Returned by `check_remote_changed` (SM guest only).
+/// Returned by `check_remote_changed`.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct CheckRemoteChangedResponse {
     pub ok: bool,
@@ -596,7 +596,7 @@ pub struct CheckRemoteChangedResponse {
     pub error: Option<String>,
     #[serde(default)]
     pub error_kind: Option<ErrorKind>,
-    /// Whether the org's secrets have changed since `last_synced_iso8601`.
+    /// Whether the provider needs a full sync.
     pub has_changes: bool,
 }
 
