@@ -314,8 +314,7 @@ impl RosecManagement {
             }
         }
 
-        let entries = self.state.rebuild_cache().await?;
-        Ok(entries.len() as u32)
+        Ok(self.state.refresh_cache().await? as u32)
     }
 
     /// Pull fresh data from the remote server for a specific provider, then

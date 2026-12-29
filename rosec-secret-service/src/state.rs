@@ -1992,9 +1992,7 @@ impl ServiceState {
     /// Search items using glob patterns on their public attributes.
     ///
     /// This is a rosec extension — not part of the Secret Service spec.
-    /// Pattern values may contain `*`, `?`, and `[…]` wildcards (wildmatch
-    /// semantics).  Exact values (no metacharacters) are matched as-is for
-    /// zero overhead.  All patterns must match (AND semantics).
+    /// All patterns must match using wildmatch's `*` and `?` syntax.
     ///
     /// The special key `"name"` matches against the item label.
     ///
@@ -2003,13 +2001,7 @@ impl ServiceState {
         &self,
         attrs: &HashMap<String, String>,
     ) -> Result<(Vec<String>, Vec<String>), FdoError> {
-        let items = self.cache.items.lock().map_err(|_| {
-            map_provider_error(ProviderError::Unavailable(
-                "items lock poisoned".to_string(),
-            ))
-        })?;
-
-        Ok(partition_by_glob(items.iter(), attrs))
+        self.search_items_glob_partition(attrs)
     }
 
     /// Partition cached items by whether their owning provider is currently
@@ -2083,13 +2075,17 @@ impl ServiceState {
         &self,
         attrs: &HashMap<String, String>,
     ) -> Result<(Vec<String>, Vec<String>), FdoError> {
+        let patterns: Vec<_> = attrs
+            .iter()
+            .map(|(key, pattern)| (key.as_str(), WildMatch::new(pattern)))
+            .collect();
         let cache = self.cache.items.lock().map_err(|_| {
             map_provider_error(ProviderError::Unavailable(
                 "items lock poisoned".to_string(),
             ))
         })?;
 
-        Ok(partition_by_glob(cache.iter(), attrs))
+        Ok(partition_by_glob(cache.iter(), &patterns))
     }
 
     /// Insert a newly created item into the cache and register the
@@ -3173,20 +3169,20 @@ pub(crate) fn map_zbus_error(err: zbus::Error) -> FdoError {
 
 /// Partition `(path, meta)` entries into `(unlocked, locked)` by glob matching.
 ///
-/// Each attribute pattern in `attrs` is matched using wildmatch semantics.
+/// Each attribute pattern is compiled before acquiring the cache lock.
 /// The special key `"name"` matches against the item label.  All patterns must
 /// match (AND semantics) for an item to be included.
 fn partition_by_glob<'a>(
     entries: impl Iterator<Item = (&'a String, &'a ItemMeta)>,
-    attrs: &HashMap<String, String>,
+    patterns: &[(&str, WildMatch)],
 ) -> (Vec<String>, Vec<String>) {
     let mut unlocked = Vec::new();
     let mut locked = Vec::new();
 
     'item: for (path, meta) in entries {
-        for (key, pattern) in attrs {
+        for &(key, ref pattern) in patterns {
             if key == "name" {
-                if !WildMatch::new(pattern).matches(meta.label.as_str()) {
+                if !pattern.matches(meta.label.as_str()) {
                     continue 'item;
                 }
                 continue;
@@ -3200,12 +3196,8 @@ fn partition_by_glob<'a>(
                 }
                 continue;
             }
-            let value = meta
-                .attributes
-                .get(key.as_str())
-                .map(String::as_str)
-                .unwrap_or("");
-            if !WildMatch::new(pattern).matches(value) {
+            let value = meta.attributes.get(key).map(String::as_str).unwrap_or("");
+            if !pattern.matches(value) {
                 continue 'item;
             }
         }
@@ -5109,6 +5101,26 @@ mod tests {
         let (unlocked, locked) = state.search_items_glob(&attrs).expect("glob search");
         assert_eq!(unlocked.len(), 1);
         assert!(locked.is_empty());
+    }
+
+    #[tokio::test]
+    async fn glob_matches_labels_and_checks_sidecar_key_presence() {
+        let mut unlocked = meta("a", "Alpha", false);
+        unlocked.attributes.insert("user".into(), "alice".into());
+        let mut locked = meta("b", "Alpine", true);
+        locked.attribute_hashes = Some(Attributes::from([("user".into(), "hash".into())]));
+        let state = new_state(vec![unlocked, locked]).await;
+        assert_eq!(state.refresh_cache().await.unwrap(), 2);
+        let mut attrs = Attributes::from([
+            ("name".into(), "Al*".into()),
+            ("user".into(), "a?ice".into()),
+        ]);
+        let (open, closed) = state.search_items_glob_partition(&attrs).unwrap();
+        assert_eq!((open.len(), closed.len()), (1, 1));
+        attrs.insert("user".into(), "bob".into());
+        assert_eq!(state.search_items_glob(&attrs).unwrap(), (vec![], closed));
+        attrs.insert("absent".into(), "*".into());
+        assert_eq!(state.search_items_glob(&attrs).unwrap(), (vec![], vec![]));
     }
 
     #[tokio::test]
