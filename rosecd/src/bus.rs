@@ -14,6 +14,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use rosec_secret_service::server::migrate_objects;
 use rosec_secret_service::state::ServiceState;
+use tokio::sync::oneshot;
 use zbus::Connection;
 use zbus::fdo::RequestNameFlags;
 
@@ -24,6 +25,8 @@ pub enum BusMode {
     Private {
         /// Path to the private socket.
         socket_path: PathBuf,
+        /// Dropping the sender stops the broker on daemon shutdown.
+        _broker: oneshot::Sender<()>,
     },
 }
 
@@ -55,11 +58,12 @@ impl Default for BusConfig {
 pub async fn establish_connection(config: &BusConfig) -> Result<(Connection, BusMode)> {
     // Explicit --socket: always use private bus.
     if let Some(ref path) = config.socket_path {
-        let conn = spawn_private_bus(path).await?;
+        let (conn, broker) = spawn_private_bus(path).await?;
         return Ok((
             conn,
             BusMode::Private {
                 socket_path: path.clone(),
+                _broker: broker,
             },
         ));
     }
@@ -73,8 +77,14 @@ pub async fn establish_connection(config: &BusConfig) -> Result<(Connection, Bus
         Err(session_err) => {
             tracing::info!("session bus unavailable ({session_err}), starting private bus");
             let path = default_private_socket_path()?;
-            let conn = spawn_private_bus(&path).await?;
-            Ok((conn, BusMode::Private { socket_path: path }))
+            let (conn, broker) = spawn_private_bus(&path).await?;
+            Ok((
+                conn,
+                BusMode::Private {
+                    socket_path: path,
+                    _broker: broker,
+                },
+            ))
         }
     }
 }
@@ -87,7 +97,7 @@ pub async fn establish_connection(config: &BusConfig) -> Result<(Connection, Bus
 /// umask is process-global on Linux (not thread-local), so any other
 /// tokio task creating files while we hold this picks up the restrictive
 /// mode. Don't widen the bracket without auditing concurrent fs work.
-async fn spawn_private_bus(socket_path: &Path) -> Result<Connection> {
+async fn spawn_private_bus(socket_path: &Path) -> Result<(Connection, oneshot::Sender<()>)> {
     // SAFETY: umask(2) takes no pointers and has no preconditions; the
     // hazard is the process-global state noted above, not memory safety.
     let old_umask = unsafe { libc::umask(0o077) };
@@ -98,7 +108,7 @@ async fn spawn_private_bus(socket_path: &Path) -> Result<Connection> {
     setup_result
 }
 
-async fn spawn_private_bus_inner(socket_path: &Path) -> Result<Connection> {
+async fn spawn_private_bus_inner(socket_path: &Path) -> Result<(Connection, oneshot::Sender<()>)> {
     if let Some(parent) = socket_path.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("create dir {}", parent.display()))?;
@@ -116,31 +126,41 @@ async fn spawn_private_bus_inner(socket_path: &Path) -> Result<Connection> {
 
     let address = format!("unix:path={}", socket_path.display());
 
-    let mut bus = busd::bus::Bus::for_address(Some(&address))
+    // busd 0.9 keeps the broker and its sockets on one LocalRuntime thread.
+    // Signal readiness only after binding, and stop if startup is cancelled.
+    let (ready, bound) = oneshot::channel();
+    let (broker, stop) = oneshot::channel();
+    let bind_address = address.clone();
+    std::thread::Builder::new()
+        .name("rosec-busd".into())
+        .spawn(move || {
+            let runtime = match zruntime::LocalRuntime::new() {
+                Ok(runtime) => runtime,
+                Err(error) => {
+                    let _ = ready.send(Err(anyhow::Error::from(error)));
+                    return;
+                }
+            };
+            runtime.block_on(async {
+                let mut bus = match busd::bus::Bus::for_address(Some(&bind_address)).await {
+                    Ok(bus) => bus,
+                    Err(error) => {
+                        let _ = ready.send(Err(error));
+                        return;
+                    }
+                };
+                if ready.send(Ok(())).is_ok() {
+                    tokio::select! {
+                        _ = stop => {},
+                        Err(error) = bus.run() => tracing::error!("private bus broker exited: {error}"),
+                    }
+                }
+            });
+        }).context("start private bus thread")?;
+    bound
         .await
+        .context("private bus thread exited during startup")?
         .with_context(|| format!("create busd at {address}"))?;
-
-    tokio::spawn(async move {
-        if let Err(e) = bus.run().await {
-            tracing::error!("private bus broker exited: {e}");
-        }
-    });
-
-    // Poll for the socket to appear rather than an unconditional sleep.
-    // busd binds almost immediately, but we need the spawned task to
-    // actually reach its bind() call.
-    for attempt in 0..20 {
-        if socket_path.exists() {
-            break;
-        }
-        if attempt == 19 {
-            anyhow::bail!(
-                "private bus socket did not appear at {} within 1s",
-                socket_path.display()
-            );
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
 
     let conn = zbus::connection::Builder::address(&*address)
         .build()
@@ -149,7 +169,7 @@ async fn spawn_private_bus_inner(socket_path: &Path) -> Result<Connection> {
 
     tracing::info!(socket = %socket_path.display(), "private bus broker started");
 
-    Ok(conn)
+    Ok((conn, broker))
 }
 
 /// Default private socket path: `$XDG_RUNTIME_DIR/rosec/bus`.
@@ -317,7 +337,7 @@ mod migration_tests {
         tokio::time::timeout(Duration::from_secs(10), async {
             let directory = tempfile::tempdir().unwrap();
             let socket = directory.path().join("bus");
-            let service = spawn_private_bus_inner(&socket).await.unwrap();
+            let (service, broker) = spawn_private_bus_inner(&socket).await.unwrap();
             service.request_name("org.rosec.WireProbe").await.unwrap();
             service.object_server().at("/org/rosec/Probe", WireProbe).await.unwrap();
             let address = format!("unix:path={}", socket.display());
@@ -332,6 +352,9 @@ mod migration_tests {
             let error = proxy.call::<_, _, ()>("Fail", &()).await.unwrap_err();
             assert!(matches!(error, zbus::Error::FDO(error)
                 if matches!(*error, zbus::fdo::Error::Failed(ref text) if text == "locked::example")));
+            drop(broker);
+            client.closed().await;
+            service.closed().await;
         }).await.expect("private bus roundtrip timed out");
     }
 }
