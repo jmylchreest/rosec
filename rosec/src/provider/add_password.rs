@@ -19,8 +19,20 @@ pub async fn run(args: ProviderAddPasswordArgs) -> Result<()> {
     let label = args.label.unwrap_or_else(default_password_label);
     let (proxy, management) = password_management(vault_id).await?;
 
+    if matches!(management, PasswordManagement::RemoveLoginPassword(_)) {
+        bail!(
+            "Enrollment requires a master password. You can still remove the existing login entry for '{vault_id}'."
+        );
+    }
     if let PasswordManagement::LoginPassword { .. } = management {
         if !args.login_password {
+            if !super::has_capability(&proxy, vault_id, rosec_core::Capability::OfflineCache)
+                .await?
+            {
+                bail!(
+                    "If '{vault_id}' uses a master password, rerun with --login-password to enroll your Linux login password. Enrollment is unavailable for key-file-only databases."
+                );
+            }
             bail!(
                 "Provider '{vault_id}' supports login-password enrollment. To let your Linux login password unlock it on this installation, rerun with --login-password."
             );

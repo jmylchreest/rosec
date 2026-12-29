@@ -20,12 +20,12 @@ type HostCallback<T> =
     fn(&mut CurrentPlugin, &[Val], &mut [Val], &mut T) -> Result<(), extism::Error>;
 
 impl GuestHostState {
-    fn new(tls: &TlsMode, files: &[PathBuf]) -> (Self, Receiver<host_watch::WatchEvent>) {
-        let (watch, events) = host_watch::new_watch_state(files);
+    fn new(tls: &TlsMode, file: host_file::FileState) -> (Self, Receiver<host_watch::WatchEvent>) {
+        let (watch, events) = host_watch::new_watch_state(&file.allowed);
         (
             Self {
                 http: host_http::new_http_state(tls),
-                file: host_file::new_file_state(files),
+                file,
                 watch,
             },
             events,
@@ -42,16 +42,16 @@ impl HostBindings {
         tls: &TlsMode,
         files: &[PathBuf],
     ) -> (Self, Receiver<host_watch::WatchEvent>) {
-        let (state, events) = GuestHostState::new(tls, files);
+        let (state, events) = GuestHostState::new(tls, host_file::new_file_state(files));
         (Self(UserData::new(Some(state))), events)
     }
 
     pub(crate) fn reset(
         &self,
         tls: &TlsMode,
-        files: &[PathBuf],
+        files: &host_file::FileState,
     ) -> anyhow::Result<Receiver<host_watch::WatchEvent>> {
-        let (fresh, events) = GuestHostState::new(tls, files);
+        let (fresh, events) = GuestHostState::new(tls, files.clone());
         *self
             .0
             .get()?
@@ -117,7 +117,9 @@ mod tests {
             .unwrap();
 
         for _ in 0..2 {
-            let _events = bindings.reset(&TlsMode::Bundled, &[]).unwrap();
+            let _events = bindings
+                .reset(&TlsMode::Bundled, &host_file::new_file_state(&[]))
+                .unwrap();
             let mut plugin = Plugin::new_from_compiled(&compiled).unwrap();
             plugin.call::<(), ()>("init", ()).unwrap();
         }

@@ -17,9 +17,12 @@
 //! | Function     | Input (offset → string) | Output (offset → bytes) |
 //! |--------------|-------------------------|-------------------------|
 //! | `file_read`  | UTF-8 path              | raw file contents       |
-//! | `file_stat`  | UTF-8 path              | JSON `{mtime_secs,size}`|
+//! | `file_stat`  | UTF-8 path              | JSON file metadata     |
 
-use std::collections::HashSet;
+use std::fs::File;
+use std::hash::{BuildHasher, RandomState};
+use std::io;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use crate::host_state::HostBindings;
@@ -39,12 +42,85 @@ pub(crate) const HOST_USER_MODULE: &str = "extism:host/user";
 /// (e.g. the file doesn't exist yet at host startup) fall through to the
 /// raw path as a best-effort match — `file_read` will still re-canonicalise
 /// at call time.
+#[derive(Clone)]
 pub(crate) struct FileState {
-    allowed: HashSet<PathBuf>,
+    pub(crate) allowed: Vec<PathBuf>,
+    revisions: RandomState,
+    opener: Option<crossbeam_channel::Sender<OpenRequest>>,
+}
+
+struct OpenRequest {
+    index: usize,
+    reply: crossbeam_channel::Sender<io::Result<File>>,
+}
+
+impl FileState {
+    /// Landlock binds the worker to individual inodes. A save can replace
+    /// one, so let a host thread open the exact configured files by index.
+    /// The worker never needs directory-wide read rights.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn prepare_opener(&mut self) -> io::Result<()> {
+        use rustix::fs::{CWD, Mode, OFlags, ResolveFlags, openat2};
+        if self.allowed.is_empty() {
+            return Ok(());
+        }
+        let paths = self.allowed.clone();
+        let (tx, requests) = crossbeam_channel::bounded::<OpenRequest>(1);
+        std::thread::Builder::new()
+            .name("rosec-file-open".into())
+            .spawn(move || {
+                // The allow-list is immutable. Never accept a guest-supplied path,
+                // open flags, or a symlink in any component of a replacement.
+                for request in requests {
+                    let result = paths
+                        .get(request.index)
+                        .ok_or_else(|| io::Error::from(io::ErrorKind::PermissionDenied))
+                        .and_then(|path| {
+                            let fd = openat2(
+                                CWD,
+                                path,
+                                OFlags::RDONLY
+                                    | OFlags::CLOEXEC
+                                    | OFlags::NONBLOCK
+                                    | OFlags::NOCTTY,
+                                Mode::empty(),
+                                ResolveFlags::NO_SYMLINKS,
+                            )?;
+                            Ok(File::from(fd))
+                        });
+                    let _ = request.reply.send(result);
+                }
+            })?;
+        self.opener = Some(tx);
+        Ok(())
+    }
+
+    fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
+        let index = self
+            .allowed
+            .iter()
+            .position(|allowed| allowed == path)
+            .ok_or_else(|| io::Error::from(io::ErrorKind::PermissionDenied))?;
+        if let Some(opener) = &self.opener {
+            let (reply, response) = crossbeam_channel::bounded(1);
+            let closed = || io::Error::from(io::ErrorKind::BrokenPipe);
+            opener
+                .send(OpenRequest { index, reply })
+                .map_err(|_| closed())?;
+            match response.recv().map_err(|_| closed())? {
+                // Older kernels have neither openat2 nor Landlock.
+                Err(error) if error.raw_os_error() == Some(libc::ENOSYS) => {}
+                result => {
+                    return crate::bounded_file::read_open_file(result?, MAX_PROVIDER_FILE_BYTES);
+                }
+            }
+        }
+        crate::bounded_file::read(path, MAX_PROVIDER_FILE_BYTES)
+    }
 }
 
 pub(crate) fn new_file_state(allowed_files: &[PathBuf]) -> FileState {
-    let allowed: HashSet<PathBuf> = allowed_files
+    let allowed = allowed_files
         .iter()
         .map(|p| {
             let expanded = expand_tilde(p);
@@ -52,7 +128,11 @@ pub(crate) fn new_file_state(allowed_files: &[PathBuf]) -> FileState {
         })
         .collect();
 
-    FileState { allowed }
+    FileState {
+        allowed,
+        revisions: RandomState::new(),
+        opener: None,
+    }
 }
 
 pub(crate) fn bind_file_host_functions(bindings: &HostBindings) -> Vec<Function> {
@@ -124,7 +204,8 @@ fn file_read_impl(
 
     let canon = check_allowed(state, Path::new(&raw_path))?;
 
-    let bytes = crate::bounded_file::read(&canon, MAX_PROVIDER_FILE_BYTES)
+    let bytes = state
+        .read(&canon)
         .map_err(|e| extism::Error::msg(format!("file_read: '{}': {e}", canon.display())))?;
 
     let out = write_output_bytes(data, &bytes)?;
@@ -132,14 +213,34 @@ fn file_read_impl(
     Ok(())
 }
 
-#[derive(Serialize)]
+#[derive(Debug, PartialEq, Eq, Serialize)]
 struct StatResponse {
     /// Modification time, seconds since UNIX epoch.  0 if unavailable.
     mtime_secs: u64,
     size: u64,
+    revision: u64,
 }
 
-/// `file_stat(path: string) -> json` — returns `{mtime_secs, size}`.
+impl FileState {
+    fn stat(&self, meta: &std::fs::Metadata) -> StatResponse {
+        // Detect same-second edits and atomic replacements even when mtime
+        // is preserved. Keep device, inode and ctime private to the host.
+        let revision = self.revisions.hash_one((
+            meta.dev(),
+            meta.ino(),
+            meta.mtime_nsec(),
+            meta.ctime(),
+            meta.ctime_nsec(),
+        ));
+        StatResponse {
+            mtime_secs: meta.mtime().try_into().unwrap_or_default(),
+            size: meta.len(),
+            revision,
+        }
+    }
+}
+
+/// `file_stat(path: string) -> json` — metadata for the requested file.
 fn file_stat_impl(
     data: &mut CurrentPlugin,
     input: &[Val],
@@ -154,21 +255,72 @@ fn file_stat_impl(
     let meta = std::fs::metadata(&canon)
         .map_err(|e| extism::Error::msg(format!("file_stat: '{}': {e}", canon.display())))?;
 
-    let mtime_secs = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-
-    let response = StatResponse {
-        mtime_secs,
-        size: meta.len(),
-    };
+    let response = state.stat(&meta);
     let json = serde_json::to_vec(&response)
         .map_err(|e| extism::Error::msg(format!("file_stat: serialize: {e}")))?;
 
     let out = write_output_bytes(data, &json)?;
     output[0] = Val::I64(out as i64);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn opener_accepts_replacements_but_rejects_siblings_and_redirects() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().canonicalize().unwrap();
+        let path = parent.join("allowed");
+        let other = parent.join("unrelated");
+        std::fs::write(&path, "first").unwrap();
+        std::fs::write(&other, "other").unwrap();
+        let mut files = new_file_state(std::slice::from_ref(&path));
+        files.prepare_opener().unwrap();
+        assert_eq!(files.read(&path).unwrap(), b"first");
+        assert!(files.read(&other).is_err());
+        let next = parent.join("save");
+        std::fs::write(&next, "second").unwrap();
+        std::fs::rename(&next, &path).unwrap();
+        assert_eq!(files.read(&path).unwrap(), b"second");
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&other, &path).unwrap();
+        assert!(check_allowed(&files, &path).is_err());
+        assert!(files.read(&path).is_err());
+    }
+
+    #[test]
+    fn stat_distinguishes_same_second_edits_and_timestamp_preserving_replacements() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("database");
+        let original = std::fs::File::create(&path).unwrap();
+        let stamp = UNIX_EPOCH + Duration::from_secs(100);
+        original.set_modified(stamp).unwrap();
+        let state = new_file_state(std::slice::from_ref(&path));
+        let stat = || state.stat(&std::fs::metadata(&path).unwrap());
+        let first = stat();
+        assert_eq!(first, stat());
+        original
+            .set_modified(stamp + Duration::from_millis(500))
+            .unwrap();
+        let edited = stat();
+        assert_eq!(first.mtime_secs, edited.mtime_secs);
+        assert_ne!(first.revision, edited.revision);
+        let replacement = dir.path().join("new");
+        std::fs::File::create(&replacement)
+            .unwrap()
+            .set_modified(stamp)
+            .unwrap();
+        std::fs::rename(replacement, path.as_path()).unwrap();
+        let replaced = stat();
+        assert_eq!(first.size, replaced.size);
+        assert_eq!(first.mtime_secs, replaced.mtime_secs);
+        assert_ne!(first.revision, replaced.revision);
+        let json = serde_json::to_value(replaced).unwrap();
+        assert_eq!(json.as_object().unwrap().len(), 3);
+        assert!(json.get("revision").is_some());
+    }
 }

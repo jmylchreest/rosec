@@ -1,11 +1,27 @@
-//! Verify the D-Bus recipient before delivering a password or enrollment terminal.
+//! Connect to rosecd and verify the D-Bus recipient before delivering credentials.
 
 pub mod system_identity;
 
 use anyhow::{Context as _, Result};
 use std::os::unix::fs::MetadataExt as _;
+use std::path::PathBuf;
 
 const DEFAULT_DAEMON_PATHS: &str = "/usr/bin/rosecd,@ORIGIN@/rosecd,@ORIGIN@/../../bin/rosecd";
+
+/// Keep filesystem paths literal. Parsing an address string would decode percent escapes.
+pub fn private_bus_address(socket: PathBuf) -> zbus::Address {
+    use zbus::address::Transport;
+    use zbus::address::transport::{Unix, UnixSocket};
+
+    zbus::Address::new(Transport::Unix(Unix::new(UnixSocket::File(socket))))
+}
+
+/// Find the private bus used when the session bus is unavailable.
+pub fn default_private_bus_address() -> Option<zbus::Address> {
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR").filter(|dir| !dir.is_empty())?;
+    let socket = PathBuf::from(runtime).join("rosec/bus");
+    socket.exists().then(|| private_bus_address(socket))
+}
 
 fn daemon_executables(
     configured: Option<&str>,

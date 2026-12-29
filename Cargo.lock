@@ -4467,6 +4467,7 @@ dependencies = [
  "pbkdf2",
  "rand",
  "rosec-core",
+ "rustix 1.1.7",
  "semver",
  "serde",
  "serde_json",

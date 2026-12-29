@@ -58,6 +58,14 @@ fn main() {
     }
     if with_key_file {
         db.save(
+            &mut File::create(directory.join("rotated.kdbx")).unwrap(),
+            DatabaseKey::new()
+                .with_password("rotated-password")
+                .with_keyfile(&mut key_file.as_slice())
+                .unwrap(),
+        )
+        .unwrap();
+        db.save(
             &mut File::create(directory.join("keyfile-only.kdbx")).unwrap(),
             DatabaseKey::new()
                 .with_keyfile(&mut key_file.as_slice())

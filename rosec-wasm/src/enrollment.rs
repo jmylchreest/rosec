@@ -1,9 +1,10 @@
 //! Persistent ownership of local enrollments and recovery of provider detach.
 use std::borrow::Cow;
-use std::fs::{self, File};
+use std::fs::{self, File, TryLockError};
 use std::io::{ErrorKind, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use rosec_core::ProviderError;
@@ -73,6 +74,7 @@ pub(crate) struct Enrollment {
     logout: LogoutReceipt,
     pub(crate) storage_id: String,
     pub(crate) cache_id: String,
+    live_credential: bool,
     /// Proton can confirm lost vault access independently of a rejected PAT.
     fence_primary_snapshot: bool,
     /// Set when this instance attaches before the revoked files can be removed.
@@ -178,7 +180,7 @@ impl LogoutReceipt {
         }
     }
 
-    fn attach(dir: &Path, record_name: &str, owner: &Owner) -> Result<Self> {
+    fn attach(dir: &Path, record_name: &str, owner: &mut Owner) -> Result<Self> {
         let path = Self::path(dir, record_name)?;
         let _guard = lock(path.parent().context("missing account directory")?)?;
         let current = read_record::<LogoutRecord>(&path)?;
@@ -192,6 +194,13 @@ impl LogoutReceipt {
             Some(_) => rand::random(),
             None => owner.logout_id.unwrap_or(owner.nonce),
         };
+        // A live receipt without its owner indicates lost storage. Commit the
+        // chosen identity first so an interrupted initial attach can retry.
+        let owner_path = dir.join(format!("{record_name}.owner"));
+        if owner.logout_id != Some(id) {
+            owner.logout_id = Some(id);
+            write_record(&owner_path, owner)?;
+        }
         if !current.is_some_and(|r| {
             r.binding == Some(owner.binding)
                 && r.id == id
@@ -209,12 +218,7 @@ impl LogoutReceipt {
                 },
             )?;
         }
-        Ok(Self::new(
-            path,
-            dir.join(format!("{record_name}.owner")),
-            owner.binding,
-            id,
-        ))
+        Ok(Self::new(path, owner_path, owner.binding, id))
     }
 
     fn retire(dir: &Path, record_name: &str, binding: Option<[u8; 32]>) -> Result<()> {
@@ -411,11 +415,13 @@ fn lock(dir: &Path) -> Result<File> {
     Ok(file)
 }
 
+fn enrollment_lock_error(error: TryLockError) -> ProviderError {
+    ProviderError::Unavailable(format!("Provider enrollment is being updated: {error}"))
+}
+
 fn read_lock(dir: &Path) -> Result<File, ProviderError> {
     let lock = File::open(dir.join(".lock")).map_err(anyhow::Error::from)?;
-    lock.try_lock_shared().map_err(|error| {
-        ProviderError::Unavailable(format!("Provider enrollment is being updated: {error}"))
-    })?;
+    lock.try_lock_shared().map_err(enrollment_lock_error)?;
     Ok(lock)
 }
 
@@ -660,6 +666,7 @@ impl Enrollment {
             login_slot::delete(&self.storage_id)?;
         }
         if owner.active_epoch != Some(epoch) {
+            owner.password_recovery |= owner.active_tag.is_some();
             owner.active_tag = None;
             owner.hardware.clear();
         }
@@ -824,6 +831,8 @@ impl Enrollment {
         {
             owner.hardware.clear();
         }
+        // A failed replacement must not look like a deliberate removal to PAM.
+        owner.password_recovery |= owner.active_tag.is_some();
         owner.active_tag = None;
         owner.active_epoch = (!owner.hardware.is_empty()).then_some(epoch);
         owner.advance_revision()?;
@@ -952,10 +961,14 @@ impl Enrollment {
         &self,
     ) -> Result<rosec_core::LoginPasswordRecovery, ProviderError> {
         use rosec_core::LoginPasswordRecovery;
+        // A replacement temporarily clears the tag while holding the write lock.
+        let _guard = read_lock(&self.directory)?;
         let owner = self.current_owner()?;
         Ok(if owner.offline_cache_disabled {
             LoginPasswordRecovery::None
-        } else if owner.password_recovery {
+        } else if owner.active_tag.is_some() || owner.password_recovery {
+            // An absent or mismatched wrapper cannot authorize local access,
+            // but its loss must not switch PAM to the primary password.
             LoginPasswordRecovery::Enrolled("pam".into())
         } else if owner.snapshot_suspended || login_slot::has_suspension_marker(&self.storage_id)? {
             LoginPasswordRecovery::UnknownSuspended
@@ -1017,14 +1030,31 @@ impl Enrollment {
                 if previous.is_some() {
                     forget(&directory, &record)?;
                 } else {
-                    preserve_orphan_revocation(
-                        &directory,
-                        &record,
-                        id,
-                        (!live_credential && !expected.offline_cache_enabled()).then_some(binding),
-                    )?;
+                    let receipt = cache_policy::live_receipt(&directory, &record)?;
+                    // A missing owner can return when its storage is restored.
+                    // Only a revoked snapshot may need a replacement to finish cleanup.
+                    if receipt.as_ref().is_some_and(|r| r.binding == Some(binding)) {
+                        ensure!(
+                            !live_credential
+                                && (Revocations::load(&directory)?.contains(&binding)
+                                    || path.with_extension("revoke").try_exists()?),
+                            "enrollment owner is missing; restore the enrollment directory"
+                        );
+                    }
+                    if !live_credential
+                        || receipt.is_some()
+                        || path.with_extension("revoke").try_exists()?
+                    {
+                        preserve_orphan_revocation(
+                            &directory,
+                            &record,
+                            id,
+                            (!live_credential && !expected.offline_cache_enabled())
+                                .then_some(binding),
+                        )?;
+                    }
                 }
-                let mut owner = Owner {
+                Owner {
                     registration: None,
                     binding,
                     configured,
@@ -1040,22 +1070,10 @@ impl Enrollment {
                     snapshot_suspended: false,
                     refresh_rejected: false,
                     logout_id: None,
-                };
-                if crate::login_slot_policy::registration_field(&expected.kind).is_some()
-                    && !LogoutReceipt::path(&directory, &record)?.try_exists()?
-                {
-                    // Persist the first owner's migration right before creating its logout receipt.
-                    owner.logout_id = Some(owner.nonce);
-                    write_record(&path, &owner)?;
                 }
-                owner
             }
         };
-        let logout = LogoutReceipt::attach(&directory, &record, &owner)?;
-        if owner.logout_id != Some(logout.id) {
-            owner.logout_id = Some(logout.id);
-            write_record(&path, &owner)?;
-        }
+        let logout = LogoutReceipt::attach(&directory, &record, &mut owner)?;
         if !live_credential
             && let CacheCleanup::Deferred(error) =
                 apply_cache_policy(&path, &mut owner, id, expected.offline_cache_enabled())?
@@ -1067,6 +1085,7 @@ impl Enrollment {
             record_name: record.into_owned(),
             logout,
             storage_id: owner.storage_id(),
+            live_credential,
             fence_primary_snapshot: expected.kind == "protonpass",
             cache_id: format!("scoped:{}", hex(&binding)),
             cache_cleanup_pending: expected.offline_cache_enabled() && owner.offline_cache_disabled,
@@ -1080,13 +1099,25 @@ impl Enrollment {
         Ok(lock)
     }
 
+    /// A live database can still verify its own factors when the enrollment
+    /// tree is offline. Never use the receipt to override a missing, replaced
+    /// or revoked owner in a mounted tree, or to authorize a slot operation.
+    pub(crate) fn live_fallback(&self) -> Option<&LogoutReceipt> {
+        (!self.directory.is_dir()).then_some(&self.logout)
+    }
+
     fn current_owner(&self) -> Result<Owner, ProviderError> {
         let path = self.directory.join(format!("{}.owner", self.record_name));
         let owner = read_record::<Owner>(&path)?
             .filter(|owner| owner.storage_id() == self.storage_id)
             .ok_or(ProviderError::Locked)?;
+        if self.detach_pending()? {
+            return Err(ProviderError::Locked);
+        }
+        if self.live_credential {
+            return Ok(owner);
+        }
         if startup_policy::blocks(&self.directory, &self.record_name, &owner.binding)?
-            || self.detach_pending()?
             || (!owner.offline_cache_disabled
                 && (Revocations::load(&self.directory)?.contains(&owner.binding)
                     || path
@@ -1132,6 +1163,25 @@ impl Enrollment {
     /// Only one daemon may own the pending session check for this provider.
     pub(crate) fn sync_guard(&self) -> Result<File, ProviderError> {
         let _current = self.current_guard()?;
+        Self::scope_sync_guard(&self.binding)
+    }
+
+    /// A parallel refresh may be publishing a different account's snapshot.
+    /// Wait briefly for the shared configuration, but never queue another
+    /// session check for the same account.
+    pub(crate) async fn refresh_guard(&self) -> Result<File, ProviderError> {
+        let lock = File::open(self.directory.join(".lock")).map_err(anyhow::Error::from)?;
+        let started = tokio::time::Instant::now();
+        loop {
+            match lock.try_lock_shared() {
+                Ok(()) => break,
+                Err(TryLockError::WouldBlock) if started.elapsed() < Duration::from_secs(1) => {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(error) => return Err(enrollment_lock_error(error)),
+            }
+        }
+        self.current_owner()?;
         Self::scope_sync_guard(&self.binding)
     }
 
@@ -1453,6 +1503,8 @@ pub(crate) mod tests {
     }
     const ENTRY: &str =
         "[[provider]]\nid='work'\nkind='bitwarden-pm'\noptions.device_id='fixture'\n";
+    const LIVE_ENTRY: &str =
+        "[[provider]]\nid='work'\nkind='keepassxc-file'\noptions.path='/fixture.kdbx'\n";
 
     fn attach(path: &Path) -> Enrollment {
         let config = rosec_core::config_load::load(path).unwrap().config;
@@ -1464,6 +1516,68 @@ pub(crate) mod tests {
         let mut config = rosec_core::config_load::load(path).unwrap().config;
         reconcile(path, &mut config).unwrap();
     }
+
+    #[test]
+    fn refresh_waits_for_another_providers_snapshot_and_rechecks_ownership() {
+        use futures_util::FutureExt;
+
+        cache::tests::with_tmp_home(|| {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("config.toml");
+            fs::write(
+                &path,
+                format!("{ENTRY}[[provider]]\nid='other'\nkind='bitwarden-pm'\noptions.device_id='second'\n"),
+            )
+            .unwrap();
+            let first = attach(&path);
+            let config = rosec_core::config_load::load(&path).unwrap().config;
+            let entry = &config.provider[1];
+            let binding = crate::login_slot_policy::configured_binding(entry).unwrap();
+            let other = Enrollment::attach(&path, &entry.id, binding, entry).unwrap();
+            let _first_sync = first.sync_guard().unwrap();
+            let mut revision = first.revision().unwrap();
+            let key = [1; 32];
+            first
+                .publish_snapshot(key, SnapshotRevision::Authenticated(&mut revision), || {
+                    Ok(())
+                })
+                .unwrap();
+
+            tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let mut waiting = std::pin::pin!(other.refresh_guard());
+                    first
+                        .publish_snapshot(key, SnapshotRevision::Sync(revision), || {
+                            // Poll during the write, without racing a timer or another thread.
+                            assert!(waiting.as_mut().now_or_never().is_none());
+                            Ok(())
+                        })
+                        .unwrap();
+                    let guard = waiting.await.unwrap();
+                    // The same account must still fail immediately. The config lock
+                    // must be free for the exclusive session check.
+                    assert!(matches!(
+                        other.refresh_guard().now_or_never(),
+                        Some(Err(ProviderError::Unavailable(_)))
+                    ));
+                    let writer = File::open(other.directory.join(".lock")).unwrap();
+                    writer.try_lock().unwrap();
+                    drop(writer);
+                    drop(guard);
+
+                    let mut retired = std::pin::pin!(other.refresh_guard());
+                    let writer = lock(&first.directory).unwrap();
+                    assert!(retired.as_mut().now_or_never().is_none());
+                    drop(writer);
+                    detach(&path, &entry.id).unwrap();
+                    assert!(matches!(retired.await, Err(ProviderError::Locked)));
+                });
+        });
+    }
+
     #[test]
     fn provider_ids_survive_attach_reconcile_and_detach_without_aliasing() {
         cache::tests::with_tmp_home(|| {
@@ -1528,6 +1642,78 @@ pub(crate) mod tests {
                     .provider
                     .is_empty()
             );
+        });
+    }
+
+    #[test]
+    fn first_attach_cannot_publish_a_receipt_before_its_owner() {
+        cache::tests::with_tmp_home(|| {
+            let tmp = tempfile::tempdir().unwrap();
+            let config = tmp.path().join("config.toml");
+            fs::write(&config, LIVE_ENTRY).unwrap();
+            let initial = attach(&config);
+            let mut owner = initial.current_owner().unwrap();
+            let path = &initial.logout.owner_path;
+            fs::remove_file(&initial.logout.path).unwrap();
+            fs::remove_file(path).unwrap();
+            owner.logout_id = None;
+
+            // Fail the first atomic owner write after the receipt ID is selected.
+            fs::create_dir(path).unwrap();
+            assert!(LogoutReceipt::attach(&initial.directory, "work", &mut owner).is_err());
+            assert!(!initial.logout.path.exists());
+            fs::remove_dir(path).unwrap();
+            attach(&config).authorization().unwrap();
+        });
+    }
+
+    #[test]
+    fn missing_live_owner_preserves_receipt_until_owner_returns() {
+        cache::tests::with_tmp_home(|| {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("config.toml");
+            fs::write(&path, LIVE_ENTRY).unwrap();
+            let owner = attach(&path);
+            let (revision, epoch) = owner.authorization().unwrap();
+            owner
+                .activate(revision, epoch, [1; 32], [2; 32], || Ok(()))
+                .unwrap();
+            let saved = owner.logout.owner_path.with_extension("saved");
+            fs::rename(&owner.logout.owner_path, &saved).unwrap();
+            let config = rosec_core::config_load::load(&path).unwrap().config;
+            let entry = &config.provider[0];
+            let binding = crate::login_slot_policy::configured_binding(entry).unwrap();
+            assert!(matches!(
+                EnrollmentState::open(&path, entry, binding),
+                Ok(EnrollmentState::OnlineOnly(_))
+            ));
+            assert!(!owner.logout.owner_path.exists());
+            fs::rename(saved, &owner.logout.owner_path).unwrap();
+            assert_eq!(attach(&path).require_active([2; 32]).unwrap(), epoch);
+        });
+    }
+
+    #[test]
+    fn live_owner_checks_ignore_remote_cache_journals_but_respect_detach() {
+        cache::tests::with_tmp_home(|| {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("config.toml");
+            fs::write(&path, LIVE_ENTRY).unwrap();
+            let owner = attach(&path);
+            let pending = cache::data_directory()
+                .unwrap()
+                .join("pending-cache-policy");
+            fs::write(&pending, b"unavailable").unwrap();
+            owner.authorization().unwrap();
+            fs::remove_file(pending).unwrap();
+            fs::write(
+                owner.directory.join(".cache-revocations.json"),
+                b"unavailable",
+            )
+            .unwrap();
+            owner.authorization().unwrap();
+            write_record(&owner.directory.join("work.detach"), &Removal::Forgotten).unwrap();
+            assert!(matches!(owner.current_guard(), Err(ProviderError::Locked)));
         });
     }
 
@@ -1914,6 +2100,78 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn active_login_recovery_survives_a_missing_or_mismatched_wrapper() {
+        use rosec_core::LoginPasswordRecovery;
+
+        cache::tests::with_tmp_home(|| {
+            let tmp = tempfile::tempdir().unwrap();
+            let config = tmp.path().join("config.toml");
+            fs::write(&config, ENTRY).unwrap();
+            let owner = attach(&config);
+            let key = cache::derive_cache_key(&[2; 32], "primary", &owner.cache_id).unwrap();
+            let wrap = |id: &str| {
+                login_slot::LoginSlot::wrap(
+                    &owner.binding,
+                    &[1; 32],
+                    b"linux",
+                    login_slot::copy_key(&key),
+                    id.into(),
+                    "pam".into(),
+                )
+                .unwrap()
+            };
+            let (mut revision, epoch) = owner.authorization().unwrap();
+            owner
+                .publish_snapshot(
+                    login_slot::key_id(&key),
+                    SnapshotRevision::Authenticated(&mut revision),
+                    || Ok(()),
+                )
+                .unwrap();
+            owner.save_slot(revision, epoch, wrap("original")).unwrap();
+            let path = cache::store_file_path(&owner.storage_id, cache::StoreKind::Vault)
+                .unwrap()
+                .with_extension("login-slots");
+            let original = fs::read(&path).unwrap();
+            let check_recovery = || {
+                assert!(owner.login_slot(&owner.binding).unwrap().is_none());
+                assert_eq!(
+                    owner.recovery_without_wrapper().unwrap(),
+                    LoginPasswordRecovery::Enrolled("pam".into())
+                );
+            };
+            fs::remove_file(&path).unwrap();
+            check_recovery();
+            {
+                let _writing = lock(&owner.directory).unwrap();
+                assert!(matches!(
+                    owner.recovery_without_wrapper(),
+                    Err(ProviderError::Unavailable(_))
+                ));
+            }
+            for field in ["/binding/0", "/slots/0/tag/0", "/slots/0/key_id/0"] {
+                let mut record: serde_json::Value = serde_json::from_slice(&original).unwrap();
+                let byte = record.pointer_mut(field).unwrap();
+                *byte = (byte.as_u64().unwrap() ^ 1).into();
+                fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+                check_recovery();
+            }
+
+            let (fresh, epoch) = owner.authorization().unwrap();
+            owner.save_slot(fresh, epoch, wrap("replacement")).unwrap();
+            let slot = owner.login_slot(&owner.binding).unwrap().unwrap();
+            assert_eq!(slot.id, "replacement");
+            owner.require_active(slot.tag).unwrap();
+            let (fresh, epoch) = owner.authorization().unwrap();
+            owner.remove_slot(fresh, Some(epoch)).unwrap();
+            assert_eq!(
+                owner.recovery_without_wrapper().unwrap(),
+                LoginPasswordRecovery::None
+            );
+        });
+    }
+
+    #[test]
     fn password_recovery_hint_survives_wrapper_cleanup_but_cannot_authorize_unlock() {
         cache::tests::with_tmp_home(|| {
             let tmp = tempfile::tempdir().unwrap();
@@ -1964,9 +2222,10 @@ pub(crate) mod tests {
             owner
                 .activate(fresh, new_epoch, [0; 32], tag, || Ok(()))
                 .unwrap();
+            // This simulated activation publishes only the owner tag.
             assert_eq!(
                 owner.recovery_without_wrapper().unwrap(),
-                rosec_core::LoginPasswordRecovery::None
+                rosec_core::LoginPasswordRecovery::Enrolled("pam".into())
             );
             owner.require_active(tag).unwrap();
             let (fresh, new_epoch) = owner.authorization().unwrap();
@@ -2388,6 +2647,10 @@ pub(crate) mod tests {
             );
             assert!(account.require_active([1; 32]).is_err());
             assert!(account.require_active([2; 32]).is_err());
+            assert_eq!(
+                account.recovery_without_wrapper().unwrap(),
+                rosec_core::LoginPasswordRecovery::Enrolled("pam".into())
+            );
         });
     }
     #[test]

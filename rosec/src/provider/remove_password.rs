@@ -25,6 +25,7 @@ pub async fn run(args: &ProviderRemovePasswordArgs) -> Result<()> {
             let entries = proxy.call("ListPasswords", &(vault_id,)).await?;
             (proxy, entries, false)
         }
+        Ok((proxy, PasswordManagement::RemoveLoginPassword(entries))) => (proxy, entries, true),
         Ok((proxy, PasswordManagement::LoginPassword { mut entries, .. })) => {
             entries.extend(super::cache_hardware_labels(&proxy, vault_id).await?);
             (proxy, entries, true)

@@ -19,8 +19,8 @@
 //!
 //! Registration is gated by the same canonicalised allow-list used by
 //! `host_file` — guests cannot watch paths they couldn't already read.
-//! Each registration adds the path to a `notify::RecommendedWatcher`; the
-//! resulting events are forwarded over an mpsc channel to a dispatcher task
+//! Watch the containing directory so atomic saves do not drop the watch.
+//! Only events matching a registered path are forwarded to a dispatcher task
 //! the host owns (see `WasmProvider::new`), which then calls the guest's
 //! `on_path_changed` export with `{ path, kind }` JSON.
 //!
@@ -29,6 +29,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use crate::host_state::HostBindings;
 use crossbeam_channel as mpsc;
@@ -55,7 +56,9 @@ pub(crate) struct WatchState {
     /// Canonicalised paths the guest is allowed to watch (the host file allow-list).
     allowed: HashSet<PathBuf>,
     /// Paths the guest has actually subscribed to.
-    watched: HashSet<PathBuf>,
+    watched: Arc<Mutex<HashSet<PathBuf>>>,
+    /// Directories successfully registered for atomic saves.
+    parents: HashSet<PathBuf>,
     /// The recommendation: one watcher per provider.  `None` if no
     /// `register_watch` call has happened yet (so we don't pay the cost
     /// of spawning the inotify thread for providers that don't use it).
@@ -68,20 +71,16 @@ pub(crate) struct WatchState {
 pub(crate) fn new_watch_state(
     allowed_files: &[PathBuf],
 ) -> (WatchState, mpsc::Receiver<WatchEvent>) {
-    let allowed: HashSet<PathBuf> = allowed_files
-        .iter()
-        .map(|p| {
-            let expanded = expand_tilde(p);
-            std::fs::canonicalize(&expanded).unwrap_or(expanded)
-        })
-        .collect();
+    // FileState canonicalized the file list before guest startup.
+    let allowed = allowed_files.iter().cloned().collect();
 
     let (tx, rx) = mpsc::unbounded();
 
     (
         WatchState {
             allowed,
-            watched: HashSet::new(),
+            watched: Arc::default(),
+            parents: HashSet::new(),
             watcher: None,
             tx,
         },
@@ -125,19 +124,32 @@ fn register_watch_impl(
             "register_watch: cannot canonicalise '{raw_path}': {e}"
         ))
     })?;
-
     if !state.allowed.contains(&canon) {
         return Err(extism::Error::msg(format!(
             "register_watch: '{raw_path}' is not in the host_file allow-list"
         )));
     }
-    if state.watched.contains(&canon) {
+    register(state, canon)
+}
+
+fn register(state: &mut WatchState, canon: PathBuf) -> Result<(), extism::Error> {
+    let parent = canon
+        .parent()
+        .ok_or_else(|| extism::Error::msg("register_watch: expected file"))?;
+    // The callback uses this lock too. Release it before calling notify.
+    if state
+        .watched
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&canon)
+    {
         return Ok(());
     }
 
     // Lazily spawn the watcher on first use.
     if state.watcher.is_none() {
         let tx = state.tx.clone();
+        let watched = Arc::clone(&state.watched);
         let watcher_result = RecommendedWatcher::new(
             move |res: notify::Result<Event>| {
                 let evt = match res {
@@ -155,7 +167,13 @@ fn register_watch_impl(
                     EventKind::Other => "other",
                     EventKind::Any => "other",
                 };
+                let watched = watched.lock().unwrap_or_else(|e| e.into_inner());
                 for path in evt.paths {
+                    // Rename events can include both paths. Never forward a
+                    // sibling name, even if that file was also allow-listed.
+                    if !watched.contains(&path) {
+                        continue;
+                    }
                     let payload = WatchEvent {
                         path: path.to_string_lossy().into_owned(),
                         kind: kind_str.to_string(),
@@ -179,15 +197,24 @@ fn register_watch_impl(
     }
 
     let watcher = state.watcher.as_mut().expect("just assigned above");
-    if let Err(e) = watcher.watch(&canon, RecursiveMode::NonRecursive) {
-        warn!(path = %canon.display(), error = %e, "host_watch: failed to watch path");
-        return Err(extism::Error::msg(format!(
-            "register_watch: watch '{}' failed: {e}",
-            canon.display()
-        )));
+    if !state.parents.contains(parent) {
+        if watcher.watch(parent, RecursiveMode::NonRecursive).is_ok() {
+            state.parents.insert(parent.to_owned());
+        } else if let Err(e) = watcher.watch(&canon, RecursiveMode::NonRecursive) {
+            // A file may be readable even if its directory is not.
+            warn!(path = %canon.display(), error = %e, "host_watch: failed to watch path");
+            return Err(extism::Error::msg(format!(
+                "register_watch: watch '{}' failed: {e}",
+                canon.display()
+            )));
+        }
     }
-    state.watched.insert(canon.clone());
     debug!(path = %canon.display(), "host_watch: registered");
+    state
+        .watched
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(canon);
     Ok(())
 }
 
@@ -195,6 +222,35 @@ fn register_watch_impl(
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn atomic_save_keeps_watching_only_the_registered_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().canonicalize().unwrap();
+        let database = parent.join("database");
+        let sibling = parent.join("other");
+        std::fs::write(&database, "original").unwrap();
+        std::fs::write(&sibling, "sibling").unwrap();
+        let (mut state, events) = new_watch_state(&[database.clone(), sibling.clone()]);
+        register(&mut state, database.clone()).unwrap();
+        register(&mut state, database.clone()).unwrap();
+        let changed = || {
+            let event = events.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert_eq!(Path::new(&event.path), database);
+            while let Ok(event) = events.recv_timeout(Duration::from_millis(100)) {
+                assert_eq!(Path::new(&event.path), database);
+            }
+        };
+        let temporary = parent.join("save");
+        std::fs::write(&sibling, "ignored").unwrap();
+        std::fs::write(&temporary, "replacement").unwrap();
+        std::fs::rename(temporary, &database).unwrap();
+        changed();
+        std::fs::write(&database, "another edit").unwrap();
+        changed();
+        std::fs::read(&database).unwrap();
+        assert!(events.recv_timeout(Duration::from_millis(100)).is_err());
+    }
 
     #[test]
     fn replacing_watch_state_disconnects_old_watcher_and_queue() {
@@ -211,7 +267,7 @@ mod tests {
         )
         .unwrap();
         watcher.watch(&path, RecursiveMode::NonRecursive).unwrap();
-        previous.watched.insert(path.clone());
+        previous.watched.lock().unwrap().insert(path.clone());
         previous.watcher = Some(watcher);
         previous
             .tx
@@ -223,7 +279,7 @@ mod tests {
         let (fresh, new_events) = new_watch_state(&allowed);
         let old = std::mem::replace(&mut previous, fresh);
         drop(old);
-        assert!(previous.watched.is_empty());
+        assert!(previous.watched.lock().unwrap().is_empty());
         assert!(new_events.is_empty());
         assert_eq!(old_events.try_recv().unwrap().kind, "modify");
         assert!(matches!(
