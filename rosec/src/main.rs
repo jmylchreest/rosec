@@ -5,6 +5,7 @@ use std::io::{self, BufRead};
 use std::path::PathBuf;
 
 use anyhow::{Context as _, Result, bail};
+use futures_util::{Stream, StreamExt, future, stream};
 use zbus::Connection;
 use zbus::OwnedObjectPath;
 use zeroize::Zeroizing;
@@ -19,6 +20,8 @@ mod get;
 mod hardware;
 mod inspect;
 mod item;
+#[cfg(test)]
+mod item_metadata_tests;
 mod lock;
 #[cfg(test)]
 #[path = "../../tests/support/private_bus.rs"]
@@ -258,8 +261,6 @@ pub(crate) async fn try_lazy_unlock(conn: &Connection, err: &zbus::Error) -> Res
 ///
 /// Credentials never cross D-Bus — the daemon handles everything internally.
 pub(crate) async fn trigger_unlock(conn: &Connection) -> Result<()> {
-    use futures_util::StreamExt as _;
-
     let service_proxy = zbus::Proxy::new(
         conn,
         "org.freedesktop.secrets",
@@ -916,49 +917,93 @@ pub(crate) async fn search_with_glob_fallback(
     // Fallback for non-rosecd providers: fetch all items then filter client-side.
     let (unlocked, locked) = search_exact(conn, &HashMap::new(), no_unlock).await?;
 
+    let filters: Vec<_> = attrs
+        .iter()
+        .map(|(key, pattern)| (key.as_str(), wildmatch::WildMatch::new(pattern)))
+        .collect();
     let mut filtered_unlocked = Vec::new();
     let mut filtered_locked = Vec::new();
-
-    for path in &unlocked {
-        if let Ok(summary) = fetch_item_data(conn, path, false).await
-            && glob_matches(&summary, attrs)
-        {
-            filtered_unlocked.push(path.clone());
+    let mut summaries = item_summaries(conn, unlocked, locked, MetadataFailure::Skip);
+    while let Some(item) = summaries.next().await {
+        if glob_matches(&item, &filters) {
+            if item.locked {
+                filtered_locked.push(item.path);
+            } else {
+                filtered_unlocked.push(item.path);
+            }
         }
     }
-    for path in &locked {
-        if let Ok(summary) = fetch_item_data(conn, path, true).await
-            && glob_matches(&summary, attrs)
-        {
-            filtered_locked.push(path.clone());
-        }
-    }
-
     Ok((filtered_unlocked, filtered_locked))
 }
 
-/// Returns true if all glob/exact filters in `attrs` match the item summary.
-/// The special key `"name"` matches the item label.
-fn glob_matches(item: &ItemSummary, attrs: &HashMap<String, String>) -> bool {
-    attrs.iter().all(|(key, pattern)| {
-        let value = if key == "name" {
+/// The special key "name" matches the item label.
+fn glob_matches(item: &ItemSummary, filters: &[(&str, wildmatch::WildMatch)]) -> bool {
+    filters.iter().all(|(key, pattern)| {
+        let value = if *key == "name" {
             item.label.as_str()
         } else {
-            item.attrs
-                .get(key.as_str())
-                .map(String::as_str)
-                .unwrap_or("")
+            item.attrs.get(*key).map(String::as_str).unwrap_or("")
         };
-        wildmatch::WildMatch::new(pattern).matches(value)
+        pattern.matches(value)
     })
 }
 
-/// Fetch Label and Attributes for an item into a structured summary.
-pub(crate) async fn fetch_item_data(
-    conn: &zbus::Connection,
+const MAX_METADATA_READS: usize = 8;
+
+#[derive(Clone, Copy)]
+enum MetadataFailure {
+    /// Listings still display the path when an item disappears or denies access.
+    ShowPath,
+    /// Filtering needs actual metadata to establish a match.
+    Skip,
+}
+
+/// Bound the number of live item proxies while preserving the service's order
+/// within each group and returning unlocked items first.
+fn item_summaries(
+    conn: &Connection,
+    unlocked: Vec<String>,
+    locked: Vec<String>,
+    failure: MetadataFailure,
+) -> impl Stream<Item = ItemSummary> {
+    let paths = unlocked
+        .into_iter()
+        .map(|p| (p, false))
+        .chain(locked.into_iter().map(|p| (p, true)));
+    stream::iter(paths)
+        .map(move |(path, locked)| async move {
+            let (label, attrs) = match item_properties(conn, &path).await {
+                Ok(properties) => properties,
+                Err(_) => match failure {
+                    MetadataFailure::ShowPath => (path.clone(), HashMap::new()),
+                    MetadataFailure::Skip => return None,
+                },
+            };
+            Some(ItemSummary {
+                label,
+                attrs,
+                path,
+                locked,
+            })
+        })
+        .buffered(MAX_METADATA_READS)
+        .filter_map(future::ready)
+}
+
+async fn listed_items(
+    conn: &Connection,
+    unlocked: Vec<String>,
+    locked: Vec<String>,
+) -> Vec<ItemSummary> {
+    item_summaries(conn, unlocked, locked, MetadataFailure::ShowPath)
+        .collect()
+        .await
+}
+
+async fn item_properties(
+    conn: &Connection,
     path: &str,
-    locked: bool,
-) -> Result<ItemSummary> {
+) -> Result<(String, HashMap<String, String>)> {
     let item_proxy = zbus::Proxy::new(
         conn,
         "org.freedesktop.secrets",
@@ -966,16 +1011,9 @@ pub(crate) async fn fetch_item_data(
         "org.freedesktop.Secret.Item",
     )
     .await?;
-
-    let label: String = item_proxy.get_property("Label").await?;
-    let attrs: HashMap<String, String> = item_proxy.get_property("Attributes").await?;
-
-    Ok(ItemSummary {
-        label,
-        attrs,
-        path: path.to_string(),
-        locked,
-    })
+    let label = item_proxy.get_property("Label").await?;
+    let attrs = item_proxy.get_property("Attributes").await?;
+    Ok((label, attrs))
 }
 
 /// Truncate a string to `max` display chars, appending `…` if cut.
@@ -1344,18 +1382,9 @@ pub(crate) async fn resolve_item_path(conn: &Connection, raw: &str) -> Result<(S
         let (unlocked_paths, locked_paths): (Vec<OwnedObjectPath>, Vec<OwnedObjectPath>) = proxy
             .call("SearchItems", &(&HashMap::<String, String>::new(),))
             .await?;
-        let unlocked: Vec<String> = unlocked_paths.into_iter().map(|p| p.to_string()).collect();
-        let locked: Vec<String> = locked_paths.into_iter().map(|p| p.to_string()).collect();
-        // Check unlocked first (preferred).
-        for path in &unlocked {
-            if path.ends_with(&suffix) {
-                return Ok((path.clone(), false));
-            }
-        }
-        // Then check locked list.
-        for path in &locked {
-            if path.ends_with(&suffix) {
-                return Ok((path.clone(), true));
+        for (paths, locked) in [(&unlocked_paths, false), (&locked_paths, true)] {
+            if let Some(path) = paths.iter().find(|p| p.as_str().ends_with(&suffix)) {
+                return Ok((path.to_string(), locked));
             }
         }
         anyhow::bail!("no item found with ID {raw}");

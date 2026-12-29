@@ -8,10 +8,9 @@ use zbus::Connection;
 
 use crate::cli::ItemListArgs;
 use crate::{
-    ItemSummary, OutputFormat, any_syncable_providers_locked, cli_format_to_output, conn,
-    fetch_item_data, is_glob, is_rosecd, preemptive_sync, print_search_json, print_search_kv,
-    print_search_table, search_exact, search_with_glob_fallback, trigger_unlock,
-    warn_if_no_providers,
+    OutputFormat, any_syncable_providers_locked, cli_format_to_output, conn, is_glob, is_rosecd,
+    listed_items, preemptive_sync, print_search_json, print_search_kv, print_search_table,
+    search_exact, search_with_glob_fallback, trigger_unlock, warn_if_no_providers,
 };
 
 pub async fn run(args: ItemListArgs) -> Result<()> {
@@ -91,30 +90,7 @@ pub async fn run(args: ItemListArgs) -> Result<()> {
         return Ok(());
     }
 
-    let mut items: Vec<ItemSummary> = Vec::new();
-    for path in &unlocked {
-        let summary = fetch_item_data(&conn, path, false)
-            .await
-            .unwrap_or_else(|_| ItemSummary {
-                label: path.clone(),
-                attrs: HashMap::new(),
-                path: path.clone(),
-                locked: false,
-            });
-        items.push(summary);
-    }
-    for path in &locked {
-        let summary = fetch_item_data(&conn, path, true)
-            .await
-            .unwrap_or_else(|_| ItemSummary {
-                label: path.clone(),
-                attrs: HashMap::new(),
-                path: path.clone(),
-                locked: true,
-            });
-        items.push(summary);
-    }
-
+    let items = listed_items(&conn, unlocked, locked).await;
     match format {
         OutputFormat::Human | OutputFormat::Table => print_search_table(&items, show_path),
         OutputFormat::Kv => print_search_kv(&items, show_path),
