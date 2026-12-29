@@ -178,6 +178,20 @@ impl std::fmt::Debug for ServiceState {
 /// Bound concurrent provider work per refresh, including scheduled and D-Bus syncs.
 const PROVIDER_REFRESH_CONCURRENCY: usize = 4;
 
+/// Refill a slot as soon as any provider finishes. Restore registry order
+/// only after the batch completes so a slow first result cannot stall the queue.
+async fn provider_batch<F: Future>(jobs: Vec<F>) -> impl Iterator<Item = F::Output> {
+    use futures_util::StreamExt as _;
+
+    let mut results = futures_util::stream::iter(jobs.into_iter().enumerate())
+        .map(|(position, job)| async move { (position, job.await) })
+        .buffer_unordered(PROVIDER_REFRESH_CONCURRENCY)
+        .collect::<Vec<_>>()
+        .await;
+    results.sort_unstable_by_key(|(position, _)| *position);
+    results.into_iter().map(|(_, result)| result)
+}
+
 /// A locked provider resets its polling interval. Skipped checks leave it unchanged.
 pub enum ScheduledCheck {
     Locked(String),
@@ -2458,8 +2472,6 @@ impl ServiceState {
         last_checked: &HashMap<String, Instant>,
         tick_secs: u64,
     ) -> Vec<ScheduledCheck> {
-        use futures_util::StreamExt as _;
-
         let config = self.live_config();
         let base_interval = config.service.refresh_interval_secs.unwrap_or(60);
         let mut checks = Vec::new();
@@ -2516,11 +2528,7 @@ impl ServiceState {
                 })
             });
         }
-        futures_util::stream::iter(checks)
-            .buffered(PROVIDER_REFRESH_CONCURRENCY)
-            .filter_map(futures_util::future::ready)
-            .collect()
-            .await
+        provider_batch(checks).await.flatten().collect()
     }
 
     /// Scheduled variant of `try_sync_provider`: check for remote changes
@@ -2769,17 +2777,11 @@ impl ServiceState {
         &self,
         providers: impl IntoIterator<Item = Arc<dyn Provider>>,
     ) -> Result<Vec<(String, RefreshOutcome)>, FdoError> {
-        use futures_util::{StreamExt as _, TryStreamExt as _};
-
-        // Fetch independently but retain registry order for inventory publication.
         let fetches: Vec<_> = providers
             .into_iter()
             .map(|provider| self.fetch_provider_entries(provider))
             .collect();
-        futures_util::stream::iter(fetches)
-            .buffered(PROVIDER_REFRESH_CONCURRENCY)
-            .try_collect()
-            .await
+        provider_batch(fetches).await.collect()
     }
 
     async fn fetch_provider_entries(
@@ -4313,10 +4315,13 @@ mod tests {
                     control.list_started.notified().await;
                 }
                 assert!(rest[0].block_list_once.load(Ordering::SeqCst));
-                for control in batch.iter().rev() {
+                // A later completion must admit the next provider even when
+                // the first provider has not returned yet.
+                batch[1].list_resume.notify_one();
+                rest[0].list_started.notified().await;
+                for control in batch {
                     control.list_resume.notify_one();
                 }
-                rest[0].list_started.notified().await;
                 rest[0].list_resume.notify_one();
             })
         })
