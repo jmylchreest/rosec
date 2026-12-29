@@ -4,8 +4,6 @@ on:
   push:
     branches:
       - main
-    tags:
-      - 'v*'
     paths:
       - 'doc/**'
       - '.github/actions/build-manual/**'
@@ -15,36 +13,54 @@ on:
       - 'build_info.rs'
       - '.github/workflows/docs.yml'
 
-  workflow_dispatch:
+  # Pages only accepts deployments from main. A successful release refreshes
+  # the tag editions from a default-branch run, including hosted retries.
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
 
-  workflow_call:
-    inputs:
-      ref:
-        description: 'Git ref to checkout (defaults to github.sha)'
-        type: string
-        required: false
-        default: ''
+  workflow_dispatch:
 
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
 concurrency:
-  group: pages
+  # Each build reads current main and all tags, so newer refreshes can replace
+  # pending ones. Keep snapshots and failed releases out of the Pages queue.
+  group: >-
+    ${{ github.ref == 'refs/heads/main' &&
+        (github.event_name != 'workflow_run' ||
+         (github.event.workflow_run.conclusion == 'success' &&
+          startsWith(github.event.workflow_run.head_branch, 'v'))) &&
+        'pages' || github.run_id }}
   cancel-in-progress: false
 
-# Trusted pushes/schedules/dispatches use ephemeral homelab ARC runners.
-# Pull requests stay on GitHub-hosted runners; no fork code runs in the homelab.
 jobs:
   build:
     name: Build Documentation
-    runs-on: ${{ github.event_name != 'pull_request' && 'lab-ubuntu-24.04' || 'ubuntu-latest' }}
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name != 'workflow_run' ||
+       (github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.head_repository.full_name == github.repository &&
+        github.event.workflow_run.path == '.github/workflows/release.yml' &&
+        (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_dispatch') &&
+        startsWith(github.event.workflow_run.head_branch, 'v')))
+    runs-on: lab-ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ inputs.ref || (github.ref_type == 'tag' && 'main') || github.sha }}
+          ref: refs/heads/main
           fetch-depth: 0
+          persist-credentials: false
+      - name: Verify the release tag points to the completed build
+        if: github.event_name == 'workflow_run'
+        env:
+          TAG: ${{ github.event.workflow_run.head_branch }}
+          RELEASE_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          git check-ref-format "refs/tags/$TAG"
+          test "$(git rev-parse --verify "refs/tags/$TAG^{commit}")" = "$RELEASE_SHA"
       - uses: ./.github/actions/build-manual
 
       - name: Upload artifact
@@ -56,7 +72,10 @@ jobs:
   deploy:
     name: Deploy to GitHub Pages
     needs: build
-    runs-on: ${{ github.event_name != 'pull_request' && 'lab-ubuntu-24.04' || 'ubuntu-latest' }}
+    permissions:
+      pages: write
+      id-token: write
+    runs-on: lab-ubuntu-24.04
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
