@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::Entry};
 use std::time::{Duration, SystemTime};
 
 use crate::{DedupStrategy, DedupTimeFallback, ItemMeta};
@@ -17,7 +17,7 @@ pub struct DedupResult {
 }
 
 pub fn dedup(
-    mut items: Vec<ItemMeta>,
+    items: Vec<ItemMeta>,
     config: DedupConfig,
     provider_priority: &HashMap<String, usize>,
 ) -> DedupResult {
@@ -25,8 +25,14 @@ pub fn dedup(
         return DedupResult { items };
     }
 
-    let mut by_key: HashMap<DedupKey, Vec<ItemMeta>> = HashMap::new();
-    for item in items.drain(..) {
+    let mut by_key: HashMap<DedupKey, ItemMeta> = HashMap::new();
+    let priority = |item: &ItemMeta| {
+        provider_priority
+            .get(&item.provider_id)
+            .copied()
+            .unwrap_or(usize::MAX)
+    };
+    for item in items {
         // Exclude rosec-internal attributes (`rosec:*`) and freedesktop
         // schema metadata (`xdg:*`) from the dedup key.  The `rosec:*` attrs
         // are stamped by the service layer or provider plugins and carry
@@ -41,101 +47,38 @@ pub fn dedup(
         // label and key set — the losers vanish from `SearchItems` and libsecret
         // clients overwrite the survivor as if no key existed.  The HMAC
         // fingerprints stay distinct while locked, so key on those instead.
-        let source: Box<dyn Iterator<Item = (&String, &String)>> = match &item.attribute_hashes {
-            Some(hashes) => Box::new(hashes.iter()),
-            None => Box::new(item.attributes.iter()),
-        };
+        let source = item.attribute_hashes.as_ref().unwrap_or(&item.attributes);
         let mut attrs: Vec<(String, String)> = source
+            .iter()
             .filter(|(k, _)| !k.starts_with("rosec:") && !k.starts_with("xdg:"))
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
         attrs.sort();
         let key = (item.label.clone(), attrs);
-        by_key.entry(key).or_default().push(item);
-    }
-
-    let mut result = Vec::new();
-    for (_key, candidates) in by_key {
-        let winner = match config.strategy {
-            DedupStrategy::Priority => select_by_priority(&candidates, provider_priority),
-            DedupStrategy::Newest => {
-                select_by_newest(&candidates, config.time_fallback, provider_priority)
+        match by_key.entry(key) {
+            Entry::Vacant(slot) => {
+                slot.insert(item);
             }
-        };
-        result.push(winner);
-    }
-
-    DedupResult { items: result }
-}
-
-fn select_by_priority(
-    candidates: &[ItemMeta],
-    provider_priority: &HashMap<String, usize>,
-) -> ItemMeta {
-    // Callers always pass non-empty slices (grouped from a non-empty HashMap entry).
-    // We use `unwrap_or_else` with the first element as a safe fallback rather than
-    // panicking, since `min_by_key` only returns None on an empty iterator and we
-    // have a debug_assert guarding that invariant.
-    debug_assert!(!candidates.is_empty(), "candidates must be non-empty");
-    candidates
-        .iter()
-        .min_by_key(|item| {
-            provider_priority
-                .get(&item.provider_id)
-                .copied()
-                .unwrap_or(usize::MAX)
-        })
-        .cloned()
-        .unwrap_or_else(|| candidates[0].clone())
-}
-
-fn select_by_newest(
-    candidates: &[ItemMeta],
-    fallback: DedupTimeFallback,
-    provider_priority: &HashMap<String, usize>,
-) -> ItemMeta {
-    // Callers always pass non-empty slices (grouped from a non-empty HashMap entry).
-    debug_assert!(!candidates.is_empty(), "candidates must be non-empty");
-    let (first, rest) = match candidates.split_first() {
-        Some(pair) => pair,
-        // Empty slice: debug_assert above catches this in test builds;
-        // in release builds return a zero-value item rather than panic.
-        None => {
-            return ItemMeta {
-                id: String::new(),
-                provider_id: String::new(),
-                label: String::new(),
-                attributes: crate::Attributes::new(),
-                created: None,
-                modified: None,
-                locked: true,
-                attribute_hashes: None,
-            };
-        }
-    };
-    let mut winner = first.clone();
-    for candidate in rest {
-        let candidate_time = timestamp(candidate, fallback);
-        let winner_time = timestamp(&winner, fallback);
-        if candidate_time > winner_time {
-            winner = candidate.clone();
-            continue;
-        }
-        if candidate_time == winner_time {
-            let candidate_priority = provider_priority
-                .get(&candidate.provider_id)
-                .copied()
-                .unwrap_or(usize::MAX);
-            let winner_priority = provider_priority
-                .get(&winner.provider_id)
-                .copied()
-                .unwrap_or(usize::MAX);
-            if candidate_priority < winner_priority {
-                winner = candidate.clone();
+            Entry::Occupied(mut slot) => {
+                let winner = slot.get();
+                // Keep the first candidate on an exact tie, including unknown providers.
+                let replace = match config.strategy {
+                    DedupStrategy::Priority => priority(&item) < priority(winner),
+                    DedupStrategy::Newest => timestamp(&item, config.time_fallback)
+                        .cmp(&timestamp(winner, config.time_fallback))
+                        .then_with(|| priority(winner).cmp(&priority(&item)))
+                        .is_gt(),
+                };
+                if replace {
+                    slot.insert(item);
+                }
             }
         }
     }
-    winner
+
+    DedupResult {
+        items: by_key.into_values().collect(),
+    }
 }
 
 fn timestamp(item: &ItemMeta, fallback: DedupTimeFallback) -> SystemTime {
@@ -180,6 +123,28 @@ mod tests {
             modified,
             locked: false,
             attribute_hashes: None,
+        }
+    }
+
+    #[test]
+    fn preserves_first_equal_winner_after_replacing_a_lower_priority_item() {
+        let priorities = provider_priority_map(["a".to_owned()]);
+        for strategy in [DedupStrategy::Priority, DedupStrategy::Newest] {
+            let config = DedupConfig {
+                strategy,
+                time_fallback: DedupTimeFallback::None,
+            };
+            let items = vec![
+                meta("1", "b", "same", None),
+                meta("2", "a", "same", None),
+                meta("3", "a", "same", None),
+                meta("4", "b", "other", None),
+                meta("5", "c", "other", None),
+            ];
+            let result = dedup(items, config, &priorities);
+            let mut ids: Vec<_> = result.items.iter().map(|m| m.id.as_str()).collect();
+            ids.sort_unstable();
+            assert_eq!(ids, ["2", "4"]);
         }
     }
 
