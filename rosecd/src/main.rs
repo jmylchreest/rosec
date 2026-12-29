@@ -13,9 +13,9 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use notify::Watcher;
+use rosec_core::Provider;
 use rosec_core::config::Config;
 use rosec_core::router::{Router, RouterConfig};
-use rosec_core::{Capability, Provider};
 use rosec_secret_service::server::register_objects_with_full_config;
 use rosec_secret_service::session::SessionManager;
 use zbus::fdo::RequestNameFlags;
@@ -452,6 +452,7 @@ async fn run() -> Result<()> {
 const SYNC_TICK_SECS: u64 = 5;
 
 async fn background_sync_loop(state: Arc<rosec_secret_service::ServiceState>) {
+    use rosec_secret_service::state::ScheduledCheck;
     use std::collections::HashMap;
     use std::time::Instant;
 
@@ -463,74 +464,31 @@ async fn background_sync_loop(state: Arc<rosec_secret_service::ServiceState>) {
     loop {
         tokio::time::sleep(tokio::time::Duration::from_secs(SYNC_TICK_SECS)).await;
 
-        let config = state.live_config();
-        let base_interval_secs = config.service.refresh_interval_secs.unwrap_or(60);
-        let now = Instant::now();
-
-        for provider in state.providers_ordered() {
-            let provider_id = provider.id().to_string();
-
-            // Skip providers that don't support sync — avoids pointless
-            // check_remote_changed / sync cycles for read-only backends
-            // like gnome-keyring.
-            if !provider.capabilities().contains(&Capability::Sync) {
-                continue;
-            }
-
-            let status = match provider.status().await {
-                Ok(s) => s,
-                Err(e) => {
-                    tracing::debug!(provider = %provider_id, error = %e, "status check failed, skipping");
+        for check in state
+            .check_due_providers(&last_checked, SYNC_TICK_SECS)
+            .await
+        {
+            let (provider_id, cached, result) = match check {
+                ScheduledCheck::Locked(id) => {
+                    // Check immediately after the next unlock.
+                    last_checked.remove(&id);
                     continue;
                 }
+                ScheduledCheck::Attempted {
+                    provider_id,
+                    started,
+                    cached,
+                    result,
+                } => {
+                    last_checked.insert(provider_id.clone(), started);
+                    (provider_id, cached, result)
+                }
             };
-
-            if status.locked {
-                tracing::debug!(provider = %provider_id, "background: provider locked, skipping sync");
-                // Reset last-checked so that when it unlocks, we check
-                // immediately rather than waiting a full interval.
-                last_checked.remove(&provider_id);
-                continue;
-            }
-
-            let fraction = if status.cached {
-                config
-                    .provider
-                    .iter()
-                    .find(|e| e.id == provider_id)
-                    .map_or(0.2, |e| e.effective_cache_sync_modifier())
-            } else {
-                1.0
-            };
-            let effective_secs = (base_interval_secs as f64 * fraction)
-                .ceil()
-                .max(SYNC_TICK_SECS as f64) as u64;
-
-            // Check whether enough time has elapsed since last check.
-            // First iteration or just unlocked → no entry → check immediately.
-            if let Some(&last) = last_checked.get(&provider_id)
-                && now.duration_since(last).as_secs() < effective_secs
-            {
-                continue;
-            }
-
-            last_checked.insert(provider_id.clone(), now);
-
-            if status.cached {
-                tracing::debug!(
-                    provider = %provider_id,
-                    effective_interval_secs = effective_secs,
-                    "background: provider cached, using accelerated sync interval"
-                );
-            }
-
-            // Remote checks and sync share a retry gate with notification
-            // nudges, so neither path can bypass a failed attempt's cooldown.
-            match state.check_and_sync_provider(&provider_id).await {
+            match result {
                 Ok(true) => {
                     tracing::debug!(provider = %provider_id, "background: sync ok");
                     provider_failures.remove(&provider_id);
-                    if status.cached {
+                    if cached {
                         tracing::info!(provider = %provider_id,
                             "provider recovered from cached mode after successful sync");
                     }

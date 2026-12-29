@@ -175,6 +175,34 @@ impl std::fmt::Debug for ServiceState {
     }
 }
 
+/// Bound concurrent provider work per refresh, including scheduled and D-Bus syncs.
+const PROVIDER_REFRESH_CONCURRENCY: usize = 4;
+
+/// Refill a slot as soon as any provider finishes. Restore registry order
+/// only after the batch completes so a slow first result cannot stall the queue.
+async fn provider_batch<F: Future>(jobs: Vec<F>) -> impl Iterator<Item = F::Output> {
+    use futures_util::StreamExt as _;
+
+    let mut results = futures_util::stream::iter(jobs.into_iter().enumerate())
+        .map(|(position, job)| async move { (position, job.await) })
+        .buffer_unordered(PROVIDER_REFRESH_CONCURRENCY)
+        .collect::<Vec<_>>()
+        .await;
+    results.sort_unstable_by_key(|(position, _)| *position);
+    results.into_iter().map(|(_, result)| result)
+}
+
+/// A locked provider resets its polling interval. Skipped checks leave it unchanged.
+pub enum ScheduledCheck {
+    Locked(String),
+    Attempted {
+        provider_id: String,
+        started: Instant,
+        cached: bool,
+        result: Result<bool, FdoError>,
+    },
+}
+
 impl ServiceState {
     pub fn new(
         providers: Vec<Arc<dyn Provider>>,
@@ -2411,6 +2439,96 @@ impl ServiceState {
         self.try_sync_provider_inner(provider_id, false).await
     }
 
+    /// A manual refresh is best effort. Each provider still owns its retry
+    /// gate and publishes only through the serialized inventory refresh.
+    pub(crate) async fn sync_unlocked_providers(self: &Arc<Self>) {
+        use futures_util::StreamExt as _;
+
+        futures_util::stream::iter(self.providers_ordered())
+            .for_each_concurrent(
+                PROVIDER_REFRESH_CONCURRENCY,
+                |provider: Arc<dyn Provider>| async move {
+                    if !provider.capabilities().contains(&Capability::Sync)
+                        || !provider.status().await.is_ok_and(|status| !status.locked)
+                        || !self.provider_is_current(provider.id(), &provider)
+                    {
+                        return;
+                    }
+                    let id = provider.id().to_owned();
+                    if let Err(e) = self.try_sync_provider_instance(provider, false).await {
+                        warn!(provider = %id, "Refresh: background sync failed: {e}");
+                    }
+                },
+            )
+            .await;
+    }
+
+    /// Run one scheduling tick. Keep status and sync in the same bounded
+    /// future so a busy provider cannot delay other providers' eligibility checks.
+    pub async fn check_due_providers(
+        self: &Arc<Self>,
+        last_checked: &HashMap<String, Instant>,
+        tick_secs: u64,
+    ) -> Vec<ScheduledCheck> {
+        let config = self.live_config();
+        let base_interval = config.service.refresh_interval_secs.unwrap_or(60);
+        let mut checks = Vec::new();
+        for provider in self.providers_ordered() {
+            if !provider.capabilities().contains(&Capability::Sync) {
+                continue;
+            }
+            let config = &config;
+            checks.push(async move {
+                let id = provider.id();
+                let status = match provider.status().await {
+                    Ok(status) => status,
+                    Err(e) => {
+                        debug!(provider = %id, error = %e, "status check failed, skipping");
+                        return None;
+                    }
+                };
+                if !self.provider_is_current(id, &provider) {
+                    return None;
+                }
+                if status.locked {
+                    return Some(ScheduledCheck::Locked(id.to_owned()));
+                }
+                let fraction = if status.cached {
+                    config
+                        .provider
+                        .iter()
+                        .find(|entry| entry.id == id)
+                        .map_or(0.2, |entry| entry.effective_cache_sync_modifier())
+                } else {
+                    1.0
+                };
+                let interval = (base_interval as f64 * fraction)
+                    .ceil()
+                    .max(tick_secs as f64) as u64;
+                let started = Instant::now();
+                if last_checked
+                    .get(id)
+                    .is_some_and(|&last| started.duration_since(last).as_secs() < interval)
+                {
+                    return None;
+                }
+                if status.cached {
+                    debug!(provider = %id, effective_interval_secs = interval,
+                        "background: provider cached, using accelerated sync interval");
+                }
+                let provider_id = id.to_owned();
+                let result = self.try_sync_provider_instance(provider, true).await;
+                Some(ScheduledCheck::Attempted {
+                    provider_id,
+                    started,
+                    cached: status.cached,
+                    result,
+                })
+            });
+        }
+        provider_batch(checks).await.flatten().collect()
+    }
+
     /// Scheduled variant of `try_sync_provider`: check for remote changes
     /// under the same mutex and cooldown before deciding whether to sync.
     pub async fn check_and_sync_provider(
@@ -2657,102 +2775,106 @@ impl ServiceState {
         &self,
         providers: impl IntoIterator<Item = Arc<dyn Provider>>,
     ) -> Result<Vec<(String, RefreshOutcome)>, FdoError> {
-        let mut outcomes = Vec::new();
-        for provider in providers {
-            let bid = provider.id().to_string();
-            // Honour the circuit breaker: a provider with repeated failures
-            // is skipped until its quarantine window elapses, sparing the
-            // rebuild loop from spamming the same dead plugin.
-            if self.is_provider_quarantined(&bid) {
-                debug!(provider = %bid, "skipping quarantined provider during cache fetch");
-                outcomes.push((bid, RefreshOutcome::Unavailable));
-                continue;
-            }
-            let result = self
-                .run_on_tokio({
-                    let p = Arc::clone(&provider);
-                    async move { p.list_items().await }
-                })
-                .await?;
-            let fetched = match result {
-                Ok(items) => {
-                    self.record_provider_success(&bid);
-                    items
-                }
-                Err(error) if matches!(error.kind(), ProviderError::Locked) => {
-                    // Locked is a normal state, not a fault — reset the
-                    // health counter so a previously-failing provider that
-                    // is now just locked doesn't stay quarantined.
-                    self.record_provider_success(&bid);
-                    debug!(provider = %bid, "skipping locked provider during cache fetch");
-                    outcomes.push((bid, RefreshOutcome::Locked));
-                    continue;
-                }
-                // Any other per-provider failure (e.g. wasm guest returning
-                // Unavailable when its backing file is missing/locked) must
-                // not kill the whole rebuild — otherwise one misbehaving
-                // provider blocks every other provider's items from reaching
-                // the cache, and clients see empty SearchItems and react by
-                // regenerating their own keys.
-                Err(e) => {
-                    warn!(provider = %bid, error = %e, "provider failed during cache fetch — skipping");
-                    self.record_provider_failure(&bid);
-                    outcomes.push((bid, RefreshOutcome::Unavailable));
-                    continue;
-                }
-            };
-            // Tag each item with its provider_id and optional collection label.
-            let collection_label = self.registry.collection_label(&bid);
-            // Passkey-backed items get a derived `rosec:passkey=true` marker, so
-            // `search rosec:passkey=true` surfaces passkeys uniformly across
-            // providers — including login-typed items (e.g. a Bitwarden cipher
-            // that embeds one). The authoritative set comes from the provider's
-            // list_fido2_credentials, keyed by the owning item id.
-            let passkey_item_ids: std::collections::HashSet<String> =
-                if provider.capabilities().contains(&Capability::Fido2) {
-                    match self
-                        .run_on_tokio({
-                            let p = Arc::clone(&provider);
-                            async move { p.list_fido2_credentials().await }
-                        })
-                        .await
-                    {
-                        Ok(Ok(creds)) => creds.into_iter().map(|c| c.item_id).collect(),
-                        _ => std::collections::HashSet::new(),
-                    }
-                } else {
-                    std::collections::HashSet::new()
-                };
-            let tagged: Vec<ItemMeta> = fetched
-                .into_iter()
-                .enumerate()
-                .map(|(idx, mut item)| {
-                    item.provider_id = bid.clone();
-                    if item.id.is_empty() {
-                        item.id = format!("auto-{idx}");
-                    }
-                    // Stamp provider identity so clients can see where items
-                    // came from and filter by provider in searches.
-                    item.attributes
-                        .entry(ATTR_PROVIDER.to_string())
-                        .or_insert_with(|| item.provider_id.clone());
-                    // Stamp collection label if configured and not already set
-                    // by the provider itself.
-                    if let Some(col) = &collection_label {
-                        item.attributes
-                            .entry("collection".to_string())
-                            .or_insert_with(|| col.clone());
-                    }
-                    if passkey_item_ids.contains(&item.id) {
-                        item.attributes
-                            .insert("rosec:passkey".to_string(), "true".to_string());
-                    }
-                    item
-                })
-                .collect();
-            outcomes.push((bid, RefreshOutcome::Complete(tagged)));
+        let fetches: Vec<_> = providers
+            .into_iter()
+            .map(|provider| self.fetch_provider_entries(provider))
+            .collect();
+        provider_batch(fetches).await.collect()
+    }
+
+    async fn fetch_provider_entries(
+        &self,
+        provider: Arc<dyn Provider>,
+    ) -> Result<(String, RefreshOutcome), FdoError> {
+        let bid = provider.id().to_string();
+        // Honour the circuit breaker: a provider with repeated failures
+        // is skipped until its quarantine window elapses, sparing the
+        // rebuild loop from spamming the same dead plugin.
+        if self.is_provider_quarantined(&bid) {
+            debug!(provider = %bid, "skipping quarantined provider during cache fetch");
+            return Ok((bid, RefreshOutcome::Unavailable));
         }
-        Ok(outcomes)
+        let result = self
+            .run_on_tokio({
+                let p = Arc::clone(&provider);
+                async move { p.list_items().await }
+            })
+            .await?;
+        let fetched = match result {
+            Ok(items) => {
+                self.record_provider_success(&bid);
+                items
+            }
+            Err(error) if matches!(error.kind(), ProviderError::Locked) => {
+                // Locked is a normal state, not a fault — reset the
+                // health counter so a previously-failing provider that
+                // is now just locked doesn't stay quarantined.
+                self.record_provider_success(&bid);
+                debug!(provider = %bid, "skipping locked provider during cache fetch");
+                return Ok((bid, RefreshOutcome::Locked));
+            }
+            // Any other per-provider failure (e.g. wasm guest returning
+            // Unavailable when its backing file is missing/locked) must
+            // not kill the whole rebuild — otherwise one misbehaving
+            // provider blocks every other provider's items from reaching
+            // the cache, and clients see empty SearchItems and react by
+            // regenerating their own keys.
+            Err(e) => {
+                warn!(provider = %bid, error = %e, "provider failed during cache fetch — skipping");
+                self.record_provider_failure(&bid);
+                return Ok((bid, RefreshOutcome::Unavailable));
+            }
+        };
+        // Tag each item with its provider_id and optional collection label.
+        let collection_label = self.registry.collection_label(&bid);
+        // Passkey-backed items get a derived `rosec:passkey=true` marker, so
+        // `search rosec:passkey=true` surfaces passkeys uniformly across
+        // providers — including login-typed items (e.g. a Bitwarden cipher
+        // that embeds one). The authoritative set comes from the provider's
+        // list_fido2_credentials, keyed by the owning item id.
+        let passkey_item_ids: std::collections::HashSet<String> =
+            if provider.capabilities().contains(&Capability::Fido2) {
+                match self
+                    .run_on_tokio({
+                        let p = Arc::clone(&provider);
+                        async move { p.list_fido2_credentials().await }
+                    })
+                    .await
+                {
+                    Ok(Ok(creds)) => creds.into_iter().map(|c| c.item_id).collect(),
+                    _ => std::collections::HashSet::new(),
+                }
+            } else {
+                std::collections::HashSet::new()
+            };
+        let tagged: Vec<ItemMeta> = fetched
+            .into_iter()
+            .enumerate()
+            .map(|(idx, mut item)| {
+                item.provider_id = bid.clone();
+                if item.id.is_empty() {
+                    item.id = format!("auto-{idx}");
+                }
+                // Stamp provider identity so clients can see where items
+                // came from and filter by provider in searches.
+                item.attributes
+                    .entry(ATTR_PROVIDER.to_string())
+                    .or_insert_with(|| item.provider_id.clone());
+                // Stamp collection label if configured and not already set
+                // by the provider itself.
+                if let Some(col) = &collection_label {
+                    item.attributes
+                        .entry("collection".to_string())
+                        .or_insert_with(|| col.clone());
+                }
+                if passkey_item_ids.contains(&item.id) {
+                    item.attributes
+                        .insert("rosec:passkey".to_string(), "true".to_string());
+                }
+                item
+            })
+            .collect();
+        Ok((bid, RefreshOutcome::Complete(tagged)))
     }
 
     fn should_rebuild_cache(&self) -> Result<bool, FdoError> {
@@ -3297,6 +3419,9 @@ mod tests {
         lock_calls: AtomicUsize,
         locked: AtomicBool,
         lock_fails: AtomicBool,
+        block_status_once: AtomicBool,
+        status_started: tokio::sync::Notify,
+        status_resume: tokio::sync::Notify,
         block_sync: AtomicBool,
         block_list_once: AtomicBool,
         list_started: tokio::sync::Notify,
@@ -3465,6 +3590,12 @@ mod tests {
         }
 
         async fn status(&self) -> Result<ProviderStatus, ProviderError> {
+            if let Some(sync) = &self.sync
+                && sync.block_status_once.swap(false, Ordering::SeqCst)
+            {
+                sync.status_started.notify_one();
+                sync.status_resume.notified().await;
+            }
             if self.sync.as_ref().is_some_and(|s| s.status_fails) {
                 return Err(ProviderError::Unavailable("private status payload".into()));
             }
@@ -4158,6 +4289,119 @@ mod tests {
         let (unlocked, locked) = state.search_items_partition(&query).unwrap();
         assert_eq!(unlocked.len(), 1);
         assert!(locked.is_empty());
+    }
+
+    #[tokio::test]
+    async fn inventory_fetches_overlap_with_a_bound_and_preserve_registry_order() {
+        let mut providers: Vec<Arc<dyn Provider>> = Vec::new();
+        let mut controls = Vec::new();
+        for i in 0..=PROVIDER_REFRESH_CONCURRENCY {
+            let (provider, control) = MockProvider::syncable(&format!("provider-{i}"));
+            control.block_list_once.store(true, Ordering::SeqCst);
+            controls.push(control);
+            providers.push(provider);
+        }
+        let state = state_with(providers).await;
+        let (batch, rest) = controls.split_at(PROVIDER_REFRESH_CONCURRENCY);
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(state.fetch_entries(state.providers_ordered()), async {
+                for control in batch {
+                    control.list_started.notified().await;
+                }
+                assert!(rest[0].block_list_once.load(Ordering::SeqCst));
+                // A later completion must admit the next provider even when
+                // the first provider has not returned yet.
+                batch[1].list_resume.notify_one();
+                rest[0].list_started.notified().await;
+                for control in batch {
+                    control.list_resume.notify_one();
+                }
+                rest[0].list_resume.notify_one();
+            })
+        })
+        .await
+        .expect("bounded fetch stalled");
+        let ids: Vec<_> = result.unwrap().into_iter().map(|(id, _)| id).collect();
+        assert_eq!(ids, state.registry.order_snapshot());
+    }
+
+    #[tokio::test]
+    async fn scheduled_check_can_sync_while_another_status_is_pending() {
+        let (a, ready) = MockProvider::syncable("ready");
+        let (b, busy) = MockProvider::syncable("busy");
+        let state = state_with(vec![a, b]).await;
+        ready.block_sync.store(true, Ordering::SeqCst);
+        busy.block_status_once.store(true, Ordering::SeqCst);
+        let mut last_checked = HashMap::new();
+        let (checks, released) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(state.check_due_providers(&last_checked, 5), async {
+                busy.status_started.notified().await;
+                ready.sync_started.notified().await;
+                let released = Instant::now();
+                ready.sync_resume.notify_one();
+                busy.status_resume.notify_one();
+                released
+            })
+        })
+        .await
+        .expect("busy status blocked the other provider");
+        for check in checks {
+            let ScheduledCheck::Attempted {
+                provider_id,
+                started,
+                result,
+                ..
+            } = check
+            else {
+                panic!("both providers are unlocked");
+            };
+            assert!(result.unwrap());
+            last_checked.insert(provider_id, started);
+        }
+        assert!(last_checked["ready"] <= released);
+        assert!(last_checked["busy"] >= released);
+        assert!(state.check_due_providers(&last_checked, 5).await.is_empty());
+        busy.locked.store(true, Ordering::SeqCst);
+        assert!(
+            matches!(state.check_due_providers(&last_checked, 5).await.as_slice(),
+            [ScheduledCheck::Locked(id)] if id == "busy")
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_sync_overlap_keeps_locked_and_failing_providers_isolated() {
+        let (a, first) = MockProvider::syncable("first");
+        let (b, second) = MockProvider::syncable("second");
+        let (c, locked) = MockProvider::syncable("locked");
+        first.block_sync.store(true, Ordering::SeqCst);
+        second.block_sync.store(true, Ordering::SeqCst);
+        locked.locked.store(true, Ordering::SeqCst);
+        first
+            .sync_results
+            .lock()
+            .unwrap()
+            .push_back(Err(ProviderError::Unavailable("offline".into())));
+        let local = Arc::new(MockSync::default());
+        let d = Arc::new(MockProvider {
+            sync: Some(Arc::clone(&local)),
+            ..MockProvider::configured("local", &[])
+        });
+        let state = state_with(vec![a, b, c, d]).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(state.sync_unlocked_providers(), async {
+                first.sync_started.notified().await;
+                second.sync_started.notified().await;
+                first.sync_resume.notify_one();
+                second.sync_resume.notify_one();
+            });
+        })
+        .await
+        .expect("independent syncs stalled");
+        assert_eq!(local.sync_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(locked.sync_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(second.sync_calls.load(Ordering::SeqCst), 1);
+        assert!(!state.try_sync_provider("first").await.unwrap());
+        assert_eq!(first.sync_calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
