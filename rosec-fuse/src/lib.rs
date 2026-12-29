@@ -30,5 +30,5 @@ pub mod totp_fs;
 mod tree;
 
 pub use config::build_config_snippets;
-pub use ssh_fs::{MountHandle, SshFuse, mount};
+pub use ssh_fs::{MountHandle, SshFuse, SshFuseEntry, mount};
 pub use totp_fs::{TotpEntry, TotpFuse, TotpMountHandle, totp_mount};

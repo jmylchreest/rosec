@@ -172,40 +172,74 @@ pub fn readdir<S: SynthSnapshot>(
         return;
     }
 
-    let mut entries: Vec<(u64, FileType, String)> = vec![
-        (ino.0, FileType::Directory, ".".to_string()),
-        (
-            snap.parent_ino(ino.0),
-            FileType::Directory,
-            "..".to_string(),
-        ),
-    ];
-    if let Some(children) = snap.dir_children(ino.0) {
-        for (name, child_ino, is_dir) in children {
-            entries.push((
-                *child_ino,
-                if *is_dir {
-                    FileType::Directory
-                } else {
-                    FileType::RegularFile
-                },
-                name.clone(),
-            ));
-        }
-    }
-
-    for (i, (child_ino, kind, name)) in entries.iter().enumerate() {
-        if (i as u64) < offset {
-            continue;
-        }
-        if reply.add(INodeNo(*child_ino), (i + 1) as u64, *kind, name) {
+    let children = snap.dir_children(ino.0).unwrap_or_default();
+    for (child, next, kind, name) in
+        directory_entries(ino.0, snap.parent_ino(ino.0), children, offset)
+    {
+        if reply.add(INodeNo(child), next, kind, name) {
             break;
         }
     }
     reply.ok();
 }
 
+/// Offsets count accepted entries, including the two synthetic directory links.
+/// Borrow names directly from the snapshot until the reply buffer fills.
+fn directory_entries(
+    ino: u64,
+    parent: u64,
+    children: &[(String, u64, bool)],
+    offset: u64,
+) -> impl Iterator<Item = (u64, u64, FileType, &str)> {
+    let offset = usize::try_from(offset).unwrap_or(usize::MAX);
+    let links = [
+        (ino, 1, FileType::Directory, "."),
+        (parent, 2, FileType::Directory, ".."),
+    ];
+    let children = children
+        .iter()
+        .enumerate()
+        .skip(offset.saturating_sub(2))
+        .map(|(i, (name, child, is_dir))| {
+            let kind = if *is_dir {
+                FileType::Directory
+            } else {
+                FileType::RegularFile
+            };
+            (*child, i as u64 + 3, kind, name.as_str())
+        });
+    links.into_iter().skip(offset).chain(children)
+}
+
 pub fn statfs<S: SynthSnapshot>(lock: &RwLock<S>, reply: ReplyStatfs) {
     let snap = snapshot!(lock, reply);
     reply.statfs(0, 0, 0, snap.file_count(), 0, 4096, 255, 0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn readdir_resumes_at_each_cookie_and_borrows_names() {
+        let children = [("keys".to_owned(), 8, true), ("code".to_owned(), 9, false)];
+        let expected = [
+            (7, 1, FileType::Directory, "."),
+            (1, 2, FileType::Directory, ".."),
+            (8, 3, FileType::Directory, "keys"),
+            (9, 4, FileType::RegularFile, "code"),
+        ];
+        for start in 0..=expected.len() {
+            let page = directory_entries(7, 1, &children, start as u64);
+            assert!(page.eq(expected[start..].iter().copied()));
+        }
+        assert!(
+            directory_entries(7, 1, &children, u64::MAX)
+                .next()
+                .is_none()
+        );
+        assert!(directory_entries(7, 1, &[], 0).eq(expected[..2].iter().copied()));
+        let name = directory_entries(7, 1, &children, 2).next().unwrap().3;
+        assert!(std::ptr::eq(name, children[0].0.as_str()));
+    }
 }
