@@ -333,12 +333,7 @@ impl ApiClient {
 
         extism_pdk::debug!("sync request");
 
-        let req = extism_pdk::HttpRequest::new(&url)
-            .with_method("GET")
-            .with_header("Authorization", format!("Bearer {access_token}"))
-            .with_header("Bitwarden-Client-Name", "cli")
-            .with_header("Bitwarden-Client-Version", CLIENT_VERSION)
-            .with_header("Device-Type", "8");
+        let req = authenticated_get(&url, access_token);
 
         let resp = extism_pdk::http::request::<Vec<u8>>(&req, None::<Vec<u8>>)
             .map_err(|e| BitwardenError::Http(format!("sync request: {e}")))?;
@@ -371,6 +366,29 @@ impl ApiClient {
 
         Ok(sync)
     }
+}
+
+fn authenticated_get(url: &str, access_token: &str) -> extism_pdk::HttpRequest {
+    extism_pdk::HttpRequest::new(url)
+        .with_method("GET")
+        .with_header("Authorization", format!("Bearer {access_token}"))
+        .with_header("Bitwarden-Client-Name", "cli")
+        .with_header("Bitwarden-Client-Version", CLIENT_VERSION)
+        .with_header("Device-Type", "8")
+}
+
+/// Only a successful poll with a valid server timestamp can suppress a sync.
+/// Leave token refresh and error classification to the normal sync path.
+pub fn account_revision(urls: &ServerUrls, access_token: &str) -> Option<i64> {
+    let url = format!("{}/accounts/revision-date", urls.api_url);
+    let req = authenticated_get(&url, access_token);
+    let resp = extism_pdk::http::request::<Vec<u8>>(&req, None::<Vec<u8>>).ok()?;
+    if resp.status_code() != 200 {
+        return None;
+    }
+    serde_json::from_slice::<i64>(&resp.body())
+        .ok()
+        .filter(|&ms| ms > 0)
 }
 
 // The host uses status zero when no complete response was received. Temporary

@@ -96,6 +96,19 @@ impl std::fmt::Debug for UnlockRequest {
     }
 }
 
+/// The host clock is independent of the account revision clock.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct CheckRemoteChangedRequest {
+    pub last_synced_iso8601: String,
+}
+
+/// An inconclusive poll requests a full sync through the normal host path.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct CheckRemoteChangedResponse {
+    pub ok: bool,
+    pub has_changes: bool,
+}
+
 /// Sync can report a rejected refresh credential alongside its authentication error.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct SyncResponse {

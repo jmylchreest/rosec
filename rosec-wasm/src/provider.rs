@@ -2434,42 +2434,40 @@ impl Provider for WasmProvider {
     /// Check whether the remote has changed since the last sync.
     ///
     /// If the guest exports `check_remote_changed`, delegate to it with an
-    /// ISO-8601 timestamp derived from `last_synced_at()`.  This allows
-    /// SM guests to use the lightweight delta-sync endpoint instead of a
-    /// full re-fetch.
+    /// ISO-8601 timestamp derived from `last_synced_at()`. Bitwarden SM uses
+    /// this timestamp for delta sync. PM tracks its own server revision.
     ///
     /// If the guest does not export the function, falls back to the trait
     /// default (`Ok(true)` — assume changed, trigger a full sync).
     async fn check_remote_changed(&self) -> Result<bool, ProviderError> {
-        // Renew an expiring snapshot through a full sync even when delta polls
-        // keep finding no changes. Leave half its lifetime for retries.
         if self.config.kind == "protonpass" {
             // This provider fetches the complete vault on every scheduled sync.
             return Ok(true);
         }
-        let max_age = self.config.cache.max_age();
-        if self.offline_cache_enabled()
-            && !max_age.is_zero()
-            && self
+        let Some(last_sync) = self.last_synced_at() else {
+            return Ok(true);
+        };
+        if self.offline_cache_enabled() {
+            // A live sync can succeed while its snapshot write fails. Retry
+            // even with unlimited cache age, before trusting a guest's poll.
+            let written = *self
                 .last_cache_write
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .is_none_or(|last| last.elapsed().map_or(true, |age| age >= max_age / 2))
-        {
-            return Ok(true);
-        }
-        let iso8601 = match self.last_synced_at() {
-            Some(dt) => dt.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string(),
-            None => {
-                // No prior sync — assume changed.
+                .unwrap_or_else(|e| e.into_inner());
+            let Some(written) = written.filter(|&t| t >= SystemTime::from(last_sync)) else {
+                return Ok(true);
+            };
+            // Leave half the snapshot's lifetime for renewal retries.
+            let max_age = self.config.cache.max_age();
+            if !max_age.is_zero() && written.elapsed().map_or(true, |age| age >= max_age / 2) {
                 return Ok(true);
             }
-        };
+        }
 
         self.wait_for_readiness(true).await?;
 
         let req = crate::protocol::CheckRemoteChangedRequest {
-            last_synced_iso8601: iso8601,
+            last_synced_iso8601: last_sync.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string(),
         };
 
         let resp: Option<crate::protocol::CheckRemoteChangedResponse> = self

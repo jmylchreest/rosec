@@ -63,7 +63,20 @@ rosec provider bitwarden unlock --force
 
 ## Syncing
 
-The provider syncs automatically on a configurable interval. To trigger a sync immediately:
+Rosec checks the Bitwarden or Vaultwarden account revision at the configured
+refresh interval. The first check after unlock downloads the vault and records
+the server revision. If the revision stays the same, subsequent checks skip
+the download and leave the encrypted cache untouched.
+
+Rosec downloads the vault again if the revision changes or the server cannot
+provide a valid revision. To catch missed changes, Rosec also downloads it on
+the first scheduled check at least an hour after the last successful sync.
+
+Sync notifications, manual syncs, cache renewal and retries after a failed
+cache write bypass the revision check. The next scheduled check downloads
+the vault once to establish a fresh revision.
+
+Run this command to sync immediately.
 
 ```bash
 rosec sync

@@ -25,7 +25,7 @@ mod vault;
 
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use extism_pdk::*;
 use zeroize::Zeroizing;
@@ -134,6 +134,27 @@ struct AuthState {
     /// Cached here so we can reconstruct the vault on refresh-based unlock.
     protected_key: Zeroizing<String>,
     vault: VaultState,
+    revision: AccountRevision,
+}
+
+/// Revisions belong to one online session and never enter the offline cache.
+#[derive(Default)]
+struct AccountRevision {
+    confirmed: Option<i64>,
+    pending: Option<i64>,
+}
+
+impl AccountRevision {
+    /// Bound staleness even if a server stops advancing its revision or two
+    /// edits share a millisecond. Only compare timestamps from the same clock.
+    fn needs_sync(&mut self, observed: Option<i64>, sync_age: Option<Duration>) -> bool {
+        const RECONCILE_INTERVAL: Duration = Duration::from_secs(60 * 60);
+        let unchanged = observed.is_some()
+            && observed == self.confirmed
+            && sync_age.is_some_and(|age| age < RECONCILE_INTERVAL);
+        self.pending = if unchanged { None } else { observed };
+        !unchanged
+    }
 }
 
 // ═══════════════════════════════════════════════════════════════════
@@ -928,6 +949,7 @@ fn authenticate(
         refresh_token,
         protected_key,
         vault: vault_state,
+        revision: AccountRevision::default(),
     })
 }
 
@@ -1021,12 +1043,11 @@ fn login_with_remembered(
 fn resync(auth: &mut AuthState, urls: &ServerUrls, device_id: &str) -> Result<(), BitwardenError> {
     let api = ApiClient::new(urls.clone(), device_id.to_string());
 
-    match api.sync(&auth.access_token) {
-        Ok(sync) => {
-            auth.vault.process_sync(&sync)?;
-            extism_pdk::debug!("vault resynced: ciphers={}", auth.vault.ciphers().len());
-            Ok(())
-        }
+    // Only a revision sampled before this download can describe the result.
+    // A post-sync sample could swallow an edit made during the request.
+    let pending = std::mem::take(&mut auth.revision).pending;
+    let sync = match api.sync(&auth.access_token) {
+        Ok(sync) => sync,
         Err(BitwardenError::Auth(_)) => {
             // Access token expired — try refreshing
             let refresh_token = match &auth.refresh_token {
@@ -1047,16 +1068,14 @@ fn resync(auth: &mut AuthState, urls: &ServerUrls, device_id: &str) -> Result<()
             extism_pdk::info!("access token refreshed");
 
             // Retry sync with new token
-            let sync = api.sync(&auth.access_token)?;
-            auth.vault.process_sync(&sync)?;
-            extism_pdk::debug!(
-                "vault resynced after token refresh: ciphers={}",
-                auth.vault.ciphers().len()
-            );
-            Ok(())
+            api.sync(&auth.access_token)?
         }
-        Err(e) => Err(e),
-    }
+        Err(e) => return Err(e),
+    };
+    auth.vault.process_sync(&sync)?;
+    auth.revision.confirmed = pending;
+    extism_pdk::debug!("vault resynced: ciphers={}", auth.vault.ciphers().len());
+    Ok(())
 }
 
 // ── Response builders ────────────────────────────────────────────
@@ -1435,6 +1454,30 @@ pub fn lock(_input: ()) -> FnResult<Json<LockResponse>> {
     Ok(Json(LockResponse {
         result: simple_ok(),
         resume_session,
+    }))
+}
+
+/// Poll the account revision without refreshing credentials or the offline cache.
+#[cfg_attr(target_family = "wasm", plugin_fn)]
+pub fn check_remote_changed(
+    Json(_req): Json<CheckRemoteChangedRequest>,
+) -> FnResult<Json<CheckRemoteChangedResponse>> {
+    let mut guard = STATE.lock();
+    let has_changes = match guard.as_mut() {
+        Some(GuestState {
+            config,
+            auth: Some(auth),
+            ..
+        }) if !auth.access_token.is_empty() => {
+            let observed = api::account_revision(&config.urls, &auth.access_token);
+            let age = auth.vault.last_sync().and_then(|sync| sync.elapsed().ok());
+            auth.revision.needs_sync(observed, age)
+        }
+        _ => true,
+    };
+    Ok(Json(CheckRemoteChangedResponse {
+        ok: true,
+        has_changes,
     }))
 }
 
@@ -2283,6 +2326,7 @@ pub fn restore_cache(Json(input): Json<RestoreCacheRequest>) -> FnResult<Json<Si
             .protected_key
             .unwrap_or_else(|| Zeroizing::new(String::new())),
         vault: cache_blob.vault,
+        revision: AccountRevision::default(),
     });
 
     if has_session {
@@ -2500,7 +2544,37 @@ pub fn parse_notification(
         }
     }
 
+    // The host can coalesce a nudge with a scheduled check that already
+    // holds the sync lock. That check must not skip a known change.
+    if result == NotificationActionKind::Sync
+        && let Some(auth) = STATE.lock().as_mut().and_then(|state| state.auth.as_mut())
+    {
+        auth.revision.confirmed = None;
+    }
     Ok(Json(protocol::NotificationAction { action: result }))
+}
+
+#[cfg(test)]
+mod revision_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_recent_sync_with_the_same_revision_can_be_skipped() {
+        let mut revision = AccountRevision {
+            confirmed: Some(100),
+            pending: None,
+        };
+        let recent = Some(Duration::from_secs(3599));
+        assert!(revision.needs_sync(Some(99), recent));
+        assert_eq!(revision.pending, Some(99));
+        assert!(!revision.needs_sync(Some(100), recent));
+        assert_eq!(revision.pending, None);
+        assert!(revision.needs_sync(Some(100), Some(Duration::from_secs(3600))));
+        assert_eq!(revision.pending, Some(100));
+        assert!(revision.needs_sync(Some(100), None));
+        assert!(revision.needs_sync(None, recent));
+        assert_eq!(revision.pending, None);
+    }
 }
 
 #[cfg(test)]

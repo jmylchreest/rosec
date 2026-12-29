@@ -18,6 +18,7 @@ use sha2::Sha256;
 
 const PASSWORD: &str = "fixture-password";
 const EMAIL: &str = "sync@example.invalid";
+const REVISION_PATH: &str = "/api/accounts/revision-date";
 
 fn encrypt(keys: &[u8; 64], text: &[u8]) -> String {
     let iv = [7; 16];
@@ -86,6 +87,14 @@ fn sync_step(reply: Reply) -> Step {
         path: "/api/sync",
         body_contains: "",
         reply,
+    }
+}
+
+fn revision(status: u16, body: Value) -> Step {
+    Step {
+        path: REVISION_PATH,
+        body_contains: "",
+        reply: Reply::Json(status, body),
     }
 }
 
@@ -163,6 +172,18 @@ impl Server {
                 socket.read_exact(&mut body).unwrap();
                 let step = steps.pop_front().expect("unexpected HTTP request");
                 assert_eq!(header.split_whitespace().nth(1).unwrap(), step.path);
+                if step.path == REVISION_PATH {
+                    assert!(header.starts_with("GET "));
+                    assert!(
+                        header.lines().any(|line| {
+                            line.split_once(':').is_some_and(|(name, value)| {
+                                name.eq_ignore_ascii_case("authorization")
+                                    && value.trim() == "Bearer initial-access"
+                            })
+                        }),
+                        "expected authenticated revision request"
+                    );
+                }
                 assert!(
                     String::from_utf8(body)
                         .unwrap()
@@ -312,6 +333,13 @@ async fn unlocked(server: &Server) -> WasmProvider {
     let provider = fixture_provider(server, false);
     unlock(&provider).await;
     provider
+}
+
+fn age_current_snapshot(provider: &WasmProvider, age: Duration) {
+    // Keep the snapshot current with the last sync so only its age forces renewal.
+    let written = SystemTime::now() - age;
+    *provider.last_sync_time.lock().unwrap() = Some(written.into());
+    *provider.last_cache_write.lock().unwrap() = Some(written);
 }
 
 async fn assert_accessible(provider: &WasmProvider) {
@@ -643,6 +671,153 @@ async fn bitwarden_sync_online_unlock_resumes_after_lock() {
         assert!(provider.status().await.unwrap().locked);
         unlock(&provider).await;
     }
+}
+
+#[test]
+#[ignore = "requires the compiled Bitwarden PM WASM guest; run in provider CI"]
+fn bitwarden_sync_account_revision() {
+    crate::cache::tests::with_tmp_home(|| {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let (login, sync) = fixture();
+            let mut steps = initial_steps(login, &sync);
+            // Both dates predate the local sync. Even a 1 ms server change counts.
+            let initial = 1_700_000_000_000_u64;
+            let changed = initial + 1;
+            steps.extend([
+                revision(200, json!(initial)),
+                sync_step(Reply::Json(200, sync.clone())),
+                revision(200, json!(initial)),
+                revision(200, json!(changed)),
+                sync_step(Reply::Json(503, json!({}))),
+                revision(200, json!(changed)),
+                sync_step(Reply::Json(200, sync.clone())),
+                revision(200, json!(changed)),
+                revision(200, Value::Null),
+                revision(404, json!(changed)),
+                sync_step(Reply::Json(200, sync.clone())),
+                revision(200, json!(changed)),
+                sync_step(Reply::Json(200, sync.clone())),
+                revision(401, json!({})),
+                sync_step(Reply::Json(401, json!({}))),
+                refresh_step(Reply::Json(200, json!({"access_token": "new-access"}))),
+                sync_step(Reply::Json(200, sync)),
+            ]);
+            let server = Server::new(steps);
+            let provider = fixture_provider(&server, true);
+            unlock(&provider).await;
+
+            // The first poll establishes a baseline only after a full sync.
+            assert!(provider.check_remote_changed().await.unwrap());
+            provider.sync().await.unwrap();
+            let written = provider.status().await.unwrap().last_cache_write.unwrap();
+            assert!(!provider.check_remote_changed().await.unwrap());
+            assert_eq!(
+                provider.status().await.unwrap().last_cache_write,
+                Some(written)
+            );
+
+            assert!(provider.check_remote_changed().await.unwrap());
+            assert!(matches!(
+                provider.sync().await,
+                Err(ProviderError::Unavailable(_))
+            ));
+            assert!(provider.check_remote_changed().await.unwrap());
+            provider.sync().await.unwrap();
+            assert!(!provider.check_remote_changed().await.unwrap());
+
+            // Invalid or unsupported replies must fall back to a full sync.
+            assert!(provider.check_remote_changed().await.unwrap());
+            assert!(provider.check_remote_changed().await.unwrap());
+
+            // Renewal takes priority over polling an unchanged revision.
+            age_current_snapshot(&provider, provider.config.cache.max_age() / 2);
+            assert!(provider.check_remote_changed().await.unwrap());
+            provider.sync().await.unwrap();
+
+            // A forced sync without a probe needs a new baseline.
+            assert!(provider.check_remote_changed().await.unwrap());
+            provider.sync().await.unwrap();
+
+            // A 401 leaves credential refresh to the existing full sync path.
+            assert!(provider.check_remote_changed().await.unwrap());
+            provider.sync().await.unwrap();
+            assert_accessible(&provider).await;
+        });
+    });
+}
+
+#[tokio::test]
+#[ignore = "requires the compiled Bitwarden PM WASM guest; run in provider CI"]
+async fn bitwarden_sync_revision_remembers_a_busy_notification() {
+    use crate::protocol::{NotificationAction, NotificationActionKind, NotificationFrame};
+    let (login, sync) = fixture();
+    let mut steps = initial_steps(login, &sync);
+    let unchanged = || revision(200, json!(1_700_000_000_000_u64));
+    steps.extend([
+        unchanged(),
+        sync_step(Reply::Json(200, sync)),
+        unchanged(),
+        unchanged(),
+    ]);
+    let server = Server::new(steps);
+    let provider = unlocked(&server).await;
+    assert!(provider.check_remote_changed().await.unwrap());
+    provider.sync().await.unwrap();
+    assert!(!provider.check_remote_changed().await.unwrap());
+
+    // The service can coalesce the notification with an in-flight check.
+    let action: NotificationAction = provider
+        .worker
+        .call(|plugin| {
+            call_guest_json(
+                plugin,
+                "parse_notification",
+                &NotificationFrame {
+                    text: r#"{"target":"ReceiveMessage","arguments":[{"type":0}]}"#.into(),
+                },
+            )
+        })
+        .await
+        .unwrap();
+    assert_eq!(action.action, NotificationActionKind::Sync);
+    assert!(provider.check_remote_changed().await.unwrap());
+}
+
+#[test]
+#[ignore = "requires the compiled Bitwarden PM WASM guest; run in provider CI"]
+fn bitwarden_sync_revision_retries_failed_cache_write() {
+    crate::cache::tests::with_tmp_home(|| {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let (login, sync) = fixture();
+            let mut steps = initial_steps(login, &sync);
+            let unchanged = || revision(200, json!(1_700_000_000_000_u64));
+            steps.extend([
+                unchanged(),
+                sync_step(Reply::Json(200, sync.clone())),
+                sync_step(Reply::Json(200, sync)),
+            ]);
+            let server = Server::new(steps);
+            let mut provider = fixture_provider(&server, true);
+            provider.config.cache.max_age_days = 0;
+            unlock(&provider).await;
+            assert!(provider.check_remote_changed().await.unwrap());
+
+            // Block atomic replacement without changing the previous write time.
+            let path =
+                crate::cache::store_file_path(provider.cache_id(), crate::cache::StoreKind::Vault)
+                    .unwrap();
+            let previous = path.with_extension("previous");
+            std::fs::rename(&path, &previous).unwrap();
+            std::fs::create_dir(&path).unwrap();
+            provider.sync().await.unwrap();
+            std::fs::remove_dir(&path).unwrap();
+            std::fs::rename(&previous, &path).unwrap();
+            let written = provider.status().await.unwrap().last_cache_write.unwrap();
+            assert!(provider.check_remote_changed().await.unwrap());
+            provider.sync().await.unwrap();
+            assert!(provider.status().await.unwrap().last_cache_write.unwrap() > written);
+        });
+    });
 }
 
 #[tokio::test]
@@ -1383,8 +1558,7 @@ fn bitwarden_sm_offline_restores_latest_sync_and_revokes_on_disable() {
             // Even if Bitwarden has no changes, the scheduler must run a full
             // sync while the previous snapshot is still usable for offline login.
             let half_life = provider.config.cache.max_age() / 2;
-            *provider.last_cache_write.lock().unwrap() =
-                Some(std::time::SystemTime::now() - half_life);
+            age_current_snapshot(&provider, half_life);
             assert!(provider.check_remote_changed().await.unwrap());
             provider.sync().await.unwrap();
             assert!(
